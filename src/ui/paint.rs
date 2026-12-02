@@ -154,14 +154,43 @@ impl Ctx<'_> {
 
     /// A small label in the ruler on a rounded backing, so the tick labels
     /// under it do not show through. `x` is the left edge of the text.
-    fn ruler_label(&self, window: &mut Window, cx: &mut App, text: String, x: f32, color: Hsla, tint: Hsla) {
+    /// Width of a chip holding `text`.
+    fn chip_width(&self, text: &str) -> f32 {
+        self.text_width(text.chars().count()) * 0.9 + 2.0 * CHIP_PAD
+    }
+
+    /// A chip in the ruler lane: its fills painted in order, then its text.
+    fn chip(&self, window: &mut Window, cx: &mut App, chip: Chip, text: String, fills: &[Hsla], color: Hsla) {
+        let top = self.bounds.top().as_f32() + LANE_TOP;
+        let (round, square) = (px(3.), px(0.));
+        let corners = match chip.hang {
+            Hang::Right => Corners {
+                top_left: square,
+                top_right: round,
+                bottom_right: round,
+                bottom_left: square,
+            },
+            Hang::Left => Corners {
+                top_left: round,
+                top_right: square,
+                bottom_right: square,
+                bottom_left: round,
+            },
+            Hang::Free => Corners::all(px(4.)),
+        };
+        let x = self.px.snap(chip.x);
+        for &f in fills {
+            window.paint_quad(fill(rect(x, top, chip.w, LANE_HEIGHT), f).corner_radii(corners));
+        }
         let size = self.f.font_size * 0.9;
-        let w = self.text_width(text.chars().count()) * 0.9;
-        let top = self.bounds.top().as_f32();
-        let backing = rect(self.px.snap(x - 5.0), top + 3.0, w + 10.0, 16.0);
-        window.paint_quad(fill(backing, self.f.colors.ruler_bg).corner_radii(px(4.)));
-        window.paint_quad(fill(backing, tint).corner_radii(px(4.)));
-        self.text(window, cx, text, (self.px.snap(x), top + 3.5), color, size);
+        self.text(
+            window,
+            cx,
+            text,
+            (self.px.snap(chip.x + CHIP_PAD), top + 0.5),
+            color,
+            size,
+        );
     }
 
     /// Width of `n` monospace chars at the frame font size.
@@ -189,6 +218,7 @@ pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
         size(bounds.size.width, (bounds.size.height - px(RULER_HEIGHT)).max(px(0.))),
     );
 
+    let chips = ruler_chips(&c);
     window.paint_layer(|window| {
         let colors = &frame.colors;
         c.quad(
@@ -199,7 +229,7 @@ pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
             bounds.size.height.as_f32(),
             colors.bg,
         );
-        paint_ruler(&c, window, cx);
+        paint_ruler(&c, &chips, window, cx);
         window.with_content_mask(Some(ContentMask { bounds: rows_bounds }), |window| {
             paint_grid(&c, rows_top, window);
             for row in &frame.rows {
@@ -229,8 +259,13 @@ pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
     });
 
     window.paint_layer(|window| {
-        paint_overlay(&c, rows_top, window, cx);
+        paint_overlay(&c, &chips, rows_top, window, cx);
     });
+    // The zoom drag label gets a layer of its own, so its backing covers
+    // the text of everything under it.
+    if let Some((a, b)) = frame.zoom_drag {
+        window.paint_layer(|window| paint_zoom_label(&c, a + left, b + left, window, cx));
+    }
 }
 
 fn visible_times(c: &Ctx) -> (Time, Time) {
@@ -246,7 +281,7 @@ fn ruler_step(c: &Ctx) -> f64 {
     c.f.time_format.tick_step(c.f.viewport.ticks_per_px, 96.0)
 }
 
-fn paint_ruler(c: &Ctx, window: &mut Window, cx: &mut App) {
+fn paint_ruler(c: &Ctx, chips: &RulerChips, window: &mut Window, cx: &mut App) {
     let colors = &c.f.colors;
     let top = c.bounds.top().as_f32();
     let bottom = top + RULER_HEIGHT;
@@ -276,7 +311,15 @@ fn paint_ruler(c: &Ctx, window: &mut Window, cx: &mut App) {
         let x = c.x(t);
         c.vline(window, x, bottom - 9.0, bottom, 1.0, colors.muted.opacity(0.8));
         let label = c.f.time_format.format_tick(t, step);
-        c.text(window, cx, label, (c.px.snap(x + 4.0), top + 4.0), colors.muted, size);
+        let extent = Chip {
+            x: x + 4.0,
+            w: c.text_width(label.chars().count()) * 0.9,
+            hang: Hang::Free,
+        };
+        // A label half under the cursor pill or a flag reads as noise.
+        if !chips.covers(extent) {
+            c.text(window, cx, label, (c.px.snap(x + 4.0), top + 4.0), colors.muted, size);
+        }
         t += step;
         n += 1;
     }
@@ -571,25 +614,18 @@ fn paint_bus<'a>(
 
 // Overlay ----------------------------------------------------------------------
 
-fn paint_overlay(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
+fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window, cx: &mut App) {
     let colors = c.f.colors;
     let top = c.bounds.top().as_f32();
     let bottom = c.bounds.bottom().as_f32();
-    let small = c.f.font_size * 0.9;
     let in_view = |x: f32| x >= c.left - 1.0 && x <= c.right + 1.0;
 
-    // Ruler drag: the range that will be zoomed to.
+    // Ruler drag: the range that will be zoomed to. Its label comes later.
     if let Some((a, b)) = c.f.zoom_drag {
         let (a, b) = (a.min(b) + c.left, a.max(b) + c.left);
         c.quad(window, a, top, b - a, bottom - top, colors.zoom_region);
         c.vline(window, a, top, bottom, 1.0, colors.muted);
         c.vline(window, b, top, bottom, 1.0, colors.muted);
-        let dt = (b - a) as f64 * c.f.viewport.ticks_per_px;
-        let label = c.f.time_format.format_delta(dt.round() as i128);
-        let w = c.text_width(label.chars().count()) * 0.9;
-        if w + 14.0 < b - a {
-            c.ruler_label(window, cx, label, (a + b - w) / 2.0, colors.text, colors.zoom_region);
-        }
     }
 
     // Baseline to cursor span in the ruler, with the delta.
@@ -599,48 +635,27 @@ fn paint_overlay(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
         let (a, b) = (xa.min(xb).max(c.left), xa.max(xb).min(c.right));
         if b > a {
             c.quad(window, a, top, b - a, RULER_HEIGHT, colors.baseline.opacity(0.14));
-            // The delta, centered, when it clears the cursor pill at one end.
-            let label = c.f.time_format.format_delta(cur as i128 - base as i128);
-            let w = c.text_width(label.chars().count()) * 0.9;
-            let pill = c.text_width(c.f.time_format.format(cur).chars().count()) + 10.0;
-            if b - a > w + pill + 26.0 {
-                let x = if xb > xa {
-                    a + (b - a - pill / 2.0 - w) / 2.0
-                } else {
-                    a + pill / 2.0 + (b - a - pill / 2.0 - w) / 2.0
-                };
-                c.ruler_label(window, cx, label, x, colors.baseline, colors.baseline.opacity(0.22));
-            }
         }
     }
+    if let Some((chip, text)) = &chips.delta {
+        let fills = [colors.ruler_bg, colors.baseline.opacity(0.22)];
+        c.chip(window, cx, *chip, text.clone(), &fills, colors.baseline);
+    }
 
-    // Markers.
-    for m in &c.f.markers {
-        let x = c.x(m.time as f64);
-        if !in_view(x) {
-            continue;
+    // Markers, each line with its flag when the lane has room for it.
+    for flag in &chips.flags {
+        c.vline(window, flag.line, rows_top, bottom, 1.0, colors.marker.opacity(0.75));
+        c.vline(window, flag.line, top + LANE_TOP, rows_top, 1.0, colors.marker);
+        if let Some(chip) = flag.chip {
+            c.chip(
+                window,
+                cx,
+                chip,
+                flag.text.clone(),
+                &[colors.marker],
+                colors.cursor_text,
+            );
         }
-        c.vline(window, x, rows_top, bottom, 1.0, colors.marker.opacity(0.75));
-        let label = m.name.to_string();
-        let w = c.text_width(label.chars().count()) + 8.0;
-        let fx = c.px.snap(x);
-        window.paint_quad(
-            fill(rect(fx, top + RULER_HEIGHT - 16.0, w, 14.0), colors.marker).corner_radii(Corners {
-                top_left: px(0.),
-                top_right: px(3.),
-                bottom_right: px(3.),
-                bottom_left: px(0.),
-            }),
-        );
-        c.vline(window, x, top + RULER_HEIGHT - 16.0, rows_top, 1.0, colors.marker);
-        c.text(
-            window,
-            cx,
-            label,
-            (fx + 4.0, top + RULER_HEIGHT - 16.0 - 0.5),
-            colors.cursor_text,
-            small * 0.95,
-        );
     }
 
     // Baseline: dashed.
@@ -675,19 +690,10 @@ fn paint_overlay(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
         let x = c.x(cur as f64);
         if in_view(x) {
             c.vline(window, x, top, bottom, 1.0, colors.cursor);
-            let label = c.f.time_format.format(cur);
-            let w = c.text_width(label.chars().count()) + 10.0;
-            let px0 = (x - w / 2.0).clamp(c.left + 1.0, (c.right - w - 1.0).max(c.left + 1.0));
-            window.paint_quad(fill(rect(c.px.snap(px0), top + 3.0, w, 16.0), colors.cursor).corner_radii(px(4.)));
-            c.text(
-                window,
-                cx,
-                label,
-                (c.px.snap(px0 + 5.0), top + 3.5),
-                colors.cursor_text,
-                small,
-            );
         }
+    }
+    if let Some((chip, text)) = &chips.pill {
+        c.chip(window, cx, *chip, text.clone(), &[colors.cursor], colors.cursor_text);
     }
 
     // Scrollbars last, so nothing covers the thumbs.
@@ -697,6 +703,198 @@ fn paint_overlay(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
     if let Some(bar) = c.f.scrollbars.time {
         paint_scrollbar(c, ScrollAxis::Time, bar, window);
     }
+}
+
+fn paint_zoom_label(c: &Ctx, a: f32, b: f32, window: &mut Window, cx: &mut App) {
+    let (a, b) = (a.min(b), a.max(b));
+    let dt = (b - a) as f64 * c.f.viewport.ticks_per_px;
+    let text = c.f.time_format.format_delta(dt.round() as i128);
+    let w = c.chip_width(&text);
+    if w + 4.0 < b - a {
+        let chip = Chip {
+            x: (a + b - w) / 2.0,
+            w,
+            hang: Hang::Free,
+        };
+        let colors = c.f.colors;
+        c.chip(
+            window,
+            cx,
+            chip,
+            text,
+            &[colors.ruler_bg, colors.zoom_region],
+            colors.text,
+        );
+    }
+}
+
+// Ruler chips -------------------------------------------------------------------
+
+/// The label lane along the top of the ruler, relative to the ruler's top.
+const LANE_TOP: f32 = 3.0;
+const LANE_HEIGHT: f32 = 16.0;
+/// Space between a chip's edge and its text.
+const CHIP_PAD: f32 = 5.0;
+/// Space kept between chips, and between chips and tick labels.
+const CHIP_GAP: f32 = 3.0;
+
+/// Which side of its line a chip hangs on. A free chip is centered on its
+/// line or moved off it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hang {
+    Right,
+    Left,
+    Free,
+}
+
+/// A box in the label lane, by its left edge and width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Chip {
+    x: f32,
+    w: f32,
+    hang: Hang,
+}
+
+impl Chip {
+    fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    /// Whether `other` comes within `CHIP_GAP` of this chip. Half a pixel of
+    /// slack lets chips placed exactly one gap apart pass.
+    fn hits(&self, other: &Chip) -> bool {
+        other.x + 0.5 < self.right() + CHIP_GAP && other.right() - 0.5 > self.x - CHIP_GAP
+    }
+}
+
+struct Flag {
+    /// Window x of the marker line.
+    line: f32,
+    chip: Option<Chip>,
+    text: String,
+}
+
+/// What the overlay puts in the ruler's label lane: the cursor pill, marker
+/// flags and the baseline delta. Laid out before painting so none of them
+/// overlap and tick labels can stay clear of them.
+struct RulerChips {
+    pill: Option<(Chip, String)>,
+    flags: Vec<Flag>,
+    delta: Option<(Chip, String)>,
+}
+
+impl RulerChips {
+    fn covers(&self, extent: Chip) -> bool {
+        let flags = self.flags.iter().filter_map(|f| f.chip);
+        let mut all = self.pill.iter().chain(&self.delta).map(|p| p.0).chain(flags);
+        all.any(|chip| chip.hits(&extent))
+    }
+}
+
+fn ruler_chips(c: &Ctx) -> RulerChips {
+    let lane = (c.left + 1.0, c.right - 1.0);
+    let in_view = |x: f32| x >= c.left - 1.0 && x <= c.right + 1.0;
+
+    // The cursor pill comes first and is centered on the cursor.
+    let pill =
+        c.f.cursor
+            .map(|t| (t, c.x(t as f64)))
+            .filter(|(_, x)| in_view(*x))
+            .map(|(t, x)| {
+                let text = c.f.time_format.format(t);
+                let w = c.chip_width(&text);
+                let chip = Chip {
+                    x: (x - w / 2.0).clamp(lane.0, (lane.1 - w).max(lane.0)),
+                    w,
+                    hang: Hang::Free,
+                };
+                (chip, text)
+            });
+    let pill_chip = pill.as_ref().map(|p| p.0);
+
+    let mut markers: Vec<(f32, &Marker)> =
+        c.f.markers
+            .iter()
+            .map(|m| (c.x(m.time as f64), m))
+            .filter(|(x, _)| in_view(*x))
+            .collect();
+    markers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut taken: Vec<Chip> = pill_chip.into_iter().collect();
+    let flags = markers
+        .into_iter()
+        .map(|(line, m)| {
+            let text = m.name.to_string();
+            let chip = place_flag(line, c.chip_width(&text), &taken, pill_chip, lane);
+            taken.extend(chip);
+            Flag { line, chip, text }
+        })
+        .collect();
+
+    // The delta between baseline and cursor, centered in the part of their
+    // span the pill leaves free, when it fits there.
+    let delta = match (c.f.baseline, c.f.cursor) {
+        (Some(base), Some(cur)) => {
+            let (xa, xb) = (c.x(base as f64), c.x(cur as f64));
+            let (mut a, mut b) = (xa.min(xb).max(c.left), xa.max(xb).min(c.right));
+            if let Some(p) = pill_chip {
+                if xb > xa {
+                    b = b.min(p.x);
+                } else {
+                    a = a.max(p.right());
+                }
+            }
+            let text = c.f.time_format.format_delta(cur as i128 - base as i128);
+            let w = c.chip_width(&text);
+            let chip = Chip {
+                x: (a + b - w) / 2.0,
+                w,
+                hang: Hang::Free,
+            };
+            let fits = b - a >= w + 2.0 * CHIP_GAP + 8.0 && !taken.iter().any(|t| t.hits(&chip));
+            fits.then_some((chip, text))
+        }
+        _ => None,
+    };
+
+    RulerChips { pill, flags, delta }
+}
+
+/// Where the flag for a marker line at `x` goes: hanging right of the line,
+/// else left of it, else beside the cursor pill when the pill is what is in
+/// the way. `None` when there is no room, and the marker shows as its line.
+fn place_flag(x: f32, w: f32, taken: &[Chip], pill: Option<Chip>, (lo, hi): (f32, f32)) -> Option<Chip> {
+    let mut options = vec![
+        Chip {
+            x,
+            w,
+            hang: Hang::Right,
+        },
+        Chip {
+            x: x - w,
+            w,
+            hang: Hang::Left,
+        },
+    ];
+    if let Some(p) = pill.filter(|p| x > p.x - w - CHIP_GAP && x < p.right() + w + CHIP_GAP) {
+        let after = Chip {
+            x: p.right() + CHIP_GAP,
+            w,
+            hang: Hang::Free,
+        };
+        let before = Chip {
+            x: p.x - CHIP_GAP - w,
+            w,
+            hang: Hang::Free,
+        };
+        if x >= p.x + p.w / 2.0 {
+            options.extend([after, before]);
+        } else {
+            options.extend([before, after]);
+        }
+    }
+    options
+        .into_iter()
+        .find(|o| o.x >= lo && o.right() <= hi && !taken.iter().any(|t| t.hits(o)))
 }
 
 /// The strips that take scrollbar clicks, in window coordinates.
@@ -736,4 +934,59 @@ fn paint_scrollbar(c: &Ctx, axis: ScrollAxis, bar: Bar, window: &mut Window) {
         window.paint_quad(fill(track, colors.muted.opacity(0.1)));
     }
     window.paint_quad(fill(thumb, colors.muted.opacity(alpha)).corner_radii(px(thickness / 2.0)));
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*` together with a gpui glob: that would shadow `#[test]`.
+    use super::{CHIP_GAP, Chip, Hang, place_flag};
+
+    const LANE: (f32, f32) = (0.0, 500.0);
+
+    fn chip(x: f32, w: f32) -> Chip {
+        Chip { x, w, hang: Hang::Free }
+    }
+
+    #[test]
+    fn a_flag_on_the_cursor_sits_beside_the_pill() {
+        // The cursor at 200 with its pill centered on it, a marker right there.
+        let pill = chip(175.0, 50.0);
+        let flag = place_flag(200.0, 30.0, &[pill], Some(pill), LANE).unwrap();
+        assert_eq!(flag, chip(225.0 + CHIP_GAP, 30.0));
+        // A marker just left of the cursor goes before the pill.
+        let flag = place_flag(190.0, 30.0, &[pill], Some(pill), LANE).unwrap();
+        assert_eq!(flag, chip(175.0 - CHIP_GAP - 30.0, 30.0));
+    }
+
+    #[test]
+    fn a_flag_hangs_right_then_left_of_its_line() {
+        let flag = place_flag(100.0, 30.0, &[], None, LANE).unwrap();
+        assert_eq!(flag.hang, Hang::Right);
+        assert_eq!(flag.x, 100.0);
+        // At the right edge it flips.
+        let flag = place_flag(490.0, 30.0, &[], None, LANE).unwrap();
+        assert_eq!((flag.hang, flag.x), (Hang::Left, 460.0));
+        // A flag already right of the line pushes the next one left.
+        let first = Chip {
+            x: 120.0,
+            w: 30.0,
+            hang: Hang::Right,
+        };
+        let flag = place_flag(110.0, 30.0, &[first], None, LANE).unwrap();
+        assert_eq!((flag.hang, flag.x), (Hang::Left, 80.0));
+    }
+
+    #[test]
+    fn a_crowded_flag_shows_as_its_line_alone() {
+        let taken = [chip(60.0, 40.0), chip(100.0, 40.0)];
+        assert_eq!(place_flag(100.0, 30.0, &taken, None, LANE), None);
+    }
+
+    #[test]
+    fn chips_keep_a_gap() {
+        let a = chip(0.0, 10.0);
+        assert!(a.hits(&chip(10.0 + CHIP_GAP - 1.0, 5.0)));
+        assert!(!a.hits(&chip(10.0 + CHIP_GAP, 5.0)));
+        assert!(!a.hits(&chip(-5.0 - CHIP_GAP, 5.0)));
+    }
 }
