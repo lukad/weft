@@ -7,11 +7,12 @@
 use std::sync::Arc;
 
 use gpui_kit::*;
+use weft_core::analog::{self, Analog, Envelope, Interpolation, Scale, to_f64};
 use weft_core::format::format_value;
 use weft_core::model::{Encoding, EnumMap, Time};
-use weft_core::query::{Segment, segments};
+use weft_core::query::{Segment, change_at_from, change_at_near, segments};
 use weft_core::timefmt::TimeFormat;
-use weft_core::value::{Logic, Unknown};
+use weft_core::value::{Logic, Unknown, format_real};
 use weft_core::{Format, FormatContext, SignalData, Span, Viewport};
 
 use crate::document::Marker;
@@ -35,6 +36,15 @@ pub struct RowPaint {
     pub selected: bool,
     /// Set for a group header.
     pub group: Option<GroupLane>,
+    /// Set for a signal drawn as a trace of its values.
+    pub analog: Option<AnalogLane>,
+}
+
+/// How an analog row draws.
+pub struct AnalogLane {
+    pub settings: Analog,
+    /// `None` while it is being built.
+    pub envelope: Option<Arc<Envelope>>,
 }
 
 /// What a group header's lane shows.
@@ -109,6 +119,11 @@ impl Ctx<'_> {
     fn x(&self, t: f64) -> f32 {
         let x = self.left as f64 + self.f.viewport.x_of(t);
         x.clamp(self.left as f64 - 50.0, self.right as f64 + 50.0) as f32
+    }
+
+    /// Window x of time `t`, unclamped, for callers that clip themselves.
+    fn raw_x(&self, t: Time) -> f64 {
+        self.left as f64 + self.f.viewport.x_of(t as f64)
     }
 
     fn quad(&self, window: &mut Window, x: f32, y: f32, w: f32, h: f32, color: Hsla) {
@@ -343,6 +358,13 @@ fn paint_grid(c: &Ctx, rows_top: f32, window: &mut Window) {
 
 // Rows -------------------------------------------------------------------------
 
+/// The top and bottom of what a row at `y` draws, inside its padding. Tall
+/// rows keep the padding of a one unit row.
+fn padded(c: &Ctx, y: f32, height: f32) -> (f32, f32) {
+    let pad = (c.f.row_height * 0.2).round().max(3.0);
+    (y + pad, y + height - pad)
+}
+
 fn paint_row(c: &Ctx, row: &RowPaint, y: f32, window: &mut Window, cx: &mut App) {
     if let Some(group) = &row.group {
         paint_group(c, row, group, y, window);
@@ -351,14 +373,15 @@ fn paint_row(c: &Ctx, row: &RowPaint, y: f32, window: &mut Window, cx: &mut App)
     let Some(signal) = &row.signal else {
         return;
     };
-    // Tall rows keep the padding of a one unit row.
-    let pad = (c.f.row_height * 0.2).round().max(3.0);
-    let top = y + pad;
-    let bottom = y + row.height - pad;
-    let (t0, t1) = visible_times(c);
     if signal.change_count() == 0 {
         return;
     }
+    if let Some(lane) = &row.analog {
+        paint_analog(c, row, lane, signal.as_ref(), y, window);
+        return;
+    }
+    let (top, bottom) = padded(c, y, row.height);
+    let (t0, t1) = visible_times(c);
     // Values narrower than this many pixels merge into a dense run. Buses
     // need more room than levels before a value reads as one.
     let min_px = match row.encoding {
@@ -383,8 +406,7 @@ fn paint_group(c: &Ctx, row: &RowPaint, group: &GroupLane, y: f32, window: &mut 
     if !group.collapsed || group.members.is_empty() {
         return;
     }
-    let pad = (c.f.row_height * 0.2).round().max(3.0);
-    let (top, bottom) = (y + pad, y + row.height - pad);
+    let (top, bottom) = padded(c, y, row.height);
     let (t0, t1) = visible_times(c);
     // One cell per pixel column: 1 for a change, 2 for a dense run.
     let columns = c.width.ceil().max(0.0) as usize + 1;
@@ -680,6 +702,475 @@ fn paint_bus<'a>(
     }
 }
 
+// Analog -----------------------------------------------------------------------
+
+/// Width of an analog trace.
+const TRACE_WIDTH: f32 = 1.5;
+
+/// Interpolated pieces narrower than this many pixels are drawn as columns.
+/// Their slope does not show at that width, and a path with thousands of
+/// points takes milliseconds to tessellate.
+const NARROW_SLOPE: f64 = 2.0;
+
+/// Where values land between the top and bottom of an analog row.
+#[derive(Clone, Copy)]
+struct Plot {
+    lo: f64,
+    hi: f64,
+    top: f32,
+    bottom: f32,
+}
+
+impl Plot {
+    fn y(&self, v: f64) -> f32 {
+        let f = ((v - self.lo) / (self.hi - self.lo)).clamp(0.0, 1.0);
+        self.bottom - f as f32 * (self.bottom - self.top)
+    }
+}
+
+/// How the values of an analog row map to its lane, or `None` while its
+/// envelope is being built.
+fn analog_plot(
+    c: &Ctx,
+    row: &RowPaint,
+    lane: &AnalogLane,
+    signal: &dyn SignalData,
+    top: f32,
+    bottom: f32,
+) -> Option<Plot> {
+    let envelope = lane.envelope.as_ref()?;
+    // A signal without a single known value still draws its x spans.
+    let whole = envelope.whole().unwrap_or((0.0, 1.0));
+    let (lo, hi) = match lane.settings.scale {
+        Scale::Signal => whole,
+        Scale::Visible => {
+            let (t0, t1) = visible_times(c);
+            let k0 = signal.change_at(t0).unwrap_or(0);
+            let k1 = signal.change_at(t1).map_or(0, |k| k + 1);
+            let r = envelope.range(signal, &row.format, k0, k1);
+            if r.is_empty() { whole } else { (r.min, r.max) }
+        }
+    };
+    // Infinities pin to the edges rather than flatten everything else.
+    let limit = f64::MAX / 4.0;
+    let (lo, hi) = (lo.clamp(-limit, limit), hi.clamp(-limit, limit));
+    let (lo, hi) = if lo < hi {
+        (lo, hi)
+    } else {
+        // A signal that holds one value draws it across the middle.
+        let d = if lo == 0.0 { 1.0 } else { lo.abs() / 2.0 };
+        (lo - d, hi + d)
+    };
+    Some(Plot { lo, hi, top, bottom })
+}
+
+/// A bus or real drawn as a trace of its values. Values that hold for a
+/// pixel or more are drawn exactly. Where changes crowd closer, each pixel
+/// column spans the smallest to the largest value under it, read from the
+/// envelope. Columns are logical pixels: device pixel columns cost twice the
+/// quads on a Retina screen for little to see.
+fn paint_analog(c: &Ctx, row: &RowPaint, lane: &AnalogLane, signal: &dyn SignalData, y: f32, window: &mut Window) {
+    let (top, bottom) = padded(c, y, row.height);
+    let (Some(envelope), Some(plot)) = (&lane.envelope, analog_plot(c, row, lane, signal, top, bottom)) else {
+        // Still building: show where the signal has values, as a dense run.
+        c.dense(window, c.x(signal.time_at(0) as f64), c.right, top, bottom, row.color);
+        return;
+    };
+    let colors = c.f.colors;
+    let has_zero = plot.lo < 0.0 && plot.hi > 0.0;
+    let base = if has_zero { plot.y(0.0) } else { bottom };
+    if has_zero {
+        c.hline(window, c.left, c.right, base, 1.0, colors.grid);
+    }
+    let mut trace = Trace {
+        c,
+        plot,
+        base,
+        color: row.color,
+        fill: row.color.opacity(if colors.dark { 0.12 } else { 0.09 }),
+        last: None,
+        run: None,
+        line: PathBuilder::stroke(px(TRACE_WIDTH)).with_style(PathStyle::Stroke(StrokeOptions {
+            line_width: TRACE_WIDTH,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        })),
+        area: PathBuilder::fill(),
+        pen: None,
+        used: false,
+        next_column: 0,
+    };
+    let linear = lane.settings.interpolation == Interpolation::Linear;
+    let n = signal.change_count();
+    let (t0, t1) = visible_times(c);
+    // The changes are walked here rather than through `segments`, which
+    // would search the dense runs once more only to find where they end.
+    let column_dt = c.f.viewport.ticks_per_px;
+    let mut k = signal.change_at(t0).unwrap_or(0);
+    while k < n {
+        let start = signal.time_at(k);
+        if start > t1 {
+            break;
+        }
+        let end = if k + 1 < n {
+            signal.time_at(k + 1)
+        } else {
+            c.f.span.end.max(start)
+        };
+        if k + 1 < n && ((end - start) as f64) < column_dt {
+            k = trace.dense(window, signal, envelope, &row.format, k);
+            continue;
+        }
+        let value = signal.value(k);
+        match to_f64(&value, &row.format) {
+            None => trace.unknown(window, c.x(start as f64), c.x(end as f64), value.unknown()),
+            Some(v) if linear => {
+                // Toward the next value. An unknown one holds this value
+                // until it starts.
+                let next = (k + 1 < n)
+                    .then(|| to_f64(&signal.value(k + 1), &row.format))
+                    .flatten()
+                    .unwrap_or(v);
+                trace.slope(window, c.raw_x(start), v, c.raw_x(end), next);
+            }
+            Some(v) => trace.step(window, c.x(start as f64), c.x(end as f64), v),
+        }
+        k += 1;
+    }
+    trace.finish(window);
+}
+
+/// The top and bottom of the scale of each analog row tall enough to spare
+/// the room. They go in the overlay, so the traces never cross them.
+fn paint_analog_scales(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
+    let size = c.f.font_size * 0.85;
+    let text_h = size.as_f32() * 1.25;
+    for row in &c.f.rows {
+        let (Some(lane), Some(signal)) = (&row.analog, &row.signal) else {
+            continue;
+        };
+        if row.height < 2.0 * c.f.row_height - 0.5 {
+            continue;
+        }
+        let y = rows_top + row.top;
+        let (top, bottom) = padded(c, y, row.height);
+        let Some(plot) = analog_plot(c, row, lane, signal.as_ref(), top, bottom) else {
+            continue;
+        };
+        for (v, ty) in [(plot.hi, y + 1.0), (plot.lo, y + row.height - 1.0 - text_h)] {
+            let text = format_real(v);
+            let x = c.px.snap(c.left + 2.0);
+            let w = c.text_width(text.chars().count()) * 0.85 + 6.0;
+            window.paint_quad(fill(rect(x, ty, w, text_h), c.f.colors.bg.opacity(0.8)).corner_radii(px(3.)));
+            c.text(window, cx, text, (x + 3.0, ty), c.f.colors.muted, size);
+        }
+    }
+}
+
+/// The pieces of one row's analog trace. Steps and dense columns are quads,
+/// interpolated lines one path, with a faint area under the trace.
+struct Trace<'a> {
+    c: &'a Ctx<'a>,
+    plot: Plot,
+    /// Where the area under the trace ends: zero, or the bottom of the lane.
+    base: f32,
+    color: Hsla,
+    fill: Hsla,
+    /// The top and bottom of the last piece, so the next one can join it.
+    /// `None` after an unknown value.
+    last: Option<(f32, f32)>,
+    /// Dense columns waiting to be drawn, merged while they match.
+    run: Option<Column>,
+    line: PathBuilder,
+    area: PathBuilder,
+    /// The end of the line so far.
+    pen: Option<Point<Pixels>>,
+    used: bool,
+    /// The first pixel column after the dense columns drawn so far.
+    /// Values that follow start no further left.
+    next_column: i64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Column {
+    x0: f32,
+    x1: f32,
+    top: f32,
+    bottom: f32,
+    /// Whether the column holds a known value, drawn from `top` to `bottom`.
+    known: bool,
+    /// Whether it holds an x or z.
+    unknown: bool,
+}
+
+impl Trace<'_> {
+    /// Where the next piece may start: the canvas edge, or the end of the
+    /// dense columns before it.
+    fn drawn_to(&self) -> f32 {
+        self.c.left + self.next_column as f32
+    }
+
+    /// A vertical stroke at `x` from the last piece to `y`, so the trace has
+    /// no gaps.
+    fn join(&self, window: &mut Window, x: f32, y: f32) {
+        let Some((a, b)) = self.last else {
+            return;
+        };
+        if (a..=b).contains(&y) || x < self.c.left - 1.0 {
+            return;
+        }
+        let from = y.clamp(a, b);
+        let w = TRACE_WIDTH / 2.0;
+        self.c
+            .vline(window, x, from.min(y) - w, from.max(y) + w, TRACE_WIDTH, self.color);
+    }
+
+    /// A value held from `x0` to `x1`.
+    fn step(&mut self, window: &mut Window, x0: f32, x1: f32, v: f64) {
+        self.flush(window);
+        let c = self.c;
+        let y = self.plot.y(v);
+        let (a, b) = (c.px.snap(x0.max(self.drawn_to())), c.px.snap(x1.min(c.right + 2.0)));
+        if b > a {
+            c.quad(window, a, y.min(self.base), b - a, (self.base - y).abs(), self.fill);
+            c.hline(window, a, b, y, TRACE_WIDTH, self.color);
+            self.join(window, a, y);
+        }
+        self.last = Some((y, y));
+    }
+
+    /// A straight line from `va` at `xa` to `vb` at `xb`.
+    fn slope(&mut self, window: &mut Window, xa: f64, va: f64, xb: f64, vb: f64) {
+        let c = self.c;
+        let (ya, yb) = (self.plot.y(va), self.plot.y(vb));
+        // Clipped just outside the canvas, so far off points never reach
+        // the tessellator.
+        if xb - xa < NARROW_SLOPE {
+            let (x0, x1) = (
+                xa.max(self.drawn_to() as f64) as f32,
+                xb.min(c.right as f64 + 2.0) as f32,
+            );
+            if x1 > x0 {
+                self.push_column(window, x0, x1, Some((ya.min(yb), ya.max(yb))), false);
+            }
+            self.pen = None;
+            return;
+        }
+        self.flush(window);
+        let Some((xa, ya, xb, yb)) = clip(xa, ya, xb, yb, self.drawn_to() as f64, c.right as f64 + 2.0) else {
+            self.last = Some((yb, yb));
+            return;
+        };
+        self.join(window, xa, ya);
+        let (pa, pb) = (point(px(xa), px(ya)), point(px(xb), px(yb)));
+        if self.pen != Some(pa) {
+            self.line.move_to(pa);
+        }
+        self.line.line_to(pb);
+        self.pen = Some(pb);
+        let (ba, bb) = (point(px(xb), px(self.base)), point(px(xa), px(self.base)));
+        self.area.add_polygon(&[pa, pb, ba, bb], true);
+        self.used = true;
+        self.last = Some((yb, yb));
+    }
+
+    /// An x or z value from `x0` to `x1`. The trace breaks there.
+    fn unknown(&mut self, window: &mut Window, x0: f32, x1: f32, kind: Option<Unknown>) {
+        self.flush(window);
+        let c = self.c;
+        let colors = c.f.colors;
+        let (a, b) = (x0.max(self.drawn_to()), x1.min(c.right));
+        let (top, bottom) = (self.plot.top, self.plot.bottom);
+        if matches!(kind, Some(Unknown::HighZ)) {
+            c.hline(window, a, b, (top + bottom) / 2.0, TRACE_WIDTH, colors.z);
+        } else {
+            c.quad(window, a, top, b - a, bottom - top, colors.x.opacity(0.22));
+            c.hline(window, a, b, top, 1.0, colors.x);
+            c.hline(window, a, b, bottom, 1.0, colors.x);
+        }
+        self.last = None;
+        self.pen = None;
+    }
+
+    /// Changes too close to draw one by one, from change `k` on: a column
+    /// per pixel from the smallest to the largest value under it,
+    /// until a value holds across a whole column. Returns the change to go
+    /// on from, which never makes the caller draw a column twice.
+    fn dense(
+        &mut self,
+        window: &mut Window,
+        signal: &dyn SignalData,
+        envelope: &Envelope,
+        format: &Format,
+        k: usize,
+    ) -> usize {
+        let c = self.c;
+        let vp = &c.f.viewport;
+        let column_x = |i: i64| c.left + i as f32;
+        let time = |x: f32| (vp.start + (x - c.left) as f64 * vp.ticks_per_px).max(0.0);
+        let last = (c.right - c.left).ceil() as i64;
+        let mut i = ((c.x(signal.time_at(k) as f64) - c.left).floor() as i64).max(self.next_column);
+        // Each column runs from the value in effect at its left edge through
+        // the last change before its right edge. Neighbouring columns share
+        // an edge, so each search starts near where the one before ended.
+        let mut k0 = change_at_near(signal, time(column_x(i)) as Time, 0, k);
+        let mut width = 0;
+        while i < last {
+            let right = time(column_x(i + 1));
+            // Columns tend to hold as many changes as the one before.
+            let k1 = change_at_near(signal, (right.ceil() as Time).saturating_sub(1), k0, k0 + width);
+            let r = envelope.range(signal, format, k0, k1 + 1);
+            self.column(window, column_x(i), column_x(i + 1), r);
+            i += 1;
+            self.next_column = i;
+            if k1 == k0 {
+                return k0;
+            }
+            width = k1 - k0;
+            k0 = change_at_from(signal, right as Time, k1);
+        }
+        signal.change_count()
+    }
+
+    fn column(&mut self, window: &mut Window, x0: f32, x1: f32, r: analog::Range) {
+        let ys = (!r.is_empty()).then(|| (self.plot.y(r.max), self.plot.y(r.min)));
+        self.push_column(window, x0, x1, ys, r.unknown);
+    }
+
+    /// A column from `x0` to `x1` spanning `ys`, top and bottom, or no known
+    /// value. Columns that match the one before merge into one quad.
+    fn push_column(&mut self, window: &mut Window, x0: f32, x1: f32, ys: Option<(f32, f32)>, unknown: bool) {
+        // On device pixels, so neighbouring columns meet without a seam.
+        let px = self.c.px;
+        let (x0, x1) = (px.snap(x0), px.snap(x1).max(px.snap(x0) + px.line(1.0)));
+        let mut col = Column {
+            x0,
+            x1,
+            top: 0.0,
+            bottom: 0.0,
+            known: ys.is_some(),
+            unknown,
+        };
+        if let Some((top, bottom)) = ys {
+            // Reach back to the last piece so the trace stays connected.
+            let (mut a, mut b) = self
+                .last
+                .map_or((top, bottom), |(pa, pb)| (top.min(pb), bottom.max(pa)));
+            // At least as thick as the trace elsewhere.
+            if b - a < TRACE_WIDTH {
+                let mid = (a + b) / 2.0;
+                (a, b) = (mid - TRACE_WIDTH / 2.0, mid + TRACE_WIDTH / 2.0);
+            }
+            (col.top, col.bottom) = (self.c.px.snap(a), self.c.px.snap(b));
+            self.last = Some((top, bottom));
+        } else {
+            self.last = None;
+        }
+        match &mut self.run {
+            Some(run)
+                if run.x1 == x0
+                    && (run.top, run.bottom, run.known, run.unknown)
+                        == (col.top, col.bottom, col.known, col.unknown) =>
+            {
+                run.x1 = x1;
+            }
+            _ => {
+                self.flush(window);
+                self.run = Some(col);
+            }
+        }
+    }
+
+    fn flush(&mut self, window: &mut Window) {
+        let Some(col) = self.run.take() else {
+            return;
+        };
+        let c = self.c;
+        let w = col.x1 - col.x0;
+        let (top, bottom) = (self.plot.top, self.plot.bottom);
+        if col.unknown {
+            c.quad(window, col.x0, top, w, bottom - top, c.f.colors.x.opacity(0.22));
+        }
+        if col.known {
+            let (a, b) = (col.top.min(self.base), col.bottom.max(self.base));
+            c.quad(window, col.x0, a, w, b - a, self.fill);
+            c.quad(window, col.x0, col.top, w, col.bottom - col.top, self.color);
+        }
+    }
+
+    fn finish(mut self, window: &mut Window) {
+        self.flush(window);
+        if !self.used {
+            return;
+        }
+        if let Ok(p) = self.area.build() {
+            window.paint_path(p, self.fill);
+        }
+        if let Ok(p) = self.line.build() {
+            window.paint_path(p, self.color);
+        }
+    }
+}
+
+/// The part of the line from (`xa`, `ya`) to (`xb`, `yb`) between `x = lo`
+/// and `x = hi`.
+fn clip(xa: f64, ya: f32, xb: f64, yb: f32, lo: f64, hi: f64) -> Option<(f32, f32, f32, f32)> {
+    if xb < lo || xa > hi || xb < xa {
+        return None;
+    }
+    let at = |x: f64| {
+        if xb > xa {
+            ya + ((x - xa) / (xb - xa)) as f32 * (yb - ya)
+        } else {
+            ya
+        }
+    };
+    let (x0, x1) = (xa.max(lo), xb.min(hi));
+    Some((x0 as f32, at(x0), x1 as f32, at(x1)))
+}
+
+/// A dot where the cursor crosses each analog trace.
+fn paint_analog_dots(c: &Ctx, rows_top: f32, cursor: Time, window: &mut Window) {
+    let x = c.x(cursor as f64);
+    for row in &c.f.rows {
+        let (Some(lane), Some(signal)) = (&row.analog, &row.signal) else {
+            continue;
+        };
+        let (top, bottom) = padded(c, rows_top + row.top, row.height);
+        let Some(plot) = analog_plot(c, row, lane, signal.as_ref(), top, bottom) else {
+            continue;
+        };
+        let Some(v) = analog_value_at(signal.as_ref(), &row.format, lane.settings, cursor) else {
+            continue;
+        };
+        let y = plot.y(v);
+        let r = 3.5;
+        let ring = r + 1.5;
+        window.paint_quad(fill(rect(x - ring, y - ring, 2.0 * ring, 2.0 * ring), c.f.colors.bg).corner_radii(px(ring)));
+        window.paint_quad(fill(rect(x - r, y - r, 2.0 * r, 2.0 * r), row.color).corner_radii(px(r)));
+    }
+}
+
+/// The value an analog trace shows at `t`: the value in effect, or for an
+/// interpolated trace the point on the line toward the next one.
+fn analog_value_at(signal: &dyn SignalData, format: &Format, settings: Analog, t: Time) -> Option<f64> {
+    let k = signal.change_at(t)?;
+    let v = to_f64(&signal.value(k), format)?;
+    if settings.interpolation == Interpolation::Step || k + 1 >= signal.change_count() {
+        return Some(v);
+    }
+    let Some(next) = to_f64(&signal.value(k + 1), format) else {
+        return Some(v);
+    };
+    let (ta, tb) = (signal.time_at(k), signal.time_at(k + 1));
+    let f = if tb > ta {
+        (t - ta) as f64 / (tb - ta) as f64
+    } else {
+        0.0
+    };
+    Some(v + (next - v) * f)
+}
+
 // Overlay ----------------------------------------------------------------------
 
 fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window, cx: &mut App) {
@@ -687,6 +1178,13 @@ fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window
     let top = c.bounds.top().as_f32();
     let bottom = c.bounds.bottom().as_f32();
     let in_view = |x: f32| x >= c.left - 1.0 && x <= c.right + 1.0;
+    let rows = Bounds::new(
+        point(c.bounds.left(), px(rows_top)),
+        size(px(c.width), px(bottom - rows_top)),
+    );
+    window.with_content_mask(Some(ContentMask { bounds: rows }), |window| {
+        paint_analog_scales(c, rows_top, window, cx);
+    });
 
     // Ruler drag: the range that will be zoomed to. Its label comes later.
     if let Some((a, b)) = c.f.zoom_drag {
@@ -753,11 +1251,14 @@ fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window
         }
     }
 
-    // Cursor and its time pill.
+    // Cursor and its time pill, and where it crosses analog traces.
     if let Some(cur) = c.f.cursor {
         let x = c.x(cur as f64);
         if in_view(x) {
             c.vline(window, x, top, bottom, 1.0, colors.cursor);
+            window.with_content_mask(Some(ContentMask { bounds: rows }), |window| {
+                paint_analog_dots(c, rows_top, cur, window);
+            });
         }
     }
     if let Some((chip, text)) = &chips.pill {

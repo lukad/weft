@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::analog::Analog;
 use crate::format::{Format, Gray};
 use crate::model::Time;
 use crate::value::Radix;
 use crate::viewport::Viewport;
 
 pub const EXTENSION: &str = "weft";
-/// 2 added groups and row heights.
+/// 2 added groups, row heights and analog rows.
 pub const VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -68,6 +69,9 @@ pub struct SignalEntry {
     /// Height in row units, when taller than one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u8>,
+    /// How the signal is drawn as a trace, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analog: Option<Analog>,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -197,6 +201,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analog::{Interpolation, Scale};
 
     #[test]
     fn round_trip() {
@@ -213,6 +218,10 @@ mod tests {
             color: Some(3),
             alias: Some("PC".into()),
             height: Some(3),
+            analog: Some(Analog {
+                interpolation: Interpolation::Linear,
+                scale: Scale::Visible,
+            }),
             ..Default::default()
         });
         v.signals.push(SignalEntry {
@@ -240,6 +249,8 @@ mod tests {
         // Defaults stay out of the file.
         assert!(!text.contains("reverse"));
         assert!(text.contains("gray = \"decode\""));
+        assert!(text.contains("interpolation = \"linear\""));
+        assert_eq!(text.matches("interpolation").count(), 1);
         assert_eq!(v.signals[2].format(Radix::Hex).frac_bits, 12);
         assert_eq!(v.signals[1].format(Radix::Oct), Format::new(Radix::Oct));
     }

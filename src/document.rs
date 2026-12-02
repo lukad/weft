@@ -1,10 +1,11 @@
 //! One open waveform: its data plus everything the user set up around it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
+use weft_core::analog::{Analog, Envelope};
 use weft_core::model::{Encoding, EnumMap, Time, VarId};
 use weft_core::query::{next_edge, prev_edge};
 use weft_core::search::SearchIndex;
@@ -57,7 +58,12 @@ pub struct SignalRow {
     pub format: Format,
     /// Height in row units, 1 to `MAX_UNITS`.
     pub height: u8,
+    /// Drawn as a trace of its values, when set.
+    pub analog: Option<Analog>,
 }
+
+/// The height a one unit row grows to when it turns analog.
+pub const ANALOG_UNITS: u8 = 3;
 
 impl SignalRow {
     /// The bus width, or `None` for reals, strings and events.
@@ -67,7 +73,41 @@ impl SignalRow {
             _ => None,
         }
     }
+
+    /// Whether the values read as numbers worth plotting: buses and reals.
+    pub fn can_be_analog(&self) -> bool {
+        matches!(self.encoding, Encoding::Bits(w) if w > 1) || self.encoding == Encoding::Real
+    }
+
+    /// The analog settings that apply. A row keeps its setting when a reload
+    /// turns its signal into one that cannot be plotted, but draws as usual.
+    pub fn analog_in_effect(&self) -> Option<Analog> {
+        self.analog.filter(|_| self.can_be_analog())
+    }
+
+    /// Turns analog display on with `analog`, or off with `None`. A one unit
+    /// row grows so the trace has room, and shrinks back when turned off.
+    pub fn set_analog(&mut self, analog: Option<Analog>) {
+        if !self.can_be_analog() {
+            return;
+        }
+        match (self.analog.is_some(), analog.is_some()) {
+            (false, true) if self.height == 1 => self.height = ANALOG_UNITS,
+            (true, false) if self.height == ANALOG_UNITS => self.height = 1,
+            _ => {}
+        }
+        self.analog = analog;
+    }
+
+    /// What its envelope is cached under, when it is drawn analog.
+    fn envelope_key(&self) -> Option<EnvelopeKey> {
+        self.analog_in_effect()?;
+        Some((self.signal?, self.format))
+    }
 }
+
+/// Envelopes depend on the signal and on how its values read.
+type EnvelopeKey = (SignalId, Format);
 
 impl Row {
     pub fn label(&self) -> SharedString {
@@ -210,6 +250,9 @@ pub struct Document {
     /// Counts reloads, so undo knows when rows need resolving again.
     wave_gen: u64,
     loading: Option<Task<()>>,
+    /// Envelopes of the analog rows, and the ones being built.
+    envelopes: HashMap<EnvelopeKey, Arc<Envelope>>,
+    envelope_tasks: HashMap<EnvelopeKey, Task<()>>,
     _search_task: Option<Task<()>>,
 }
 
@@ -245,6 +288,8 @@ impl Document {
             edit_start: None,
             wave_gen: 0,
             loading: None,
+            envelopes: HashMap::new(),
+            envelope_tasks: HashMap::new(),
             _search_task: None,
         };
         doc.build_search(cx);
@@ -327,6 +372,7 @@ impl Document {
         outline::normalize(&mut self.rows);
         let shown = outline::shown(&self.rows, |i| self.is_folded(i));
         self.layout = Layout::build(shown.into_iter().map(|i| (i, self.rows[i].units() as u32)));
+        self.prune_envelopes();
     }
 
     /// Whether the row at `ix` is a folded group.
@@ -475,6 +521,7 @@ impl Document {
                 enum_map: v.enum_map.clone(),
                 format,
                 height: 1,
+                analog: None,
             }),
         }
     }
@@ -514,6 +561,56 @@ impl Document {
 
     pub fn is_loading_signals(&self) -> bool {
         self.signal_ids().any(|s| !self.wave.is_loaded(s))
+    }
+
+    /// The envelope of an analog row, once it is built.
+    pub fn envelope(&self, s: &SignalRow) -> Option<Arc<Envelope>> {
+        self.envelopes.get(&s.envelope_key()?).cloned()
+    }
+
+    /// Builds the envelopes that analog rows in view lack, off the UI
+    /// thread. Rows out of view wait until they scroll in. Call it on every
+    /// frame. It is cheap when there is nothing to build.
+    pub fn build_envelopes(&mut self, cx: &mut Context<Self>) {
+        if self.row_height <= 0.0 {
+            return;
+        }
+        let y0 = self.scroll_y / self.row_height;
+        let y1 = (self.scroll_y + self.view_height) / self.row_height;
+        let wanted: Vec<EnvelopeKey> = self.layout.lines()[self.layout.visible(y0, y1)]
+            .iter()
+            .filter_map(|l| self.rows[l.row].as_signal()?.envelope_key())
+            .filter(|key| !self.envelopes.contains_key(key) && !self.envelope_tasks.contains_key(key))
+            .collect();
+        for key in wanted {
+            // A signal still loading gets its envelope on a later frame.
+            let Some(data) = self.wave.signal(key.0) else {
+                continue;
+            };
+            let task = cx.spawn(async move |this, cx| {
+                let envelope = cx
+                    .background_spawn(async move { Envelope::build(data.as_ref(), &key.1) })
+                    .await;
+                this.update(cx, |d, cx| {
+                    d.envelope_tasks.remove(&key);
+                    d.envelopes.insert(key, Arc::new(envelope));
+                    cx.notify();
+                })
+                .ok();
+            });
+            self.envelope_tasks.insert(key, task);
+        }
+    }
+
+    /// Drops the envelopes no row draws with any more. Dropping a task
+    /// cancels its build.
+    fn prune_envelopes(&mut self) {
+        if self.envelopes.is_empty() && self.envelope_tasks.is_empty() {
+            return;
+        }
+        let used: HashSet<EnvelopeKey> = self.rows.iter().filter_map(|r| r.as_signal()?.envelope_key()).collect();
+        self.envelopes.retain(|k, _| used.contains(k));
+        self.envelope_tasks.retain(|k, _| used.contains(k));
     }
 
     // Selection ------------------------------------------------------------
@@ -1106,6 +1203,7 @@ impl Document {
                     RowKind::Signal(s) => {
                         entry.path = s.path.clone();
                         entry.height = (s.height > 1).then_some(s.height);
+                        entry.analog = s.analog;
                         entry.set_format(&s.format);
                     }
                     RowKind::Group => {
@@ -1147,6 +1245,7 @@ impl Document {
                 };
                 if let Some(s) = row.as_signal_mut() {
                     s.height = entry.height.unwrap_or(1).clamp(1, MAX_UNITS);
+                    s.analog = entry.analog;
                 }
                 row
             };
@@ -1196,6 +1295,7 @@ impl Document {
                 enum_map: None,
                 format,
                 height: 1,
+                analog: None,
             }),
         }
     }
@@ -1204,6 +1304,8 @@ impl Document {
     pub fn replace_wave(&mut self, wave: Arc<Waveform>, cx: &mut Context<Self>) {
         self.wave = wave;
         self.wave_gen += 1;
+        self.envelopes.clear();
+        self.envelope_tasks.clear();
         let old = std::mem::take(&mut self.rows);
         self.rows = self.resolve_rows(old);
         self.relayout();
@@ -1332,6 +1434,7 @@ impl Document {
                 };
                 if let Some(new) = row.as_signal_mut() {
                     new.height = s.height;
+                    new.analog = s.analog;
                 }
                 row.id = r.id;
                 row.depth = r.depth;
@@ -1356,6 +1459,7 @@ mod tests {
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use std::path::Path;
     use std::sync::Arc;
+    use weft_core::analog::{Analog, Interpolation, Scale};
     use weft_core::{OpenOptions, Progress, Radix, VarId, Waveform};
 
     fn load() -> Arc<Waveform> {
@@ -1629,6 +1733,72 @@ mod tests {
             assert_eq!(outline(d), before);
             assert!(d.is_folded(1));
             assert_eq!(d.layout().lines().len(), 3);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn analog_rows_grow_save_and_reload(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        let linear = Analog {
+            interpolation: Interpolation::Linear,
+            scale: Scale::Visible,
+        };
+        doc.update(cx, |d, cx| {
+            // clk, count[7:0], bus[3:0], temp (real) and tick (event).
+            d.add_vars(&vars[..5], None, cx);
+            // Edits of an unselected row reach only that row.
+            d.select_row(0, SelectMode::Replace);
+            let ids: Vec<_> = d.rows.iter().map(|r| r.id).collect();
+            for &id in &ids {
+                d.edit_signals(id, |s| s.set_analog(Some(Analog::default())));
+            }
+            let analog: Vec<_> = d.rows.iter().map(|r| r.as_signal().unwrap().analog.is_some()).collect();
+            assert_eq!(analog, [false, true, true, true, false]);
+            let units: Vec<_> = d.rows.iter().map(|r| r.units()).collect();
+            assert_eq!(units, [1, 3, 3, 3, 1]);
+
+            // Turning it off shrinks the row back, unless it was resized.
+            d.edit_signals(ids[2], |s| s.set_analog(None));
+            assert_eq!(d.rows[2].units(), 1);
+            d.edit_signals(ids[3], |s| s.height = 5);
+            d.edit_signals(ids[3], |s| s.set_analog(None));
+            assert_eq!(d.rows[3].units(), 5);
+            assert!(d.undo(cx));
+            assert!(d.undo(cx));
+            assert_eq!(d.rows[3].units(), 3);
+            d.edit_signals(ids[3], |s| s.set_analog(Some(linear)));
+
+            let view = d.to_view_file();
+            assert_eq!(view.signals[1].analog, Some(Analog::default()));
+            assert_eq!(view.signals[2].analog, None);
+            assert_eq!(view.signals[3].analog, Some(linear));
+            let text = view.to_toml().unwrap();
+            let view = weft_core::view_file::ViewFile::from_toml(&text).unwrap();
+            d.apply_view(&view, cx);
+            assert_eq!(d.rows[3].as_signal().unwrap().analog, Some(linear));
+            assert_eq!(d.rows[3].units(), 3);
+
+            d.replace_wave(load(), cx);
+            assert_eq!(d.rows[1].as_signal().unwrap().analog, Some(Analog::default()));
+            assert_eq!(d.rows[3].as_signal().unwrap().analog, Some(linear));
+        });
+
+        // Envelopes get built for the analog rows in view.
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            d.set_row_layout(600.0, 20.0);
+            d.build_envelopes(cx);
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            let built: Vec<_> = d
+                .rows
+                .iter()
+                .map(|r| d.envelope(r.as_signal().unwrap()).is_some())
+                .collect();
+            assert_eq!(built, [false, true, false, true, false]);
+            let temp = d.envelope(d.rows[3].as_signal().unwrap()).unwrap();
+            assert_eq!(temp.whole(), Some((-2.25, 1.5)));
         });
     }
 

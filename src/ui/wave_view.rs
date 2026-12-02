@@ -14,6 +14,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use weft_core::analog::{Analog, Interpolation, Scale};
 use weft_core::format::format_value;
 use weft_core::format::{Gray, MAX_FRAC_BITS};
 use weft_core::model::{Encoding, Time};
@@ -27,7 +28,7 @@ use crate::outline::Slot;
 use crate::settings::Store;
 use crate::theme::{SIGNAL_COLOR_NAMES, WaveColors};
 use crate::ui::hierarchy::VarDrag;
-use crate::ui::paint::{self, Frame, GroupLane, MAX_ACTIVITY, RULER_HEIGHT, RowPaint};
+use crate::ui::paint::{self, AnalogLane, Frame, GroupLane, MAX_ACTIVITY, RULER_HEIGHT, RowPaint};
 use crate::ui::scroll_gesture::{ScrollGesture, ScrollMode};
 use crate::ui::scrollbar::{Extent, ScrollAxis, Scrollbars};
 
@@ -640,6 +641,12 @@ impl WaveView {
                         Vec::new()
                     },
                 }),
+                analog: r.as_signal().and_then(|s| {
+                    Some(AnalogLane {
+                        settings: s.analog_in_effect()?,
+                        envelope: doc.envelope(s),
+                    })
+                }),
             })
             .collect();
         let mono = font(theme.mono_font_family.clone());
@@ -694,9 +701,10 @@ impl WaveView {
                 shared_bounds.set(bounds);
                 let row_h = Store::settings(cx).row_height();
                 let rows_h = (bounds.size.height.as_f32() - RULER_HEIGHT).max(0.0);
-                doc.update(cx, |d, _| {
+                doc.update(cx, |d, cx| {
                     d.set_wave_width(width);
                     d.set_row_layout(rows_h, row_h);
+                    d.build_envelopes(cx);
                 });
                 if old.size.height != bounds.size.height {
                     // The names column sizes itself from the canvas height.
@@ -1155,6 +1163,65 @@ fn row_menu(
             f.invert = !format.invert
         }));
     }
+    if let Some(sig) = row.as_signal().filter(|s| s.can_be_analog()) {
+        let doc_entity = doc_entity.clone();
+        let current = sig.analog;
+        menu = menu.submenu("Analog", window, cx, move |menu, _, _| {
+            let drawn = |i: Interpolation| current.is_some_and(|a| a.interpolation == i);
+            let fit = |s: Scale| current.is_some_and(|a| a.scale == s);
+            let with = |a: Option<Analog>| a.unwrap_or_default();
+            menu.item(analog_item("Off", current.is_none(), &doc_entity, id, |_| None))
+                .item(analog_item(
+                    "Step",
+                    drawn(Interpolation::Step),
+                    &doc_entity,
+                    id,
+                    move |a| {
+                        Some(Analog {
+                            interpolation: Interpolation::Step,
+                            ..with(a)
+                        })
+                    },
+                ))
+                .item(analog_item(
+                    "Interpolated",
+                    drawn(Interpolation::Linear),
+                    &doc_entity,
+                    id,
+                    move |a| {
+                        Some(Analog {
+                            interpolation: Interpolation::Linear,
+                            ..with(a)
+                        })
+                    },
+                ))
+                .separator()
+                .item(analog_item(
+                    "Fit Whole Signal",
+                    fit(Scale::Signal),
+                    &doc_entity,
+                    id,
+                    move |a| {
+                        Some(Analog {
+                            scale: Scale::Signal,
+                            ..with(a)
+                        })
+                    },
+                ))
+                .item(analog_item(
+                    "Fit Visible Range",
+                    fit(Scale::Visible),
+                    &doc_entity,
+                    id,
+                    move |a| {
+                        Some(Analog {
+                            scale: Scale::Visible,
+                            ..with(a)
+                        })
+                    },
+                ))
+        });
+    }
     {
         let doc_entity = doc_entity.clone();
         let current = row.color;
@@ -1274,6 +1341,25 @@ fn format_item(
     PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
         doc.update(cx, |d, cx| {
             d.edit_signals(id, |s| edit(&mut s.format));
+            cx.notify();
+        });
+    })
+}
+
+/// A menu item that sets how a row draws as a trace, given its current
+/// setting. It applies to the rows selected with it as well, where they can
+/// be drawn so.
+fn analog_item(
+    label: &'static str,
+    checked: bool,
+    doc: &Entity<Document>,
+    id: RowId,
+    set: impl Fn(Option<Analog>) -> Option<Analog> + 'static,
+) -> PopupMenuItem {
+    let doc = doc.clone();
+    PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+        doc.update(cx, |d, cx| {
+            d.edit_signals(id, |s| s.set_analog(set(s.analog)));
             cx.notify();
         });
     })

@@ -68,7 +68,7 @@ impl Segments<'_> {
     /// The last change at or before `t`, never before `k`.
     fn last_at_or_before(&self, t: f64, k: usize) -> usize {
         let t = if t >= u64::MAX as f64 { u64::MAX } else { t as Time };
-        self.signal.change_at(t).map_or(k, |j| j.max(k))
+        change_at_from(self.signal, t, k)
     }
 }
 
@@ -124,6 +124,62 @@ impl Iterator for Segments<'_> {
         }
         Some(Segment::Dense { start, end: dense_end })
     }
+}
+
+/// Index of the last change at or before `t`, searching forward from change
+/// `from`. Never returns less than `from`. The search gallops, so its cost
+/// grows with the distance from `from` rather than with the signal length.
+/// That keeps the reads close together, which matters more than their count
+/// on signals too large for the cache.
+pub fn change_at_from(signal: &dyn SignalData, t: Time, from: usize) -> usize {
+    let n = signal.change_count();
+    let (mut lo, mut step) = (from, 1);
+    let mut hi = from + 1;
+    while hi < n && signal.time_at(hi) <= t {
+        lo = hi;
+        step *= 2;
+        hi = lo + step;
+    }
+    // Change `lo` is at or before `t`, the one at `hi` after it.
+    let mut hi = hi.min(n);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if signal.time_at(mid) <= t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Like [`change_at_from`], with a guess at the answer. Where changes come
+/// at a steady rate, a guess from the last search takes a few reads.
+pub fn change_at_near(signal: &dyn SignalData, t: Time, from: usize, guess: usize) -> usize {
+    let guess = guess.min(signal.change_count().saturating_sub(1)).max(from);
+    if guess == from || signal.time_at(guess) <= t {
+        return change_at_from(signal, t, guess);
+    }
+    // The answer is before the guess: gallop back toward `from`.
+    let (mut hi, mut step) = (guess, 1);
+    let mut lo = loop {
+        let lo = hi.saturating_sub(step).max(from);
+        if lo == from || signal.time_at(lo) <= t {
+            break lo;
+        }
+        hi = lo;
+        step *= 2;
+    };
+    // Change `lo` is at or before `t`, or is `from`. The one at `hi` is after it.
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if signal.time_at(mid) <= t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Time of the first change of any of `signals` strictly after `t`.
@@ -280,6 +336,30 @@ pub(crate) mod tests {
         assert!(segs.len() <= 2, "{segs:?}");
         let covered: Time = segs.iter().map(|s| s.end() - s.start()).sum();
         assert!(covered >= 999_000);
+    }
+
+    #[test]
+    fn galloping_matches_binary_search() {
+        let s = Toggles((0..2000).map(|k| k * 3 / 2).collect());
+        for from in [0, 1, 7, 500, 1999] {
+            for t in (0..3100).step_by(7) {
+                let want = s.change_at(t).unwrap_or(0).max(from);
+                assert_eq!(change_at_from(&s, t, from), want, "t {t} from {from}");
+            }
+        }
+        assert_eq!(change_at_from(&Toggles(vec![5]), 0, 0), 0);
+        for from in [0, 3, 900] {
+            for guess in [0, 1, 50, 899, 1500, 5000] {
+                for t in (0..3100).step_by(13) {
+                    let want = s.change_at(t).unwrap_or(0).max(from);
+                    assert_eq!(
+                        change_at_near(&s, t, from, guess),
+                        want,
+                        "t {t} from {from} guess {guess}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
