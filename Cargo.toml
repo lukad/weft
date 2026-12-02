@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/weft-core"]
+members = ["crates/weft-core", "xtask"]
 resolver = "3"
 
 [workspace.package]

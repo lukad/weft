@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!--
+    Weft app icon. This file is the single source for every icon format:
+    `cargo xtask icons` renders the PNG, ICNS and ICO files from it.
+
+    A loom's weft is the thread woven across the warp. Here the time grid is
+    the warp and three signals are the weft. A signal passes over a grid
+    thread while it is high and under it while it is low. Neighbouring rows
+    are in antiphase, so together they make a plain weave.
+
+    Layout: 1024 canvas, an 824 body with 100 px margins and continuous
+    corners (the macOS icon grid). Grid threads at x = 287, 437, 587, 737.
+    Rows centred at y = 304, 512, 720, high and low 66 px either side.
+    Levels change halfway between grid threads.
+
+    The crossings are drawn with masks. A grid thread is cut where a signal
+    passes over it, a signal is cut where it passes under, and a short dark
+    fade on the cut thread's ends sets it back. Moving a row or a grid
+    thread means moving its cut and fade rects as well.
+  -->
+  <defs>
+    <path id="body" d="M628 100c103.61 0 155.41 0 194.99 20.16a185 185 0 0 1 80.85 80.85c20.16 39.57 20.16 91.38 20.16 194.99L924 628c0 103.61 0 155.41 -20.16 194.99a185 185 0 0 1 -80.85 80.85c-39.57 20.16 -91.38 20.16 -194.99 20.16L396 924c-103.61 0 -155.41 0 -194.99 -20.16a185 185 0 0 1 -80.85 -80.85c-20.16 -39.57 -20.16 -91.38 -20.16 -194.99L100 396c0 -103.61 0 -155.41 20.16 -194.99a185 185 0 0 1 80.85 -80.85c39.57 -20.16 91.38 -20.16 194.99 -20.16Z"/>
+    <clipPath id="clip-body"><use href="#body"/></clipPath>
+    <linearGradient id="ground" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1F2835"/>
+      <stop offset="1" stop-color="#0A0E13"/>
+    </linearGradient>
+    <radialGradient id="light" cx="512" cy="300" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2B3A4F" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#2B3A4F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.07"/>
+    </linearGradient>
+    <linearGradient id="warp-paint" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8A97A8" stop-opacity="0.35"/>
+      <stop offset="0.5" stop-color="#8A97A8"/>
+      <stop offset="1" stop-color="#8A97A8" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="fade-right" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-opacity="0"/><stop offset="1" stop-opacity="0.45"/></linearGradient>
+    <linearGradient id="fade-left" x1="1" y1="0" x2="0" y2="0"><stop offset="0" stop-opacity="0"/><stop offset="1" stop-opacity="0.45"/></linearGradient>
+    <linearGradient id="fade-down" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-opacity="0"/><stop offset="1" stop-opacity="0.45"/></linearGradient>
+    <linearGradient id="fade-up" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-opacity="0"/><stop offset="1" stop-opacity="0.45"/></linearGradient>
+    <filter id="drop" x="-10%" y="-10%" width="120%" height="125%"><feGaussianBlur stdDeviation="14"/></filter>
+    <filter id="glow" x="-10%" y="-20%" width="120%" height="140%"><feGaussianBlur stdDeviation="16"/></filter>
+    <mask id="warp-cuts" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#FFF"/>
+      <g fill="#000">
+        <rect x="273" y="208" width="28" height="60"/>
+        <rect x="573" y="208" width="28" height="60"/>
+        <rect x="423" y="416" width="28" height="60"/>
+        <rect x="723" y="416" width="28" height="60"/>
+        <rect x="273" y="624" width="28" height="60"/>
+        <rect x="573" y="624" width="28" height="60"/>
+      </g>
+    </mask>
+    <mask id="weft-cuts" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#FFF"/>
+      <g fill="#000">
+        <rect x="414" y="349" width="46" height="42"/>
+        <rect x="714" y="349" width="46" height="42"/>
+        <rect x="264" y="557" width="46" height="42"/>
+        <rect x="564" y="557" width="46" height="42"/>
+        <rect x="414" y="765" width="46" height="42"/>
+        <rect x="714" y="765" width="46" height="42"/>
+      </g>
+    </mask>
+  </defs>
+
+  <!-- Body: drop shadow, ground and a soft light from above. -->
+  <use href="#body" y="12" fill="#000" opacity="0.4" filter="url(#drop)"/>
+  <use href="#body" fill="url(#ground)"/>
+
+  <g clip-path="url(#clip-body)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#light)"/>
+
+    <!-- Warp: the time grid, faded towards the top and bottom. -->
+    <g mask="url(#warp-cuts)">
+      <g stroke="url(#warp-paint)" stroke-width="26">
+        <path d="M287 80V944"/>
+        <path d="M437 80V944"/>
+        <path d="M587 80V944"/>
+        <path d="M737 80V944"/>
+      </g>
+      <rect x="274" y="182" width="26" height="26" fill="url(#fade-down)"/>
+      <rect x="274" y="268" width="26" height="26" fill="url(#fade-up)"/>
+      <rect x="574" y="182" width="26" height="26" fill="url(#fade-down)"/>
+      <rect x="574" y="268" width="26" height="26" fill="url(#fade-up)"/>
+      <rect x="424" y="390" width="26" height="26" fill="url(#fade-down)"/>
+      <rect x="424" y="476" width="26" height="26" fill="url(#fade-up)"/>
+      <rect x="724" y="390" width="26" height="26" fill="url(#fade-down)"/>
+      <rect x="724" y="476" width="26" height="26" fill="url(#fade-up)"/>
+      <rect x="274" y="598" width="26" height="26" fill="url(#fade-down)"/>
+      <rect x="274" y="684" width="26" height="26" fill="url(#fade-up)"/>
+      <rect x="574" y="598" width="26" height="26" fill="url(#fade-down)"/>
+      <rect x="574" y="684" width="26" height="26" fill="url(#fade-up)"/>
+    </g>
+
+    <!-- Weft: one signal per row (cyan, yellow, green), with a faint glow. -->
+    <g mask="url(#weft-cuts)">
+      <use href="#signals" opacity="0.25" filter="url(#glow)"/>
+      <g id="signals" fill="none" stroke-width="40">
+        <path d="M60 370H205q7 0 7 -7V245q0 -7 7 -7H355q7 0 7 7V363q0 7 7 7H505q7 0 7 -7V245q0 -7 7 -7H655q7 0 7 7V363q0 7 7 7H805q7 0 7 -7V245q0 -7 7 -7H964" stroke="#58D6E4"/>
+        <path d="M60 446H205q7 0 7 7V571q0 7 7 7H355q7 0 7 -7V453q0 -7 7 -7H505q7 0 7 7V571q0 7 7 7H655q7 0 7 -7V453q0 -7 7 -7H805q7 0 7 7V571q0 7 7 7H964" stroke="#FFD633"/>
+        <path d="M60 786H205q7 0 7 -7V661q0 -7 7 -7H355q7 0 7 7V779q0 7 7 7H505q7 0 7 -7V661q0 -7 7 -7H655q7 0 7 7V779q0 7 7 7H805q7 0 7 -7V661q0 -7 7 -7H964" stroke="#58E48B"/>
+      </g>
+      <rect x="388" y="350" width="26" height="40" fill="url(#fade-right)"/>
+      <rect x="460" y="350" width="26" height="40" fill="url(#fade-left)"/>
+      <rect x="688" y="350" width="26" height="40" fill="url(#fade-right)"/>
+      <rect x="760" y="350" width="26" height="40" fill="url(#fade-left)"/>
+      <rect x="238" y="558" width="26" height="40" fill="url(#fade-right)"/>
+      <rect x="310" y="558" width="26" height="40" fill="url(#fade-left)"/>
+      <rect x="538" y="558" width="26" height="40" fill="url(#fade-right)"/>
+      <rect x="610" y="558" width="26" height="40" fill="url(#fade-left)"/>
+      <rect x="388" y="766" width="26" height="40" fill="url(#fade-right)"/>
+      <rect x="460" y="766" width="26" height="40" fill="url(#fade-left)"/>
+      <rect x="688" y="766" width="26" height="40" fill="url(#fade-right)"/>
+      <rect x="760" y="766" width="26" height="40" fill="url(#fade-left)"/>
+    </g>
+
+    <!-- Rim: a thin light edge that keeps the body clear of dark docks. -->
+    <use href="#body" fill="none" stroke="url(#rim)" stroke-width="4"/>
+  </g>
+</svg>

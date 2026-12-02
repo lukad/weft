@@ -9,6 +9,8 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
   (`query.rs`), viewport math (`viewport.rs`), time text (`timefmt.rs`), fuzzy search (`search.rs`) and the
   `.weft` view file (`view_file.rs`).
 - `src/`: the GPUI app. Entry point, actions/keymap, menus, settings, theme, document state and the UI views.
+- `assets/icon/weft.svg`: the app icon, the single source for every icon format. Edit the SVG, never the renders.
+- `xtask/`: build tasks run with `cargo xtask` (alias in `.cargo/config.toml`).
 
 ## Commands
 
@@ -19,6 +21,8 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 - Stress file: `cargo run --release -p weft-core --example gen_vcd -- --vars 20000 --changes 50000000 big.vcd`
   (about 690 MB, loads in about 0.5 s). `--seed N` gives new values with the same shape, handy for reload tests.
 - Frame timing: run with `RUST_LOG=weft=debug` to log wave canvas frames slower than 8 ms.
+- App icon: `cargo xtask icons [OUT_DIR]` renders the SVG to PNGs (16 to 1024), `weft.icns` and `weft.ico` in
+  `target/icon` by default.
 
 ## Architecture rules
 
