@@ -1,0 +1,38 @@
+# Weft
+
+A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Reads VCD today. More formats later.
+
+## Layout
+
+- `crates/weft-core/`: no GPUI. Data model (`model.rs`), the format seam (`source.rs`), loaders (`formats/`),
+  value formatting (`value.rs`), render queries (`query.rs`), viewport math (`viewport.rs`), time text
+  (`timefmt.rs`), fuzzy search (`search.rs`) and the `.weft` view file (`view_file.rs`).
+- `src/`: the GPUI app. Entry point, actions/keymap, menus, settings, theme, document state and the UI views.
+
+## Commands
+
+- Run: `cargo run --release -- path/to/file.vcd`
+- Core tests (fast, no GPUI build): `cargo test -p weft-core`
+- Everything: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`
+- Stress file: `cargo run --release -p weft-core --example gen_vcd -- --vars 20000 --changes 50000000 big.vcd`
+
+## Architecture rules
+
+- New formats implement `WaveFormat` and `SignalBackend` from `weft-core::source` and get registered in
+  `formats/mod.rs`. Only `formats/wellen.rs` may touch `wellen` types.
+- `query::segments` is the render hot path. Keep it O(visible pixels * log n) per row, never O(changes).
+- Load and signal fetches run on background threads (`cx.background_spawn`). Nothing blocking on the UI thread.
+- Settings and state paths come from `dirs` (config dir `weft/`), never hard coded.
+- Views store signals by full path (`Hierarchy::var_path`) so they survive reloads.
+
+## GPUI notes
+
+- Import GPUI through `gpui_kit::*` and components through `gpui_kit::component`. Never depend on `gpui` directly.
+- `gpui-kit` is pinned to `=0.12.0` (it pins `gpui-pre =0.3.15`). Bump deliberately.
+- Icons need `.with_assets(..)` on the application. Extra Lucide icons are embedded with `icon_assets!`.
+- In custom painting: quads before paths before text, snap x to device pixels, keep quads at least
+  `1 / scale_factor` wide, and shape text only when it fits.
+
+## Workflow
+
+- Every commit builds and passes tests.

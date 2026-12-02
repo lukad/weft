@@ -1,6 +1,42 @@
+[workspace]
+members = ["crates/weft-core"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+weft-core = { path = "crates/weft-core" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+log = "0.4"
+
 [package]
 name = "weft"
-version = "0.1.0"
-edition = "2024"
+description = "A fast, friendly waveform viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
+weft-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
+log.workspace = true
+gpui-kit = "=0.12.0"
+env_logger = "0.11"
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+futures = "0.3"
+notify = "9"
+notify-debouncer-full = "0.8"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
