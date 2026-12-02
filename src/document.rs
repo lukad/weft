@@ -349,18 +349,18 @@ impl Document {
 
     /// Called with the laid out width of the waveform area. Fits the view
     /// the first time a width is known, then applies what was asked for
-    /// before that.
+    /// before that. Later a view showing the whole file keeps showing it.
     pub fn set_wave_width(&mut self, width: f64) {
         let pending = self.fit_pending || self.pending_range.is_some() || self.pending_reveal.is_some();
         if width <= 0.0 || (width - self.wave_width).abs() < 0.5 && !pending {
             return;
         }
-        self.wave_width = width;
+        let old_width = std::mem::replace(&mut self.wave_width, width);
         let span = self.span();
         if std::mem::take(&mut self.fit_pending) {
             self.viewport = Viewport::fit(span, width);
         } else {
-            self.viewport.clamp(width, span);
+            self.viewport.resize(old_width, width, span);
         }
         if let Some((a, b)) = self.pending_range.take() {
             self.viewport.show_range(a, b, width, span);

@@ -94,6 +94,17 @@ impl Viewport {
         self.clamp(width, span);
     }
 
+    /// Follows a change of the view's width from `old_width`. A view showing
+    /// the whole span keeps showing all of it, any other keeps its zoom.
+    pub fn resize(&mut self, old_width: f64, width: f64, span: Span) {
+        let fitted = old_width > 0.0 && self.ticks_per_px >= Self::max_ticks_per_px(span, old_width) * (1.0 - 1e-9);
+        if fitted {
+            *self = Self::fit(span, width);
+        } else {
+            self.clamp(width, span);
+        }
+    }
+
     pub fn clamp(&mut self, width: f64, span: Span) {
         self.ticks_per_px = self
             .ticks_per_px
@@ -120,6 +131,23 @@ mod tests {
         let v = Viewport::fit(SPAN, 100.0);
         assert!(close(v.ticks_per_px, 10.0));
         assert!(close(v.end(100.0), 1000.0));
+    }
+
+    #[test]
+    fn resize_keeps_a_fitted_view_fitted() {
+        let mut v = Viewport::fit(SPAN, 100.0);
+        v.resize(100.0, 200.0, SPAN);
+        assert_eq!(v, Viewport::fit(SPAN, 200.0));
+        v.resize(200.0, 100.0, SPAN);
+        assert_eq!(v, Viewport::fit(SPAN, 100.0));
+
+        // A zoomed in view keeps its zoom and start.
+        v.zoom(4.0, 50.0, 100.0, SPAN);
+        let zoomed = v;
+        v.resize(100.0, 150.0, SPAN);
+        assert_eq!(v, zoomed);
+        v.resize(150.0, 100.0, SPAN);
+        assert_eq!(v, zoomed);
     }
 
     #[test]
