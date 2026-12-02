@@ -5,7 +5,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::Waveform;
@@ -14,10 +15,13 @@ use weft_core::search::SearchHit;
 
 use crate::actions::*;
 use crate::document::{Document, DocumentEvent};
+use crate::workspace::group_thousands;
 
 const ROW_HEIGHT: f32 = 24.0;
 const INDENT: f32 = 14.0;
 const MAX_RESULTS: usize = 5000;
+/// Imports of more signals than this ask first, since every one is loaded.
+const LARGE_IMPORT: usize = 2000;
 
 #[derive(Clone)]
 enum Item {
@@ -83,6 +87,8 @@ pub struct HierarchyPanel {
     selected: Option<usize>,
     anchor: Option<usize>,
     scroll: UniformListScrollHandle,
+    /// The item a context menu was opened on.
+    menu_item: Option<usize>,
     searching: bool,
     _search: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -124,6 +130,7 @@ impl HierarchyPanel {
             selected: None,
             anchor: None,
             scroll: UniformListScrollHandle::new(),
+            menu_item: None,
             searching: false,
             _search: None,
             _subscriptions: subscriptions,
@@ -170,7 +177,7 @@ impl HierarchyPanel {
                 {
                     self.add_vars(vec![var], window, cx);
                 } else {
-                    self.add_marked(window, cx);
+                    self.add_marked(false, window, cx);
                 }
             }
             _ => {}
@@ -261,14 +268,11 @@ impl HierarchyPanel {
         };
         self.focus.focus(window, cx);
         match item {
-            Item::Scope { id, .. } => {
+            // Toggled in `click_scope`, on release, so dragging a scope
+            // leaves it as it is.
+            Item::Scope { .. } => {
                 self.selected = Some(ix);
-                if ev.click_count == 2 && ev.modifiers.alt {
-                    let vars = self.wave.hierarchy.scope(id).vars.clone();
-                    self.add_vars(vars, window, cx);
-                } else {
-                    self.toggle_scope(id, cx);
-                }
+                cx.notify();
             }
             Item::Var { .. } | Item::Hit { .. } if ev.click_count >= 2 => {
                 if let Some(var) = item.var() {
@@ -298,22 +302,92 @@ impl HierarchyPanel {
         }
     }
 
-    fn add_marked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut vars: Vec<VarId> = self
-            .items
+    fn click_scope(&mut self, ix: usize, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Item::Scope { id, .. }) = self.items.get(ix).cloned() else {
+            return;
+        };
+        if ev.click_count() == 2 && ev.modifiers().alt {
+            self.add_scope(id, false, window, cx);
+        } else {
+            self.toggle_scope(id, cx);
+        }
+    }
+
+    /// Selects the item under a right click, so the menu acts on it. A
+    /// signal outside the marked set becomes the only marked one.
+    fn right_click_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(ix) else {
+            return;
+        };
+        self.focus.focus(window, cx);
+        if let Some(var) = item.var()
+            && !self.marked.contains(&var)
+        {
+            self.marked.clear();
+            self.marked.insert(var);
+            self.anchor = Some(ix);
+        }
+        self.selected = Some(ix);
+        self.menu_item = Some(ix);
+        cx.notify();
+    }
+
+    fn marked_vars(&self) -> Vec<VarId> {
+        self.items
             .iter()
             .filter_map(Item::var)
             .filter(|v| self.marked.contains(v))
-            .collect();
-        if vars.is_empty()
-            && let Some(item) = self.selected.and_then(|i| self.items.get(i))
-        {
-            match item {
-                Item::Scope { id, .. } => vars = self.wave.hierarchy.scope(*id).vars.clone(),
-                other => vars.extend(other.var()),
+            .collect()
+    }
+
+    /// Adds the marked signals, or the selected module's own signals. With
+    /// `recursive`, a selected module brings its submodules' signals too.
+    fn add_marked(&mut self, recursive: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected.and_then(|i| self.items.get(i)).cloned() {
+            Some(Item::Scope { id, .. }) => self.add_scope(id, recursive, window, cx),
+            selected => {
+                let mut vars = self.marked_vars();
+                if vars.is_empty() {
+                    vars.extend(selected.and_then(|item| item.var()));
+                }
+                self.add_vars(vars, window, cx);
             }
         }
-        self.add_vars(vars, window, cx);
+    }
+
+    /// Adds every signal of a module, and of its submodules with
+    /// `recursive`. Very large imports ask first.
+    fn add_scope(&mut self, id: ScopeId, recursive: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let h = &self.wave.hierarchy;
+        let vars = if recursive {
+            h.vars_below(id)
+        } else {
+            h.scope(id).vars.clone()
+        };
+        if vars.len() <= LARGE_IMPORT {
+            self.add_vars(vars, window, cx);
+            return;
+        }
+        let title = format!("Add {} signals?", group_thousands(vars.len()));
+        let description = format!(
+            "Every signal in {} will be loaded, which can take a while and use a lot of memory.",
+            h.scope_path(id)
+        );
+        let vars: Arc<[VarId]> = vars.into();
+        let doc = self.doc.downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let vars = vars.clone();
+            let doc = doc.clone();
+            alert
+                .title(title.clone())
+                .description(description.clone())
+                .ok_text("Add Signals")
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    doc.update(cx, |doc, cx| doc.add_vars(&vars, None, cx)).ok();
+                    true
+                })
+        });
     }
 
     fn add_vars(&mut self, vars: Vec<VarId>, _window: &mut Window, cx: &mut Context<Self>) {
@@ -371,13 +445,28 @@ impl HierarchyPanel {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.click_item(ix, ev, window, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| this.right_click_item(ix, window, cx)),
                     );
                 match &item {
                     Item::Scope { id, depth } => {
                         let scope = h.scope(*id);
                         let open = self.expanded.contains(id);
                         let empty = scope.scopes.is_empty() && scope.vars.is_empty();
+                        // Dragging a module drags its own signals.
+                        let drag = (!scope.vars.is_empty()).then(|| VarDrag {
+                            vars: scope.vars.clone(),
+                            label: format!("{} ({} signals)", scope.name, scope.vars.len()).into(),
+                        });
                         row.pl(px(4.0 + *depth as f32 * INDENT))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                this.click_scope(ix, ev, window, cx)
+                            }))
+                            .when_some(drag, |row, drag| {
+                                row.on_drag(drag, |d: &VarDrag, _, _, cx| cx.new(|_| DragPreview(d.label.clone())))
+                            })
                             .child(div().w(px(14.)).flex_none().when(!empty, |d| {
                                 d.child(
                                     Icon::new(if open {
@@ -466,6 +555,69 @@ impl HierarchyPanel {
             VarDrag { vars: vec![var], label }
         }
     }
+}
+
+/// The context menu of a module or signal in the browser.
+fn item_menu(menu: PopupMenu, panel: &Entity<HierarchyPanel>, cx: &App) -> PopupMenu {
+    let this = panel.read(cx);
+    let Some(item) = this.menu_item.and_then(|ix| this.items.get(ix)).cloned() else {
+        return menu;
+    };
+    let h = &this.wave.hierarchy;
+    let signals = |n: usize| {
+        if n == 1 {
+            "1 Signal".to_string()
+        } else {
+            format!("{} Signals", group_thousands(n))
+        }
+    };
+    let (menu, path) =
+        match item {
+            Item::Scope { id, .. } => {
+                let own = h.scope(id).vars.len();
+                let below = h.vars_below(id).len();
+                let mut menu = menu;
+                if own > 0 {
+                    let panel = panel.clone();
+                    menu = menu.item(PopupMenuItem::new(format!("Add {}", signals(own))).on_click(
+                        move |_, window, cx| panel.update(cx, |this, cx| this.add_scope(id, false, window, cx)),
+                    ));
+                }
+                if below > own {
+                    let panel = panel.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Add {} with Submodules", signals(below))).on_click(
+                            move |_, window, cx| panel.update(cx, |this, cx| this.add_scope(id, true, window, cx)),
+                        ),
+                    );
+                }
+                if below == 0 {
+                    menu = menu.item(PopupMenuItem::new("No Signals").disabled(true));
+                }
+                (menu, h.scope_path(id))
+            }
+            item => {
+                let Some(var) = item.var() else {
+                    return menu;
+                };
+                let marked = this.marked.len();
+                let label = if marked > 1 && this.marked.contains(&var) {
+                    format!("Add {} Selected Signals", group_thousands(marked))
+                } else {
+                    "Add Signal".to_string()
+                };
+                let panel = panel.clone();
+                let menu = menu
+                    .item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        panel.update(cx, |this, cx| this.add_marked(false, window, cx))
+                    }));
+                (menu, h.var_path(var))
+            }
+        };
+    menu.separator().item(
+        PopupMenuItem::new("Copy Path")
+            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))),
+    )
 }
 
 fn var_icon(kind: VarKind, encoding: Encoding, theme: &gpui_kit::component::Theme) -> impl IntoElement {
@@ -562,7 +714,8 @@ impl Render for HierarchyPanel {
             .border_color(theme.sidebar_border)
             .key_context(HIERARCHY_CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &AddSelectedSignals, window, cx| this.add_marked(window, cx)))
+            .on_action(cx.listener(|this, _: &AddSelectedSignals, window, cx| this.add_marked(false, window, cx)))
+            .on_action(cx.listener(|this, _: &AddSelectedRecursive, window, cx| this.add_marked(true, window, cx)))
             .on_action(cx.listener(|this, _: &TreeUp, _, cx| this.move_selection(-1, cx)))
             .on_action(cx.listener(|this, _: &TreeDown, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &TreeCollapse, _, cx| this.expand_selected(false, cx)))
@@ -576,11 +729,20 @@ impl Render for HierarchyPanel {
                 ),
             )
             .child(
-                div().flex_1().min_h_0().px_1().child(
-                    uniform_list("hierarchy-items", count, cx.processor(Self::render_items))
-                        .track_scroll(&self.scroll)
-                        .size_full(),
-                ),
+                div()
+                    .id("hierarchy-body")
+                    .flex_1()
+                    .min_h_0()
+                    .px_1()
+                    .child(
+                        uniform_list("hierarchy-items", count, cx.processor(Self::render_items))
+                            .track_scroll(&self.scroll)
+                            .size_full(),
+                    )
+                    .context_menu({
+                        let panel = cx.entity();
+                        move |menu, _, cx| item_menu(menu, &panel, cx)
+                    }),
             )
             .child(
                 h_flex()
