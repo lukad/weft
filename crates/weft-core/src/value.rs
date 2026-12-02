@@ -5,8 +5,6 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::EnumMap;
-
 /// One bit of a nine valued logic vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -255,7 +253,8 @@ impl Value<'_> {
     }
 }
 
-/// How bit vectors are shown.
+/// How bit vectors are shown: a radix, or a reading of the bits as a number
+/// of another kind. See `format::Format` for fixed point and bit transforms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Radix {
@@ -266,9 +265,16 @@ pub enum Radix {
     Unsigned,
     Signed,
     Ascii,
+    /// IEEE 754 half, single or double precision, by bus width.
+    Float,
+    /// The unsigned value as a time in the waveform's timescale.
+    Time,
+    /// The number of bits set.
+    Popcount,
 }
 
 impl Radix {
+    /// The plain radixes, the choices for how new buses start out.
     pub const ALL: [Radix; 6] = [
         Radix::Bin,
         Radix::Hex,
@@ -286,6 +292,9 @@ impl Radix {
             Radix::Unsigned => "Unsigned decimal",
             Radix::Signed => "Signed decimal",
             Radix::Ascii => "ASCII",
+            Radix::Float => "Floating point",
+            Radix::Time => "Time",
+            Radix::Popcount => "Population count",
         }
     }
 
@@ -297,29 +306,15 @@ impl Radix {
             Radix::Unsigned => "dec",
             Radix::Signed => "sdec",
             Radix::Ascii => "ascii",
+            Radix::Float => "float",
+            Radix::Time => "time",
+            Radix::Popcount => "pop",
         }
     }
 }
 
-/// Formats a value for display. Enum names win over the radix when a
-/// variable has an enum type and the value matches one of its literals.
-pub fn format_value(value: &Value, radix: Radix, enum_map: Option<&EnumMap>) -> String {
-    match value {
-        Value::Bits(bits) => {
-            if let Some(map) = enum_map
-                && radix != Radix::Bin
-                && let Some(name) = map.lookup(&bits.to_bit_string())
-            {
-                return name.to_string();
-            }
-            format_bits(bits, radix)
-        }
-        Value::Real(v) => format_real(*v),
-        Value::Str(s) => s.to_string(),
-        Value::Event => "event".to_string(),
-    }
-}
-
+/// Bits in one radix, with no fixed point, transforms or timescale. Use
+/// `format::format_value` for a row's full format.
 pub fn format_bits(bits: &Bits, radix: Radix) -> String {
     if bits.width() == 0 {
         return String::new();
@@ -328,9 +323,11 @@ pub fn format_bits(bits: &Bits, radix: Radix) -> String {
         Radix::Bin => bits.to_bit_string(),
         Radix::Hex => grouped(bits, 4),
         Radix::Oct => grouped(bits, 3),
-        Radix::Unsigned => decimal(bits, false),
+        Radix::Unsigned | Radix::Time => decimal(bits, false),
         Radix::Signed => decimal(bits, true),
         Radix::Ascii => ascii(bits),
+        Radix::Float => float(bits),
+        Radix::Popcount => popcount(bits),
     }
 }
 
@@ -367,12 +364,17 @@ fn grouped(bits: &Bits, group: u32) -> String {
     out
 }
 
+/// `z` when every bit is high impedance, otherwise `x`.
+fn unknown_text(bits: &Bits) -> String {
+    match classify_unknown(bits.iter_msb()) {
+        Some(Unknown::HighZ) => "z".to_string(),
+        _ => "x".to_string(),
+    }
+}
+
 fn decimal(bits: &Bits, signed: bool) -> String {
     let Some(mut limbs) = bits.to_limbs() else {
-        return match classify_unknown(bits.iter_msb()) {
-            Some(Unknown::HighZ) => "z".to_string(),
-            _ => "x".to_string(),
-        };
+        return unknown_text(bits);
     };
     let width = bits.width();
     let negative = signed && bits.bit(width - 1) == Logic::One;
@@ -455,6 +457,88 @@ fn ascii(bits: &Bits) -> String {
         });
     }
     out
+}
+
+/// IEEE 754 bits as a float, in the shortest form that reads back as the
+/// same value. Widths other than 16, 32 and 64 have no layout and show as hex.
+fn float(bits: &Bits) -> String {
+    let width = bits.width();
+    if !matches!(width, 16 | 32 | 64) {
+        return grouped(bits, 4);
+    }
+    let Some(raw) = bits.to_u128() else {
+        return unknown_text(bits);
+    };
+    match width {
+        16 => half_text(raw as u16),
+        32 => {
+            let v = f32::from_bits(raw as u32);
+            float_text(v, v.abs() as f64)
+        }
+        _ => {
+            let v = f64::from_bits(raw as u64);
+            float_text(v, v.abs())
+        }
+    }
+}
+
+/// Plain notation for everyday magnitudes, scientific outside them.
+fn float_text<F: std::fmt::Display + std::fmt::LowerExp>(v: F, magnitude: f64) -> String {
+    if magnitude == 0.0 || !magnitude.is_finite() || (1e-4..1e15).contains(&magnitude) {
+        format!("{v}")
+    } else {
+        format!("{v:e}")
+    }
+}
+
+fn half_to_f64(h: u16) -> f64 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let frac = (h & 0x3ff) as f64;
+    match exp {
+        0 => sign * frac * 2f64.powi(-24),
+        31 if frac == 0.0 => sign * f64::INFINITY,
+        31 => f64::NAN,
+        e => sign * (1.0 + frac / 1024.0) * 2f64.powi(e - 15),
+    }
+}
+
+/// A half precision value in as few digits as read back to it: 0x2e66 is
+/// 0.0999755859375 exactly but prints as 0.1.
+fn half_text(h: u16) -> String {
+    let v = half_to_f64(h);
+    if v == 0.0 || !v.is_finite() {
+        return float_text(v, v.abs());
+    }
+    // Every decimal strictly between the midpoints to the neighboring halves
+    // rounds back to this one. Past the largest finite half the spacing
+    // continues as if the exponent went on.
+    let m = h & 0x7fff;
+    let a = v.abs();
+    let below = half_to_f64(m - 1);
+    let above = if m == 0x7bff { 65536.0 } else { half_to_f64(m + 1) };
+    let (lo, hi) = ((below + a) / 2.0, (a + above) / 2.0);
+    for digits in 0..5 {
+        let short: f64 = format!("{a:.digits$e}").parse().unwrap_or(a);
+        if short > lo && short < hi {
+            return float_text(short.copysign(v), short);
+        }
+    }
+    float_text(v, a)
+}
+
+fn popcount(bits: &Bits) -> String {
+    if let Bits::Word { value, .. } = bits {
+        return value.count_ones().to_string();
+    }
+    let mut ones = 0u32;
+    for l in bits.iter_msb() {
+        match l.as_bool() {
+            Some(b) => ones += b as u32,
+            None => return unknown_text(bits),
+        }
+    }
+    ones.to_string()
 }
 
 pub fn format_real(v: f64) -> String {
@@ -540,17 +624,6 @@ mod tests {
     fn ascii_trims_leading_nul() {
         let s: String = [0u8, b'H', b'i'].iter().map(|c| format!("{c:08b}")).collect();
         assert_eq!(format_bits(&b(&s), Radix::Ascii), "Hi");
-    }
-
-    #[test]
-    fn enum_names() {
-        let map = EnumMap {
-            name: "state".into(),
-            literals: vec![("00".into(), "IDLE".into()), ("01".into(), "RUN".into())],
-        };
-        let v = Value::Bits(b("01"));
-        assert_eq!(format_value(&v, Radix::Hex, Some(&map)), "RUN");
-        assert_eq!(format_value(&v, Radix::Bin, Some(&map)), "01");
     }
 
     #[test]

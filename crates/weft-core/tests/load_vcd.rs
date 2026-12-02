@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
+use weft_core::format::{FormatContext, format_value};
 use weft_core::model::{Encoding, TimeUnit, Timescale};
-use weft_core::value::{Unknown, format_value};
-use weft_core::{OpenOptions, Progress, Radix, Waveform};
+use weft_core::value::Unknown;
+use weft_core::{Format, OpenOptions, Progress, Radix, Waveform};
 
 fn data(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)
@@ -17,8 +18,13 @@ fn sample(w: &Waveform, path: &str, t: u64, radix: Radix) -> Option<String> {
     let var = w.hierarchy.var(w.hierarchy.resolve_path(path).expect(path));
     w.ensure_loaded(&[var.signal]);
     let sig = w.signal(var.signal).expect("loaded");
-    sig.value_at(t)
-        .map(|v| format_value(&v, radix, var.enum_map.as_deref()))
+    sig.value_at(t).map(|v| {
+        let ctx = FormatContext {
+            enum_map: var.enum_map.as_deref(),
+            time: None,
+        };
+        format_value(&v, &Format::new(radix), &ctx)
+    })
 }
 
 #[test]

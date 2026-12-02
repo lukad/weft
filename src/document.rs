@@ -10,7 +10,7 @@ use weft_core::query::{next_edge, prev_edge};
 use weft_core::search::SearchIndex;
 use weft_core::timefmt::TimeFormat;
 use weft_core::view_file::{MarkerEntry, SignalEntry, ViewFile};
-use weft_core::{Radix, SignalData, SignalId, Span, Viewport, Waveform};
+use weft_core::{Format, FormatContext, Radix, SignalData, SignalId, Span, Viewport, Waveform};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RowId(pub u64);
@@ -25,7 +25,7 @@ pub struct Row {
     pub name: SharedString,
     pub encoding: Encoding,
     pub enum_map: Option<Arc<EnumMap>>,
-    pub radix: Radix,
+    pub format: Format,
     pub color: u8,
     pub alias: Option<SharedString>,
     pub selected: bool,
@@ -34,6 +34,14 @@ pub struct Row {
 impl Row {
     pub fn label(&self) -> SharedString {
         self.alias.clone().unwrap_or_else(|| self.name.clone())
+    }
+
+    /// The bus width, or `None` for reals, strings and events.
+    pub fn width(&self) -> Option<u32> {
+        match self.encoding {
+            Encoding::Bits(w) => Some(w),
+            _ => None,
+        }
     }
 }
 
@@ -142,6 +150,14 @@ impl Document {
         TimeFormat::new(self.wave.meta.timescale)
     }
 
+    /// What formatting a row's values needs besides the value.
+    pub fn format_context<'a>(&self, row: &'a Row) -> FormatContext<'a> {
+        FormatContext {
+            enum_map: row.enum_map.as_deref(),
+            time: Some(self.time_format()),
+        }
+    }
+
     pub fn file_name(&self) -> SharedString {
         self.path
             .file_name()
@@ -209,7 +225,7 @@ impl Document {
             }
             let color = self.next_color;
             self.next_color = (self.next_color + 1) % 7;
-            new_rows.push(self.make_row(var, self.default_radix, color, None));
+            new_rows.push(self.make_row(var, Format::new(self.default_radix), color, None));
         }
         if new_rows.is_empty() {
             return;
@@ -228,7 +244,7 @@ impl Document {
         cx.notify();
     }
 
-    fn make_row(&mut self, var: VarId, radix: Radix, color: u8, alias: Option<SharedString>) -> Row {
+    fn make_row(&mut self, var: VarId, format: Format, color: u8, alias: Option<SharedString>) -> Row {
         let h = &self.wave.hierarchy;
         let v = h.var(var);
         self.next_row += 1;
@@ -240,7 +256,7 @@ impl Document {
             name: v.display_name().into(),
             encoding: v.encoding,
             enum_map: v.enum_map.clone(),
-            radix,
+            format,
             color,
             alias,
             selected: false,
@@ -523,11 +539,15 @@ impl Document {
         v.signals = self
             .rows
             .iter()
-            .map(|r| SignalEntry {
-                path: r.path.clone(),
-                radix: Some(r.radix),
-                color: Some(r.color),
-                alias: r.alias.as_ref().map(|a| a.to_string()),
+            .map(|r| {
+                let mut entry = SignalEntry {
+                    path: r.path.clone(),
+                    color: Some(r.color),
+                    alias: r.alias.as_ref().map(|a| a.to_string()),
+                    ..Default::default()
+                };
+                entry.set_format(&r.format);
+                entry
             })
             .collect();
         v.markers = self
@@ -544,16 +564,16 @@ impl Document {
     pub fn apply_view(&mut self, view: &ViewFile, cx: &mut Context<Self>) {
         self.rows.clear();
         for entry in &view.signals {
-            let radix = entry.radix.unwrap_or(self.default_radix);
+            let format = entry.format(self.default_radix);
             let color = entry.color.unwrap_or(0);
             let alias = entry.alias.clone().map(SharedString::from);
             match self.wave.hierarchy.resolve_path(&entry.path) {
                 Some(var) => {
-                    let row = self.make_row(var, radix, color, alias);
+                    let row = self.make_row(var, format, color, alias);
                     self.rows.push(row);
                 }
                 None => {
-                    let row = self.missing_row(entry.path.clone(), radix, color, alias);
+                    let row = self.missing_row(entry.path.clone(), format, color, alias);
                     self.rows.push(row);
                 }
             }
@@ -578,7 +598,7 @@ impl Document {
         cx.notify();
     }
 
-    fn missing_row(&mut self, path: String, radix: Radix, color: u8, alias: Option<SharedString>) -> Row {
+    fn missing_row(&mut self, path: String, format: Format, color: u8, alias: Option<SharedString>) -> Row {
         self.next_row += 1;
         let name = path.rsplit('.').next().unwrap_or(&path).to_string();
         Row {
@@ -589,7 +609,7 @@ impl Document {
             name: name.into(),
             encoding: Encoding::Bits(1),
             enum_map: None,
-            radix,
+            format,
             color,
             alias,
             selected: false,
@@ -603,13 +623,13 @@ impl Document {
         for r in old {
             let row = match self.wave.hierarchy.resolve_path(&r.path) {
                 Some(var) => {
-                    let mut row = self.make_row(var, r.radix, r.color, r.alias.clone());
+                    let mut row = self.make_row(var, r.format, r.color, r.alias.clone());
                     row.id = r.id;
                     row.selected = r.selected;
                     row
                 }
                 None => {
-                    let mut row = self.missing_row(r.path.clone(), r.radix, r.color, r.alias.clone());
+                    let mut row = self.missing_row(r.path.clone(), r.format, r.color, r.alias.clone());
                     row.id = r.id;
                     row
                 }

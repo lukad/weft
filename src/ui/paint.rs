@@ -7,11 +7,12 @@
 use std::sync::Arc;
 
 use gpui_kit::*;
+use weft_core::format::format_value;
 use weft_core::model::{Encoding, EnumMap, Time};
 use weft_core::query::{Segment, segments};
 use weft_core::timefmt::TimeFormat;
-use weft_core::value::{Logic, Unknown, format_value};
-use weft_core::{Radix, SignalData, Span, Viewport};
+use weft_core::value::{Logic, Unknown};
+use weft_core::{Format, FormatContext, SignalData, Span, Viewport};
 
 use crate::document::Marker;
 use crate::theme::WaveColors;
@@ -25,7 +26,7 @@ pub struct RowPaint {
     pub top: f32,
     pub signal: Option<Arc<dyn SignalData>>,
     pub encoding: Encoding,
-    pub radix: Radix,
+    pub format: Format,
     pub enum_map: Option<Arc<EnumMap>>,
     pub color: Hsla,
     pub selected: bool,
@@ -359,7 +360,7 @@ fn paint_bit<'a>(
                 prev = None;
             }
             Segment::Stable { change, .. } => {
-                let logic = signal.value(change).as_logic().unwrap_or(Logic::X);
+                let logic = row.format.bit(signal.value(change).as_logic().unwrap_or(Logic::X));
                 let level = match logic {
                     Logic::One | Logic::H => Level::High,
                     Logic::Zero | Logic::L => Level::Low,
@@ -494,6 +495,10 @@ fn paint_bus<'a>(
     let mut labels: Vec<(String, f32, Hsla)> = Vec::new();
     let text_size = c.f.font_size;
     let text_h = text_size.as_f32() * 1.25;
+    let ctx = FormatContext {
+        enum_map: row.enum_map.as_deref(),
+        time: Some(c.f.time_format),
+    };
     for seg in segs {
         let x0 = c.x(seg.start() as f64);
         let x1 = c.x(seg.end() as f64);
@@ -536,7 +541,7 @@ fn paint_bus<'a>(
                 if fits < 1 {
                     continue;
                 }
-                let text = format_value(&value, row.radix, row.enum_map.as_deref());
+                let text = format_value(&value, &row.format, &ctx);
                 let count = text.chars().count();
                 let text = if count <= fits {
                     text

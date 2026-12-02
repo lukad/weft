@@ -5,8 +5,9 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 ## Layout
 
 - `crates/weft-core/`: no GPUI. Data model (`model.rs`), the format seam (`source.rs`), loaders (`formats/`),
-  value formatting (`value.rs`), render queries (`query.rs`), viewport math (`viewport.rs`), time text
-  (`timefmt.rs`), fuzzy search (`search.rs`) and the `.weft` view file (`view_file.rs`).
+  values and radixes (`value.rs`), row display formats and bit transforms (`format.rs`), render queries
+  (`query.rs`), viewport math (`viewport.rs`), time text (`timefmt.rs`), fuzzy search (`search.rs`) and the
+  `.weft` view file (`view_file.rs`).
 - `src/`: the GPUI app. Entry point, actions/keymap, menus, settings, theme, document state and the UI views.
 
 ## Commands

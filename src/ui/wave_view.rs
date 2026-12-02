@@ -13,8 +13,9 @@ use gpui_kit::component::{ActiveTheme as _, StyledExt as _, WindowExt as _, h_fl
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::Radix;
+use weft_core::format::format_value;
 use weft_core::model::{Encoding, Time};
-use weft_core::value::{Unknown, format_value};
+use weft_core::value::Unknown;
 
 use crate::actions::*;
 use crate::document::{Document, RowId, SelectMode};
@@ -382,7 +383,7 @@ impl WaveView {
                 top: i as f32 * row_h - doc.scroll_y,
                 signal: doc.signal(r),
                 encoding: r.encoding,
-                radix: r.radix,
+                format: r.format,
                 enum_map: r.enum_map.clone(),
                 color: colors.signal(r.color),
                 selected: r.selected,
@@ -503,10 +504,7 @@ impl WaveView {
                         label: label.clone(),
                     }
                 };
-                let badge = match row.encoding {
-                    Encoding::Bits(w) if w > 1 => Some(row.radix.short()),
-                    _ => None,
-                };
+                let badge = row.width().and_then(|w| row.format.badge(w));
                 h_flex()
                     .id(("name-row", row.id.0))
                     .absolute()
@@ -614,7 +612,7 @@ impl WaveView {
                         Some(Unknown::HighZ) => colors.z,
                         None => theme.foreground,
                     };
-                    Some((format_value(&v, row.radix, row.enum_map.as_deref()), color))
+                    Some((format_value(&v, &row.format, &doc.format_context(row)), color))
                 });
                 let (text, color) = value.unwrap_or_else(|| (String::new(), theme.muted_foreground));
                 div()
@@ -704,20 +702,20 @@ fn row_menu(
     let value_text = cursor.and_then(|t| {
         let signal = doc.signal(&row)?;
         let v = signal.value_at(t)?;
-        Some(format_value(&v, row.radix, row.enum_map.as_deref()))
+        Some(format_value(&v, &row.format, &doc.format_context(&row)))
     });
     let is_bus = matches!(row.encoding, Encoding::Bits(w) if w > 1);
     let mut menu = menu;
     if is_bus {
         let doc_entity = doc_entity.clone();
-        let current = row.radix;
+        let current = row.format.radix;
         menu = menu.submenu("Radix", window, cx, move |mut menu, _, _| {
             for radix in Radix::ALL {
                 let doc = doc_entity.clone();
                 menu = menu.item(PopupMenuItem::new(radix.label()).checked(radix == current).on_click(
                     move |_, _, cx| {
                         doc.update(cx, |d, cx| {
-                            d.edit_rows(id, |r| r.radix = radix);
+                            d.edit_rows(id, |r| r.format.radix = radix);
                             cx.notify();
                         });
                     },

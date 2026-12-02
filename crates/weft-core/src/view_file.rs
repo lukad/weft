@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::format::{Format, Gray};
 use crate::model::Time;
 use crate::value::Radix;
 use crate::viewport::Viewport;
@@ -37,11 +38,46 @@ pub struct SignalEntry {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radix: Option<Radix>,
+    /// Fixed point fraction bits, with the unsigned and signed radixes.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub frac_bits: u8,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub invert: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub reverse: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub gray: Gray,
     /// Index into the signal palette.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+impl SignalEntry {
+    /// The row format this entry describes. Entries without a radix start
+    /// from `default_radix`.
+    pub fn format(&self, default_radix: Radix) -> Format {
+        Format {
+            radix: self.radix.unwrap_or(default_radix),
+            frac_bits: self.frac_bits,
+            invert: self.invert,
+            reverse: self.reverse,
+            gray: self.gray,
+        }
+    }
+
+    pub fn set_format(&mut self, format: &Format) {
+        self.radix = Some(format.radix);
+        self.frac_bits = format.frac_bits;
+        self.invert = format.invert;
+        self.reverse = format.reverse;
+        self.gray = format.gray;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -158,17 +194,35 @@ mod tests {
             radix: Some(Radix::Hex),
             color: Some(3),
             alias: Some("PC".into()),
+            ..Default::default()
         });
         v.signals.push(SignalEntry {
             path: "top.clk".into(),
             ..Default::default()
         });
+        let mut fixed = SignalEntry {
+            path: "top.dsp.acc[15:0]".into(),
+            ..Default::default()
+        };
+        fixed.set_format(&Format {
+            radix: Radix::Signed,
+            frac_bits: 12,
+            invert: true,
+            reverse: false,
+            gray: Gray::Decode,
+        });
+        v.signals.push(fixed);
         v.markers.push(MarkerEntry {
             name: "M1".into(),
             time: 100,
         });
         let text = v.to_toml().unwrap();
         assert_eq!(ViewFile::from_toml(&text).unwrap(), v);
+        // Defaults stay out of the file.
+        assert!(!text.contains("reverse"));
+        assert!(text.contains("gray = \"decode\""));
+        assert_eq!(v.signals[2].format(Radix::Hex).frac_bits, 12);
+        assert_eq!(v.signals[1].format(Radix::Oct), Format::new(Radix::Oct));
     }
 
     #[test]
