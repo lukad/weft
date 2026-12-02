@@ -40,6 +40,10 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = Args::parse();
     let store = Store::load();
+    // Before anything opens, so no load of ours is between copy and parse.
+    if let Some(paths) = &store.paths {
+        weft_core::source::remove_stale_snapshots(&paths.snapshots);
+    }
 
     // Finder hands files over before the app context exists, so they travel
     // through a channel.

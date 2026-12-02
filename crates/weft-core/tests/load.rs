@@ -179,6 +179,27 @@ fn fst_snapshot_lives_with_the_waveform() {
     assert_eq!(files(), 0, "snapshot removed with the waveform");
 }
 
+#[test]
+fn stale_snapshots_are_removed() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snapshots-stale");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A process id that is not this one, as a quit or crashed run leaves it.
+    let stale = dir.join(format!("{}-0-old.fst", std::process::id().wrapping_add(1)));
+    std::fs::copy(data("basic.fst"), &stale).unwrap();
+    let options = OpenOptions {
+        snapshot_dir: Some(dir.clone()),
+    };
+    let w = Waveform::open(&data("basic.fst"), &options, &Progress::new()).unwrap();
+
+    weft_core::source::remove_stale_snapshots(&dir);
+    assert!(!stale.exists(), "left over snapshot removed");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "own snapshot kept");
+    assert_eq!(
+        sample(&w, "top.cpu.pc[31:0]", 20, Radix::Hex).as_deref(),
+        Some("deadbeef")
+    );
+}
+
 /// `basic.fst` with the byte at `offset` flipped.
 fn damaged_fst(offset: usize) -> PathBuf {
     let mut bytes = std::fs::read(data("basic.fst")).unwrap();

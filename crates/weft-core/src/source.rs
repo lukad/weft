@@ -296,3 +296,23 @@ impl Drop for Snapshot {
         let _ = std::fs::remove_file(&self.path);
     }
 }
+
+/// Removes the snapshots in `dir` that other processes left behind. Lazy
+/// formats keep theirs until the waveform drops, which never happens when
+/// the app quits or crashes, so call this at startup.
+///
+/// Snapshots of this process stay. One that another running Weft has open
+/// is safe as well: Windows refuses to remove an open file, and on Unix the
+/// open handle keeps reading after the name is gone.
+pub fn remove_stale_snapshots(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let own = format!("{}-", std::process::id());
+    for entry in entries.flatten() {
+        let ours = entry.file_name().to_str().is_some_and(|n| n.starts_with(&own));
+        if !ours {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
