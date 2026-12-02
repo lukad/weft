@@ -85,11 +85,11 @@ impl ViewFile {
 
     /// Stores `waveform` relative to `view_path`'s directory when it is below it.
     pub fn set_waveform(&mut self, waveform: &Path, view_path: &Path) {
-        let rel = view_path
-            .parent()
-            .and_then(|dir| waveform.strip_prefix(dir).ok())
-            .map(Path::to_path_buf);
-        self.waveform = Some(rel.unwrap_or_else(|| waveform.to_path_buf()));
+        // Compare real paths, so `/tmp` and `/private/tmp` count as one place.
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let wave = real(waveform);
+        let rel = view_path.parent().and_then(|dir| relative_path(&wave, &real(dir)));
+        self.waveform = Some(rel.unwrap_or(wave));
     }
 
     /// The absolute waveform path for a view loaded from `view_path`.
@@ -98,9 +98,33 @@ impl ViewFile {
         if wf.is_absolute() {
             Some(wf.clone())
         } else {
-            Some(view_path.parent().unwrap_or(Path::new(".")).join(wf))
+            let joined = view_path.parent().unwrap_or(Path::new(".")).join(wf);
+            Some(joined.canonicalize().unwrap_or(joined))
         }
     }
+}
+
+/// `target` relative to the directory `base`, when it is at most two levels
+/// up. Further away, a view is more likely to move without its waveform, so
+/// the absolute path is kept.
+fn relative_path(target: &Path, base: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    if !target.is_absolute() || !base.is_absolute() {
+        return None;
+    }
+    let t: Vec<Component> = target.components().collect();
+    let b: Vec<Component> = base.components().collect();
+    let common = t.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let up = b.len() - common;
+    if up > 2 || common <= 1 {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for _ in 0..up {
+        rel.push("..");
+    }
+    rel.extend(&t[common..]);
+    Some(rel)
 }
 
 /// Writes `bytes` to a temp file next to `path`, then renames it over `path`.
@@ -156,7 +180,15 @@ mod tests {
     fn relative_waveform_paths() {
         let mut v = ViewFile::new();
         v.set_waveform(Path::new("/proj/sim/out.vcd"), Path::new("/proj/views/a.weft"));
-        assert_eq!(v.waveform, Some(PathBuf::from("/proj/sim/out.vcd")));
+        assert_eq!(v.waveform, Some(PathBuf::from("../sim/out.vcd")));
+        assert_eq!(
+            v.waveform_path(Path::new("/proj/views/a.weft")),
+            Some(PathBuf::from("/proj/views/../sim/out.vcd"))
+        );
+        v.set_waveform(Path::new("/a/b/c/d/out.vcd"), Path::new("/a/x/y/z/v.weft"));
+        assert_eq!(v.waveform, Some(PathBuf::from("/a/b/c/d/out.vcd")));
+        v.set_waveform(Path::new("/proj/out.vcd"), Path::new("/other/v.weft"));
+        assert_eq!(v.waveform, Some(PathBuf::from("/proj/out.vcd")));
         v.set_waveform(Path::new("/proj/sim/out.vcd"), Path::new("/proj/a.weft"));
         assert_eq!(v.waveform, Some(PathBuf::from("sim/out.vcd")));
         assert_eq!(

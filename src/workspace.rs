@@ -34,6 +34,26 @@ struct Loading {
     _task: Task<()>,
 }
 
+/// Size and modification time, to tell a rewrite from a repeated event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+/// Marks the reload toast, so a new one replaces the last.
+struct ReloadToast;
+
 /// What to do with a waveform once it has loaded.
 enum OpenIntent {
     /// A new file, optionally with an explicit view to apply.
@@ -53,6 +73,10 @@ pub struct Workspace {
     markers_open: bool,
     /// The settings last applied, to tell what a store change touched.
     applied: Settings,
+    /// The open file as it was when its last load started.
+    loaded_stamp: Option<FileStamp>,
+    /// A change arrived while a load was running.
+    reload_pending: bool,
     _doc_subscriptions: Vec<Subscription>,
     _ticker: Option<Task<()>>,
 }
@@ -90,6 +114,8 @@ impl Workspace {
             watcher: None,
             markers_open: false,
             applied: Store::settings(cx).clone(),
+            loaded_stamp: None,
+            reload_pending: false,
             _doc_subscriptions: Vec::new(),
             _ticker: None,
         }
@@ -185,6 +211,9 @@ impl Workspace {
     }
 
     fn start_load(&mut self, path: PathBuf, intent: OpenIntent, window: &mut Window, cx: &mut Context<Self>) {
+        // Taken before reading, so a write that lands during the load still
+        // counts as a change afterwards.
+        self.loaded_stamp = FileStamp::of(&path);
         let progress = Progress::new();
         let options = OpenOptions {
             snapshot_dir: Store::snapshot_dir(cx),
@@ -199,8 +228,20 @@ impl Workspace {
                     .await;
                 this.update_in(cx, |this, window, cx| {
                     this.loading = None;
+                    let reloading = matches!(intent, OpenIntent::Reload);
                     match result {
                         Ok(wave) => this.finish_load(path, Arc::new(wave), intent, window, cx),
+                        // A file caught halfway through a rewrite fails to
+                        // parse. Keep the old data, the next write retries.
+                        Err(e) if reloading => window.push_notification(
+                            Notification::warning(format!(
+                                "Could not reload {}, showing the previous data. {e:#}",
+                                file_name(&path)
+                            ))
+                            .id::<ReloadToast>()
+                            .autohide(true),
+                            cx,
+                        ),
                         Err(e) => {
                             if !path.exists() {
                                 Store::forget_recent(cx, &path);
@@ -208,6 +249,9 @@ impl Workspace {
                             }
                             this.error(format!("{e:#}"), window, cx);
                         }
+                    }
+                    if std::mem::take(&mut this.reload_pending) {
+                        this.reload_if_changed(window, cx);
                     }
                     cx.notify();
                 })
@@ -256,6 +300,7 @@ impl Workspace {
                     window.push_notification(
                         Notification::new()
                             .message(format!("Reloaded {}", file_name(&path)))
+                            .id::<ReloadToast>()
                             .autohide(true),
                         cx,
                     );
@@ -333,7 +378,7 @@ impl Workspace {
                     .update_in(cx, |this, window, cx| {
                         let same = this.doc.as_ref().is_some_and(|d| d.read(cx).path == watched);
                         if same {
-                            this.reload(window, cx);
+                            this.reload_if_changed(window, cx);
                         }
                         same
                     })
@@ -344,6 +389,27 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Reloads after a change on disk. Several events for one write, or an
+    /// event for a file that is already loaded, come down to at most one
+    /// reload, and an event during a load queues one more.
+    fn reload_if_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        if self.loading.is_some() {
+            self.reload_pending = true;
+            return;
+        }
+        let path = doc.read(cx).path.clone();
+        match FileStamp::of(&path) {
+            // Gone for now, as when a writer deletes before it recreates.
+            // Its create event comes next.
+            None => {}
+            Some(stamp) if Some(stamp) == self.loaded_stamp => {}
+            Some(_) => self.start_load(path, OpenIntent::Reload, window, cx),
+        }
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {

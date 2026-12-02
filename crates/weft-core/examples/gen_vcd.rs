@@ -1,6 +1,7 @@
 //! Writes a synthetic VCD for stress testing.
 //!
 //! cargo run --release -p weft-core --example gen_vcd -- --vars 20000 --changes 50000000 big.vcd
+//! Pass `--seed N` for different values with the same shape.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -38,18 +39,29 @@ fn ident(mut n: usize) -> String {
 fn main() -> std::io::Result<()> {
     let mut vars = 2_000usize;
     let mut changes = 5_000_000u64;
+    let mut seed = 0u64;
     let mut out = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--vars" => vars = args.next().and_then(|v| v.parse().ok()).expect("--vars N"),
             "--changes" => changes = args.next().and_then(|v| v.parse().ok()).expect("--changes N"),
+            "--seed" => seed = args.next().and_then(|v| v.parse().ok()).expect("--seed N"),
+            "-h" | "--help" => {
+                println!("usage: gen_vcd [--vars N] [--changes N] [--seed N] [OUT.vcd]");
+                return Ok(());
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown option {flag}, see --help");
+                std::process::exit(2);
+            }
             _ => out = Some(a),
         }
     }
     let out = out.unwrap_or_else(|| "stress.vcd".to_string());
     let mut w = BufWriter::with_capacity(1 << 20, File::create(&out)?);
-    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    // The `| 1` keeps the xorshift state away from zero for every seed.
+    let mut rng = Rng((0x9e37_79b9_7f4a_7c15 ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d)) | 1);
 
     writeln!(
         w,
