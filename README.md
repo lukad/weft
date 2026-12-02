@@ -55,7 +55,9 @@ weft view layout.weft            # applies a saved view to the open file
 weft list
 ```
 
-Opening a file that is already shown reloads it if it changed and keeps the view. With several windows
+Opening a file that is already shown reloads it if it changed and keeps the view. A script can repeat
+its commands after every run: `add` skips signals that are already on screen, and a named marker moves
+to its new time instead of adding a second one. With several windows
 open, `weft FILE` goes to the window that shows FILE and other commands go to the window used last.
 `-w PID` or `-w FILE` (or `WEFT_WINDOW`) picks one, and `--new` starts another window. A command exits
 with 1 when it failed or something did not match, and with 2 when no Weft window could take it.

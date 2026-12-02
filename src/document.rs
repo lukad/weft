@@ -1186,6 +1186,24 @@ impl Document {
         })
     }
 
+    /// Puts a marker at `t`, named `name` when given. A marker of that name
+    /// moves there instead, so a script that marks the same event on every
+    /// run keeps one marker. One undo step.
+    pub fn place_marker(&mut self, t: Time, name: Option<SharedString>) -> u32 {
+        self.undoable(|d| {
+            let Some(name) = name else {
+                return d.add_marker(t);
+            };
+            if let Some(id) = d.markers.iter().find(|m| m.name == name).map(|m| m.id) {
+                d.move_marker(id, t);
+                return id;
+            }
+            let id = d.add_marker(t);
+            d.rename_marker(id, name);
+            id
+        })
+    }
+
     /// Moves a marker without recording an undo step. A drag calls this
     /// for every mouse move between `start_edit` and `finish_edit`.
     pub fn move_marker(&mut self, id: u32, t: Time) {
@@ -1576,6 +1594,25 @@ mod tests {
             d.viewport
         });
         assert_eq!(asked_early, asked_late);
+    }
+
+    #[gpui_kit::test]
+    fn named_markers_move_instead_of_piling_up(cx: &mut TestAppContext) {
+        let (doc, _) = open(cx);
+        doc.update(cx, |d, cx| {
+            let first = d.place_marker(10, Some("fail".into()));
+            assert_eq!(d.place_marker(20, Some("fail".into())), first);
+            assert_eq!(d.markers.len(), 1);
+            assert_eq!(d.markers[0].time, 20);
+            d.place_marker(30, None);
+            assert_eq!(d.markers.len(), 2);
+
+            assert!(d.undo(cx));
+            assert!(d.undo(cx));
+            assert_eq!((d.markers[0].time, &*d.markers[0].name), (10, "fail"));
+            assert!(d.undo(cx));
+            assert!(d.markers.is_empty());
+        });
     }
 
     #[gpui_kit::test]

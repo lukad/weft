@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::*;
-use weft_core::Time;
 use weft_core::control::{self, Command, Match, Reply, TimeArg};
 use weft_core::model::Hierarchy;
 use weft_core::view_file::{self, ViewFile};
+use weft_core::{Time, VarId};
 
 use super::{Workspace, group_thousands};
 use crate::control::ControlRequest;
@@ -149,10 +149,7 @@ fn apply(d: &mut Document, command: &Command, cx: &mut Context<Document>) -> Res
         Command::ZoomFit => d.zoom_fit(),
         Command::Marker { time, name } => {
             let t = resolve(d, time)?;
-            let id = d.add_marker(t);
-            if let Some(name) = name {
-                d.rename_marker(id, name.clone().into());
-            }
+            d.place_marker(t, name.clone().map(Into::into));
         }
         Command::Remove { paths } => return Ok(remove(d, paths)),
         Command::View { path } => {
@@ -268,13 +265,8 @@ fn insert(d: &mut Document, found: Found, all: bool, cx: &mut Context<Document>)
             ..Reply::error("nothing to add")
         };
     }
-    // Plain signals already on screen stay where they are. Groups bring
-    // all of theirs.
     let shown: HashSet<_> = d.rows.iter().filter_map(Row::var).collect();
-    let items: Vec<_> = items
-        .into_iter()
-        .filter(|(depth, item)| !matches!(item, OutlineItem::Var(v) if *depth == 0 && shown.contains(v)))
-        .collect();
+    let items = without_shown(items, shown);
     let count = items.iter().filter(|(_, i)| matches!(i, OutlineItem::Var(_))).count();
     if count > LARGE_IMPORT && !all {
         return Reply::error(format!(
@@ -289,5 +281,76 @@ fn insert(d: &mut Document, found: Found, all: bool, cx: &mut Context<Document>)
         count: Some(count),
         warnings,
         ..Reply::ok()
+    }
+}
+
+/// Leaves out the signals that are on screen already or came earlier in
+/// `items`, and the groups that end up with no signal below them. So a
+/// script that runs the same `add` again adds nothing.
+fn without_shown(items: Vec<(u8, OutlineItem)>, mut shown: HashSet<VarId>) -> Vec<(u8, OutlineItem)> {
+    let items: Vec<_> = items
+        .into_iter()
+        .filter(|(_, item)| match item {
+            OutlineItem::Var(v) => shown.insert(*v),
+            OutlineItem::Group(_) => true,
+        })
+        .collect();
+    // A group's contents are the items after it that sit deeper.
+    let keep: Vec<bool> = (0..items.len())
+        .map(|i| match &items[i] {
+            (depth, OutlineItem::Group(_)) => items[i + 1..]
+                .iter()
+                .take_while(|(d, _)| d > depth)
+                .any(|(_, item)| matches!(item, OutlineItem::Var(_))),
+            (_, OutlineItem::Var(_)) => true,
+        })
+        .collect();
+    items
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, keep)| *keep)
+        .map(|(item, _)| item)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use weft_core::VarId;
+
+    use super::without_shown;
+    use crate::document::OutlineItem::{self, Group, Var};
+
+    fn var(i: u32) -> OutlineItem {
+        Var(VarId(i))
+    }
+
+    fn shown(ids: &[u32]) -> HashSet<VarId> {
+        ids.iter().map(|&i| VarId(i)).collect()
+    }
+
+    #[test]
+    fn adding_again_adds_nothing() {
+        let items = vec![
+            (0, Group("alu".into())),
+            (1, var(0)),
+            (1, var(1)),
+            (1, Group("sub".into())),
+            (2, var(2)),
+            (0, var(3)),
+        ];
+        assert_eq!(without_shown(items.clone(), shown(&[])), items);
+        // `sub` has nothing new left, `alu` still brings signal 0.
+        assert_eq!(
+            without_shown(items.clone(), shown(&[1, 2])),
+            [(0, Group("alu".into())), (1, var(0)), (0, var(3))]
+        );
+        assert!(without_shown(items, shown(&[0, 1, 2, 3])).is_empty());
+        // A signal named twice in one request comes once.
+        assert_eq!(
+            without_shown(vec![(0, var(5)), (0, Group("g".into())), (1, var(5))], shown(&[])),
+            [(0, var(5))]
+        );
     }
 }
