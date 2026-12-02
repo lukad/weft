@@ -42,7 +42,7 @@ interprocess = "2"
 
 # Lets the windowed release build print to the terminal that started it.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.12.0", features = ["test-support"] }

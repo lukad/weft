@@ -2,13 +2,19 @@
 //! starts Weft when none runs. The subcommands control a running window.
 
 use std::cmp::Reverse;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use weft_core::control::{Command, Instance, PROTOCOL, Reply};
 
 use super::client::{Connection, Found, PickError, Selector, discover, normalize, pick};
-use super::{instance_dir, now_ms};
+use super::{entry_path, instance_dir, now_ms};
+
+/// How long a new Weft may take to start taking commands. The first start
+/// after an install can be slow while the system checks the app.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(
@@ -18,7 +24,8 @@ use super::{instance_dir, now_ms};
     // So `weft -w 12 goto 1us` reads goto as the command, not as FILE.
     subcommand_precedence_over_arg = true,
     after_help = "When Weft is already running, FILE opens in its window. Without -w, commands go to the \
-                  window that shows FILE, or else to the window used last."
+                  window that shows FILE, or else to the window used last. With flags after FILE, a new \
+                  Weft starts in the background and the command returns once they apply."
 )]
 pub struct Args {
     /// A waveform (.vcd, .fst, .ghw) or a saved view (.weft) to open.
@@ -86,12 +93,9 @@ pub enum Verb {
 
 /// What `main` does next.
 pub enum Plan {
-    /// Start Weft in this process, open `file` and run `commands` on it.
-    App {
-        file: Option<PathBuf>,
-        commands: Vec<Command>,
-    },
-    /// The work was done by a running window.
+    /// Start Weft in this process and open `file`.
+    App { file: Option<PathBuf> },
+    /// The work was done by another Weft process.
     Exit(i32),
 }
 
@@ -111,10 +115,12 @@ fn run(args: Args) -> Result<Plan, String> {
         return run_verb(verb, selector.as_ref());
     }
     let commands = launch_commands(&args)?;
-    let file = args.file.map(|f| std::path::absolute(&f).unwrap_or(f));
-    let (Some(file), false) = (file.clone(), args.new) else {
-        return Ok(Plan::App { file, commands });
+    let Some(file) = args.file.map(|f| std::path::absolute(&f).unwrap_or(f)) else {
+        return Ok(Plan::App { file: None });
     };
+    if args.new {
+        return start(file, commands);
+    }
     let mut found = running();
     // An older or newer Weft would misread the commands.
     found.retain(|f| {
@@ -129,15 +135,98 @@ fn run(args: Args) -> Result<Plan, String> {
     });
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
     match pick(&instances, selector.as_ref(), Some(&normalize(&file))) {
-        Err(PickError::NoneRunning) if selector.is_none() => Ok(Plan::App {
-            file: Some(file),
-            commands,
-        }),
+        Err(PickError::NoneRunning) if selector.is_none() => start(file, commands),
         Err(e) => Err(e.to_string()),
-        Ok(i) => {
-            let all = std::iter::once(Command::Open { path: file }).chain(commands).collect();
-            Ok(Plan::Exit(send_all(&mut found[i].connection, all)))
+        Ok(i) => Ok(Plan::Exit(open(&mut found[i].connection, file, commands))),
+    }
+}
+
+/// Starts Weft for `file`. Without commands it runs in this process like
+/// any app. With them it runs as a process of its own, so the caller gets
+/// their outcome and goes on while the window stays open.
+fn start(file: PathBuf, commands: Vec<Command>) -> Result<Plan, String> {
+    if commands.is_empty() {
+        return Ok(Plan::App { file: Some(file) });
+    }
+    let dir = instance_dir().ok_or("Weft has nowhere to register its window")?;
+    let exe = std::env::current_exe().map_err(|e| format!("could not find the weft program: {e}"))?;
+    #[cfg(windows)]
+    keep_std_handles();
+    let mut child = background(&exe, &file)
+        .spawn()
+        .map_err(|e| format!("could not start Weft: {e}"))?;
+    let mut connection = wait_until_ready(&dir, &mut child)?;
+    Ok(Plan::Exit(open(&mut connection, file, commands)))
+}
+
+fn open(connection: &mut Connection, file: PathBuf, commands: Vec<Command>) -> i32 {
+    let all = std::iter::once(Command::Open { path: file }).chain(commands).collect();
+    send_all(connection, all)
+}
+
+/// Weft for `file` in a process of its own: nothing to write to, and out
+/// of the shell's job control so Ctrl-C there leaves it alone.
+fn background(exe: &Path, file: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    // With `--new` it opens the file itself and looks for no other window.
+    command
+        .arg("--new")
+        .arg(file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    command
+}
+
+/// Windows passes every inheritable handle on to a child. A caller reading
+/// our output through a pipe would then wait until Weft closes, so the
+/// handles this process was given stay here.
+#[cfg(windows)]
+fn keep_std_handles() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // Fails for a handle that is not there, which passes nothing on.
+        unsafe {
+            SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0);
         }
+    }
+}
+
+/// Waits until the new Weft listens, then connects to it.
+fn wait_until_ready(dir: &Path, child: &mut Child) -> Result<Connection, String> {
+    let entry = entry_path(dir, &child.id().to_string());
+    let started = Instant::now();
+    loop {
+        if let Ok(mut connection) = Connection::open(&entry)
+            && connection.send(Command::Hello).is_ok_and(|reply| reply.ok)
+        {
+            return Ok(connection);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "Weft quit while starting ({status}), `weft --new FILE` runs it here and shows why"
+            ));
+        }
+        if started.elapsed() > START_TIMEOUT {
+            return Err(format!(
+                "Weft started as process {} but does not take commands",
+                child.id()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -252,7 +341,7 @@ fn send_all(connection: &mut Connection, commands: Vec<Command>) -> i32 {
 }
 
 /// Prints a reply's warnings and error. Returns whether it succeeded.
-pub fn report(reply: &Reply) -> bool {
+fn report(reply: &Reply) -> bool {
     for warning in &reply.warnings {
         eprintln!("weft: {warning}");
     }

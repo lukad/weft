@@ -29,20 +29,20 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
 use gpui_kit::*;
 
-use crate::control::ControlRequest;
 use crate::control::cli::{self, Plan};
 use crate::settings::Store;
 use crate::workspace::Workspace;
 
 fn main() {
-    attach_console();
+    console::attach();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     // Commands for a running window end here. So does opening a file when
-    // a window is already running.
-    let (file, launch_commands) = match cli::plan(cli::Args::parse()) {
+    // a window is already running, or with flags after it.
+    let file = match cli::plan(cli::Args::parse()) {
         Plan::Exit(code) => std::process::exit(code),
-        Plan::App { file, commands } => (file, commands),
+        Plan::App { file } => file,
     };
+    console::release();
     let store = Store::load();
     // Before anything opens, so no load of ours is between copy and parse.
     if let Some(paths) = &store.paths {
@@ -78,7 +78,7 @@ fn main() {
                 }
             };
 
-        let mut server = start_control(workspace.read(cx).instance(), control_tx.clone());
+        let mut server = start_control(workspace.read(cx).instance(), control_tx);
 
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
         // Every way out ends here: the menu, the Dock, logging out and
@@ -126,19 +126,6 @@ fn main() {
             })
             .ok();
 
-        // The flags after the file run once it is loaded, the same way a
-        // running window takes them.
-        for command in launch_commands {
-            let (request, reply) = ControlRequest::new(command);
-            control_tx.unbounded_send(request).ok();
-            cx.spawn(async move |_| {
-                if let Ok(reply) = reply.await {
-                    cli::report(&reply);
-                }
-            })
-            .detach();
-        }
-
         {
             let workspace = workspace.clone();
             cx.spawn(async move |cx| {
@@ -172,19 +159,39 @@ fn main() {
     });
 }
 
-/// Release builds on Windows have no console of their own. Borrowing the
-/// one of the terminal that started Weft, if any, lets command output show.
-#[cfg(all(windows, not(debug_assertions)))]
-fn attach_console() {
-    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    // Fails when there is no such terminal, which is fine.
-    unsafe {
-        AttachConsole(ATTACH_PARENT_PROCESS);
+/// Release builds on Windows have no console of their own. Commands borrow
+/// the one of the terminal they run in, so their output shows. The app
+/// gives it back, or closing that terminal would close Weft as well. Debug
+/// builds have a console of their own and leave it alone.
+#[cfg(windows)]
+mod console {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole};
+
+    pub fn attach() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        // Fails when there is no such terminal, which is fine.
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+
+    pub fn release() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        unsafe {
+            FreeConsole();
+        }
     }
 }
 
-#[cfg(not(all(windows, not(debug_assertions))))]
-fn attach_console() {}
+#[cfg(not(windows))]
+mod console {
+    pub fn attach() {}
+    pub fn release() {}
+}
 
 /// The saved window frame when it is still on a connected display,
 /// otherwise a centered default.

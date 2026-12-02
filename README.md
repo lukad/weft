@@ -55,6 +55,11 @@ weft view layout.weft            # applies a saved view to the open file
 weft list
 ```
 
+With flags after the file, `weft FILE` returns once they apply, even when it had to start Weft, so a
+script gets an exit code and goes on while the window stays open. Without flags and with no window
+running, `weft FILE` runs Weft in that process like any app. `--new` follows the same rule, but always
+starts another window.
+
 Opening a file that is already shown reloads it if it changed and keeps the view. A script can repeat
 its commands after every run: `add` skips signals that are already on screen, and a named marker moves
 to its new time instead of adding a second one. With several windows
