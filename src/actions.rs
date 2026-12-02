@@ -1,0 +1,89 @@
+//! Actions and their default key bindings.
+
+use std::path::PathBuf;
+
+use gpui_kit::{Action, App, KeyBinding, actions};
+
+actions!(
+    weft,
+    [
+        Quit,
+        Open,
+        Reload,
+        SaveView,
+        SaveViewAs,
+        CloseFile,
+        OpenPreferences,
+        ToggleTheme,
+        ZoomIn,
+        ZoomOut,
+        ZoomFit,
+        PrevEdge,
+        NextEdge,
+        CursorStart,
+        CursorEnd,
+        AddMarker,
+        PrevMarker,
+        NextMarker,
+        ClearMarkers,
+        RemoveSelected,
+        SelectAllRows,
+        FocusSearch,
+        FocusWaves,
+        AddSelectedSignals,
+        ClearRecent,
+        TreeUp,
+        TreeDown,
+        TreeExpand,
+        TreeCollapse,
+    ]
+);
+
+/// Opens a specific file, used by Open Recent.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = weft, no_json)]
+pub struct OpenPath {
+    pub path: PathBuf,
+}
+
+pub const WAVES_CONTEXT: &str = "WaveView";
+pub const HIERARCHY_CONTEXT: &str = "Hierarchy";
+
+pub fn bind_keys(cx: &mut App) {
+    let waves = Some(WAVES_CONTEXT);
+    let tree = Some(HIERARCHY_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-o", Open, None),
+        KeyBinding::new("cmd-r", Reload, None),
+        KeyBinding::new("cmd-s", SaveView, None),
+        KeyBinding::new("cmd-shift-s", SaveViewAs, None),
+        KeyBinding::new("cmd-w", CloseFile, None),
+        KeyBinding::new("cmd-,", OpenPreferences, None),
+        KeyBinding::new("cmd-f", FocusSearch, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ZoomFit, None),
+        KeyBinding::new("=", ZoomIn, waves),
+        KeyBinding::new("+", ZoomIn, waves),
+        KeyBinding::new("-", ZoomOut, waves),
+        KeyBinding::new("f", ZoomFit, waves),
+        KeyBinding::new("left", PrevEdge, waves),
+        KeyBinding::new("right", NextEdge, waves),
+        KeyBinding::new("home", CursorStart, waves),
+        KeyBinding::new("end", CursorEnd, waves),
+        KeyBinding::new("m", AddMarker, waves),
+        KeyBinding::new("[", PrevMarker, waves),
+        KeyBinding::new("]", NextMarker, waves),
+        KeyBinding::new("backspace", RemoveSelected, waves),
+        KeyBinding::new("delete", RemoveSelected, waves),
+        KeyBinding::new("cmd-a", SelectAllRows, waves),
+        KeyBinding::new("/", FocusSearch, waves),
+        KeyBinding::new("enter", AddSelectedSignals, tree),
+        KeyBinding::new("up", TreeUp, tree),
+        KeyBinding::new("down", TreeDown, tree),
+        KeyBinding::new("right", TreeExpand, tree),
+        KeyBinding::new("left", TreeCollapse, tree),
+        KeyBinding::new("escape", FocusWaves, tree),
+    ]);
+}

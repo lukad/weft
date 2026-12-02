@@ -1,0 +1,749 @@
+//! The root view: title bar, sidebar, waveform area, status bar and the
+//! open / reload / save flows.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, ResizableState, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex,
+    h_resizable, resizable_panel, v_flex,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use weft_core::view_file::{self, ViewFile};
+use weft_core::{OpenOptions, Progress, Waveform};
+
+use crate::actions::*;
+use crate::document::{Document, DocumentEvent};
+use crate::settings::{Store, ThemePreference};
+use crate::ui::hierarchy::HierarchyPanel;
+use crate::ui::wave_view::WaveView;
+use crate::watch::FileWatcher;
+use crate::{menus, preferences, theme};
+
+type Icon = gpui_kit::assets::IconName;
+
+struct Loading {
+    path: PathBuf,
+    progress: Progress,
+    _task: Task<()>,
+}
+
+/// What to do with a waveform once it has loaded.
+enum OpenIntent {
+    /// A new file, optionally with an explicit view to apply.
+    Fresh { view: Option<(ViewFile, PathBuf)> },
+    /// The open file changed on disk.
+    Reload,
+}
+
+pub struct Workspace {
+    focus: FocusHandle,
+    doc: Option<Entity<Document>>,
+    hierarchy: Option<Entity<HierarchyPanel>>,
+    waves: Option<Entity<WaveView>>,
+    loading: Option<Loading>,
+    split: Entity<ResizableState>,
+    watcher: Option<FileWatcher>,
+    _doc_subscriptions: Vec<Subscription>,
+    _ticker: Option<Task<()>>,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_appearance(window, |_, window, cx| {
+            if Store::settings(cx).theme == ThemePreference::System {
+                theme::apply(ThemePreference::System, window, cx);
+            }
+        })
+        .detach();
+        Self {
+            focus: cx.focus_handle(),
+            doc: None,
+            hierarchy: None,
+            waves: None,
+            loading: None,
+            split: cx.new(|_| ResizableState::default()),
+            watcher: None,
+            _doc_subscriptions: Vec::new(),
+            _ticker: None,
+        }
+    }
+
+    /// Applies `f` to the open document, if any, and repaints.
+    fn with_doc(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Document)) {
+        if let Some(doc) = &self.doc {
+            doc.update(cx, |d, cx| {
+                f(d);
+                cx.notify();
+            });
+        }
+    }
+
+    // Opening ------------------------------------------------------------
+
+    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let is_view = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(view_file::EXTENSION));
+        if is_view {
+            match ViewFile::load(&path) {
+                Ok(view) => match view.waveform_path(&path) {
+                    Some(wave_path) => self.start_load(
+                        wave_path,
+                        OpenIntent::Fresh {
+                            view: Some((view, path)),
+                        },
+                        window,
+                        cx,
+                    ),
+                    None => self.error("This view file does not name a waveform.", window, cx),
+                },
+                Err(e) => self.error(format!("{e:#}"), window, cx),
+            }
+        } else {
+            self.start_load(path, OpenIntent::Fresh { view: None }, window, cx);
+        }
+    }
+
+    fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.open_path(path, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn start_load(&mut self, path: PathBuf, intent: OpenIntent, window: &mut Window, cx: &mut Context<Self>) {
+        let progress = Progress::new();
+        let options = OpenOptions {
+            snapshot_dir: Store::snapshot_dir(cx),
+        };
+        let task = {
+            let progress = progress.clone();
+            let path = path.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let load_path = path.clone();
+                let result = cx
+                    .background_spawn(async move { Waveform::open(&load_path, &options, &progress) })
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    this.loading = None;
+                    match result {
+                        Ok(wave) => this.finish_load(path, Arc::new(wave), intent, window, cx),
+                        Err(e) => this.error(format!("{e:#}"), window, cx),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+        };
+        self.loading = Some(Loading {
+            path,
+            progress,
+            _task: task,
+        });
+        self.ensure_ticker(cx);
+        cx.notify();
+    }
+
+    /// Repaints while a load is running so progress moves.
+    fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
+        self._ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+                let busy = this
+                    .update(cx, |this, cx| {
+                        cx.notify();
+                        this.loading.is_some() || this.doc.as_ref().is_some_and(|d| d.read(cx).is_loading_signals())
+                    })
+                    .unwrap_or(false);
+                if !busy {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn finish_load(
+        &mut self,
+        path: PathBuf,
+        wave: Arc<Waveform>,
+        intent: OpenIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match intent {
+            OpenIntent::Reload => {
+                if let Some(doc) = &self.doc {
+                    doc.update(cx, |doc, cx| doc.replace_wave(wave, cx));
+                    window.push_notification(
+                        Notification::new()
+                            .message(format!("Reloaded {}", file_name(&path)))
+                            .autohide(true),
+                        cx,
+                    );
+                }
+            }
+            OpenIntent::Fresh { view } => {
+                self.autosave_view(cx);
+                let radix = Store::settings(cx).default_radix;
+                let doc = cx.new(|cx| Document::new(path.clone(), wave, radix, cx));
+                match view {
+                    Some((view, view_path)) => doc.update(cx, |d, cx| {
+                        d.apply_view(&view, cx);
+                        d.view_path = Some(view_path.clone());
+                    }),
+                    None => {
+                        if Store::settings(cx).restore_views
+                            && let Some(paths) = &Store::global(cx).paths
+                            && let Ok(view) = ViewFile::load(&paths.auto_view(&path))
+                        {
+                            doc.update(cx, |d, cx| d.apply_view(&view, cx));
+                        }
+                    }
+                }
+                self._doc_subscriptions = vec![
+                    cx.subscribe_in(&doc, window, Self::on_document_event),
+                    // The status bar shows cursor and baseline.
+                    cx.observe(&doc, |_, _, cx| cx.notify()),
+                ];
+                self.hierarchy = Some(cx.new(|cx| HierarchyPanel::new(doc.clone(), window, cx)));
+                self.waves = Some(cx.new(|cx| WaveView::new(doc.clone(), window, cx)));
+                self.doc = Some(doc);
+                Store::add_recent(cx, &path);
+                menus::set(cx);
+                self.watch(&path, window, cx);
+                if let Some(waves) = &self.waves {
+                    let focus = waves.read(cx).focus_handle().clone();
+                    focus.focus(window, cx);
+                }
+                self.ensure_ticker(cx);
+            }
+        }
+        window.set_window_title(&format!("{} - Weft", file_name(&path)));
+    }
+
+    fn on_document_event(
+        &mut self,
+        _: &Entity<Document>,
+        event: &DocumentEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let DocumentEvent::Reloaded = event {
+            self.ensure_ticker(cx);
+        }
+    }
+
+    fn watch(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.watcher = None;
+        if !Store::settings(cx).auto_reload {
+            return;
+        }
+        let (watcher, mut rx) = match FileWatcher::new(path) {
+            Ok(w) => w,
+            Err(e) => {
+                log::warn!("not watching {}: {e:#}", path.display());
+                return;
+            }
+        };
+        self.watcher = Some(watcher);
+        let watched = path.to_path_buf();
+        cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt as _;
+            while rx.next().await.is_some() {
+                let still_open = this
+                    .update_in(cx, |this, window, cx| {
+                        let same = this.doc.as_ref().is_some_and(|d| d.read(cx).path == watched);
+                        if same {
+                            this.reload(window, cx);
+                        }
+                        same
+                    })
+                    .unwrap_or(false);
+                if !still_open {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        if self.loading.is_some() {
+            return;
+        }
+        let path = doc.read(cx).path.clone();
+        self.start_load(path, OpenIntent::Reload, window, cx);
+    }
+
+    fn close_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.autosave_view(cx);
+        self.doc = None;
+        self.hierarchy = None;
+        self.waves = None;
+        self.watcher = None;
+        self._doc_subscriptions.clear();
+        window.set_window_title("Weft");
+        cx.notify();
+    }
+
+    // Views ----------------------------------------------------------------
+
+    /// Remembers the current rows and zoom for this file.
+    pub fn autosave_view(&self, cx: &App) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        if !Store::settings(cx).restore_views {
+            return;
+        }
+        let Some(paths) = &Store::global(cx).paths else {
+            return;
+        };
+        let doc = doc.read(cx);
+        let target = paths.auto_view(&doc.path);
+        let mut view = doc.to_view_file();
+        view.waveform = Some(doc.path.clone());
+        if let Err(e) = view.save(&target) {
+            log::warn!("could not remember view: {e:#}");
+        }
+    }
+
+    fn save_view(&mut self, save_as: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        let existing = doc.read(cx).view_path.clone();
+        if let (Some(path), false) = (existing, save_as) {
+            self.write_view(&doc, path, window, cx);
+            return;
+        }
+        let wave_path = doc.read(cx).path.clone();
+        let dir = wave_path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let name = format!(
+            "{}.{}",
+            wave_path.file_stem().and_then(|s| s.to_str()).unwrap_or("view"),
+            view_file::EXTENSION
+        );
+        let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.write_view(&doc, path, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn write_view(&mut self, doc: &Entity<Document>, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let mut view = doc.read(cx).to_view_file();
+        view.set_waveform(&doc.read(cx).path, &path);
+        match view.save(&path) {
+            Ok(()) => {
+                doc.update(cx, |d, _| d.view_path = Some(path.clone()));
+                window.push_notification(
+                    Notification::success(format!("Saved view {}", file_name(&path))).autohide(true),
+                    cx,
+                );
+            }
+            Err(e) => self.error(format!("{e:#}"), window, cx),
+        }
+    }
+
+    fn error(&mut self, message: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(Notification::error(message.into()).autohide(false), cx);
+        cx.notify();
+    }
+
+    // Rendering -------------------------------------------------------------
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let has_doc = self.doc.is_some();
+        let title: SharedString = match (&self.doc, &self.loading) {
+            (Some(doc), _) => doc.read(cx).file_name(),
+            (None, Some(l)) => file_name(&l.path).into(),
+            _ => "".into(),
+        };
+        let dark = theme.mode.is_dark();
+        let tool = |id: &'static str, icon: Icon, tip: &'static str, action: Box<dyn Action>| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .tooltip_with_action(tip, action.as_ref(), None)
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        };
+        TitleBar::new().child(
+            h_flex()
+                .w_full()
+                .pr_2()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child("Weft"),
+                        )
+                        .when(!title.is_empty(), |this| {
+                            this.child(div().text_sm().text_color(theme.muted_foreground).child(title))
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap_0p5()
+                        .items_center()
+                        .child(tool("open", Icon::FolderOpen, "Open", Box::new(Open)))
+                        .when(has_doc, |this| {
+                            this.child(tool("reload", Icon::RefreshCw, "Reload", Box::new(Reload)))
+                                .child(divider(cx))
+                                .child(tool("zoom-out", Icon::ZoomOut, "Zoom out", Box::new(ZoomOut)))
+                                .child(tool("zoom-in", Icon::ZoomIn, "Zoom in", Box::new(ZoomIn)))
+                                .child(tool("zoom-fit", Icon::Scan, "Zoom to fit", Box::new(ZoomFit)))
+                                .child(divider(cx))
+                                .child(tool("prev-edge", Icon::StepBack, "Previous edge", Box::new(PrevEdge)))
+                                .child(tool("next-edge", Icon::StepForward, "Next edge", Box::new(NextEdge)))
+                                .child(tool("marker", Icon::Flag, "Add marker", Box::new(AddMarker)))
+                        })
+                        .child(divider(cx))
+                        .child(tool(
+                            "theme",
+                            if dark { Icon::Sun } else { Icon::Moon },
+                            "Toggle light and dark",
+                            Box::new(ToggleTheme),
+                        ))
+                        .child(tool("prefs", Icon::Settings, "Preferences", Box::new(OpenPreferences))),
+                ),
+        )
+    }
+
+    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let recent = Store::global(cx).state.recent.clone();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_6()
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        gpui_kit::component::Icon::new(Icon::AudioWaveform)
+                            .size(px(44.))
+                            .text_color(theme.primary),
+                    )
+                    .child(div().text_2xl().font_semibold().child("Weft"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Open a VCD file, or drop one anywhere in this window."),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        Button::new("open-empty")
+                            .primary()
+                            .icon(IconName::FolderOpen)
+                            .label("Open Waveform...")
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(Open), cx)),
+                    )
+                    .child(Kbd::new(Keystroke::parse("cmd-o").unwrap())),
+            )
+            .when(!recent.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .w(px(440.))
+                        .gap_1()
+                        .child(
+                            div()
+                                .px_2()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.muted_foreground)
+                                .child("RECENT"),
+                        )
+                        .children(recent.into_iter().take(8).enumerate().map(|(i, path)| {
+                            let dir = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                            let name = file_name(&path);
+                            let exists = path.exists();
+                            h_flex()
+                                .id(("recent", i))
+                                .px_2()
+                                .py_1()
+                                .gap_3()
+                                .rounded(theme.radius)
+                                .cursor_pointer()
+                                .when(!exists, |this| this.opacity(0.5))
+                                .hover(|s| s.bg(theme.list_hover))
+                                .child(
+                                    gpui_kit::component::Icon::new(IconName::File)
+                                        .small()
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .child(div().text_sm().child(name))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .text_ellipsis()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(dir),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(Box::new(OpenPath { path: path.clone() }), cx)
+                                })
+                        })),
+                )
+            })
+    }
+
+    fn render_loading(&self, loading: &Loading, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let fraction = loading.progress.fraction().unwrap_or(0.0);
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .child(format!("Loading {}", file_name(&loading.path))),
+            )
+            .child(
+                div().w(px(320.)).h(px(6.)).rounded_full().bg(theme.muted).child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .bg(theme.primary)
+                        .w(relative(fraction.max(0.02))),
+                ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{:.0}%", fraction * 100.0)),
+            )
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut left = h_flex().gap_4();
+        let mut right = h_flex().gap_4();
+        if let Some(doc) = &self.doc {
+            let doc = doc.read(cx);
+            let tf = doc.time_format();
+            let label = |name: &'static str, value: String| {
+                h_flex()
+                    .gap_1()
+                    .child(div().text_color(theme.muted_foreground).child(name))
+                    .child(div().font_family(theme.mono_font_family.clone()).child(value))
+            };
+            if let Some(c) = doc.cursor {
+                left = left.child(label("Cursor", tf.format(c)));
+            }
+            if let Some(b) = doc.baseline {
+                left = left.child(label("Baseline", tf.format(b)));
+                if let Some(c) = doc.cursor {
+                    left = left.child(label("Delta", tf.format_delta(c as i128 - b as i128)));
+                }
+            }
+            if doc.cursor.is_none() {
+                left = left.child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child("Click the waves to place the cursor, shift-click for a baseline"),
+                );
+            }
+            if doc.is_loading_signals() {
+                right = right.child(div().text_color(theme.muted_foreground).child("Loading signals..."));
+            }
+            let meta = &doc.wave.meta;
+            right = right
+                .child(div().text_color(theme.muted_foreground).child(format!(
+                    "{} - {} signals - {} - {}",
+                    meta.format,
+                    group_thousands(doc.wave.hierarchy.var_count()),
+                    meta.timescale.map(|t| t.to_string()).unwrap_or_else(|| "no timescale".into()),
+                    tf.format(doc.wave.end_time()),
+                )))
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("loaded in {} ms", meta.load_time.as_millis())),
+                );
+        }
+        h_flex()
+            .h(px(26.))
+            .px_3()
+            .justify_between()
+            .items_center()
+            .text_xs()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .child(left)
+            .child(right)
+    }
+}
+
+fn divider(cx: &App) -> impl IntoElement {
+    div().mx_1().w(px(1.)).h(px(16.)).bg(cx.theme().border)
+}
+
+pub fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn group_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let body: AnyElement = match (&self.doc, &self.hierarchy, &self.waves, &self.loading) {
+            (_, _, _, Some(loading)) if self.doc.is_none() => self.render_loading(loading, cx).into_any_element(),
+            (Some(_), Some(hierarchy), Some(waves), _) => {
+                let sidebar_width = Store::global(cx).state.sidebar_width.unwrap_or(280.0);
+                h_resizable("workspace-split")
+                    .with_state(&self.split)
+                    .child(
+                        resizable_panel()
+                            .size(px(sidebar_width))
+                            .size_range(px(180.)..px(640.))
+                            .child(hierarchy.clone()),
+                    )
+                    .child(resizable_panel().child(waves.clone()))
+                    .into_any_element()
+            }
+            _ => self.render_empty(cx).into_any_element(),
+        };
+        let _ = window;
+
+        v_flex()
+            .id("workspace")
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &Open, window, cx| this.prompt_open(window, cx)))
+            .on_action(cx.listener(|this, a: &OpenPath, window, cx| this.open_path(a.path.clone(), window, cx)))
+            .on_action(cx.listener(|this, _: &Reload, window, cx| this.reload(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveView, window, cx| this.save_view(false, window, cx)))
+            .on_action(cx.listener(|this, _: &SaveViewAs, window, cx| this.save_view(true, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseFile, window, cx| this.close_file(window, cx)))
+            .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {
+                let next = if cx.theme().mode.is_dark() {
+                    ThemePreference::Light
+                } else {
+                    ThemePreference::Dark
+                };
+                Store::update_settings(cx, |s| s.theme = next);
+                theme::apply(next, window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &OpenPreferences, window, cx| preferences::open(window, cx)))
+            .on_action(cx.listener(|_, _: &ClearRecent, _, cx| {
+                Store::update_state(cx, |s| s.recent.clear());
+                menus::set(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if let Some(h) = &this.hierarchy {
+                    h.update(cx, |h, cx| h.focus_search(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusWaves, window, cx| {
+                if let Some(w) = &this.waves {
+                    let focus = w.read(cx).focus_handle().clone();
+                    focus.focus(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.with_doc(cx, |d| d.zoom(2.0, None))))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.with_doc(cx, |d| d.zoom(0.5, None))))
+            .on_action(cx.listener(|this, _: &ZoomFit, _, cx| this.with_doc(cx, |d| d.zoom_fit())))
+            .on_action(cx.listener(|this, _: &PrevEdge, _, cx| this.with_doc(cx, |d| d.jump_edge(false))))
+            .on_action(cx.listener(|this, _: &NextEdge, _, cx| this.with_doc(cx, |d| d.jump_edge(true))))
+            .on_action(
+                cx.listener(|this, _: &CursorStart, _, cx| this.with_doc(cx, |d| d.move_cursor_to(d.span().start))),
+            )
+            .on_action(cx.listener(|this, _: &CursorEnd, _, cx| this.with_doc(cx, |d| d.move_cursor_to(d.span().end))))
+            .on_action(cx.listener(|this, _: &AddMarker, _, cx| {
+                this.with_doc(cx, |d| {
+                    let t = d.cursor.unwrap_or_else(|| {
+                        let mid = d.viewport.time_at(d.wave_width / 2.0);
+                        d.clamp_time(mid)
+                    });
+                    d.add_marker(t);
+                })
+            }))
+            .on_action(cx.listener(|this, _: &PrevMarker, _, cx| this.with_doc(cx, |d| d.jump_marker(false))))
+            .on_action(cx.listener(|this, _: &NextMarker, _, cx| this.with_doc(cx, |d| d.jump_marker(true))))
+            .on_action(cx.listener(|this, _: &ClearMarkers, _, cx| this.with_doc(cx, |d| d.markers.clear())))
+            .on_action(cx.listener(|this, _: &RemoveSelected, _, cx| this.with_doc(cx, |d| d.remove_selected())))
+            .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| this.with_doc(cx, |d| d.select_all())))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let Some(path) = paths.paths().first() {
+                    this.open_path(path.clone(), window, cx);
+                }
+            }))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(theme.drop_target))
+            .child(self.render_title_bar(cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .child(self.render_status(cx))
+    }
+}

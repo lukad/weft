@@ -1,0 +1,240 @@
+//! User settings and remembered app state, stored under the platform config
+//! directory (`~/Library/Application Support/weft` on macOS).
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{App, Global};
+use serde::{Deserialize, Serialize};
+use weft_core::Radix;
+use weft_core::view_file::write_atomic;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Settings the user can edit, by hand in `settings.toml` or in Preferences.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemePreference,
+    /// Radix for newly added buses.
+    pub default_radix: Radix,
+    /// Height of one waveform row in pixels.
+    pub row_height: f32,
+    /// Reload the open file when it changes on disk.
+    pub auto_reload: bool,
+    /// Remember the signals of each file and restore them when it is reopened.
+    pub restore_views: bool,
+    pub recent_limit: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::System,
+            default_radix: Radix::Hex,
+            row_height: 26.0,
+            auto_reload: true,
+            restore_views: true,
+            recent_limit: 12,
+        }
+    }
+}
+
+impl Settings {
+    pub fn row_height(&self) -> f32 {
+        self.row_height.clamp(18.0, 48.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Things Weft remembers between runs that are not settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppState {
+    pub recent: Vec<PathBuf>,
+    pub window: Option<WindowGeometry>,
+    pub sidebar_width: Option<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub settings: PathBuf,
+    pub state: PathBuf,
+    pub views: PathBuf,
+    pub snapshots: PathBuf,
+}
+
+impl Paths {
+    fn new() -> Option<Self> {
+        let config = dirs::config_dir()?.join("weft");
+        let data = dirs::data_dir().unwrap_or_else(|| config.clone()).join("weft");
+        let cache = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("weft");
+        Some(Self {
+            settings: config.join("settings.toml"),
+            state: config.join("state.toml"),
+            views: data.join("views"),
+            snapshots: cache.join("snapshots"),
+        })
+    }
+
+    /// Where the automatic view for a waveform file is kept.
+    pub fn auto_view(&self, waveform: &Path) -> PathBuf {
+        use std::hash::{Hash, Hasher};
+        let canonical = waveform.canonicalize().unwrap_or_else(|_| waveform.to_path_buf());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        canonical.hash(&mut h);
+        let stem = canonical.file_stem().and_then(|s| s.to_str()).unwrap_or("wave");
+        self.views.join(format!("{stem}-{:016x}.weft", h.finish()))
+    }
+}
+
+/// The global holding settings, state and their locations.
+pub struct Store {
+    pub settings: Settings,
+    pub state: AppState,
+    pub paths: Option<Paths>,
+    /// A problem found while loading settings, shown once at startup.
+    pub load_error: Option<String>,
+}
+
+impl Global for Store {}
+
+impl Store {
+    pub fn load() -> Self {
+        let paths = Paths::new();
+        let mut load_error = None;
+        let mut settings = Settings::default();
+        let mut state = AppState::default();
+        if let Some(p) = &paths {
+            match read_toml::<Settings>(&p.settings) {
+                Ok(Some(s)) => settings = s,
+                Ok(None) => {}
+                Err(e) => load_error = Some(format!("Settings could not be read, using defaults. {e}")),
+            }
+            if let Ok(Some(s)) = read_toml::<AppState>(&p.state) {
+                state = s;
+            }
+        }
+        Self {
+            settings,
+            state,
+            paths,
+            load_error,
+        }
+    }
+
+    pub fn global(cx: &App) -> &Self {
+        cx.global::<Self>()
+    }
+
+    pub fn settings(cx: &App) -> &Settings {
+        &cx.global::<Self>().settings
+    }
+
+    pub fn update_settings(cx: &mut App, f: impl FnOnce(&mut Settings)) {
+        let store = cx.global_mut::<Self>();
+        f(&mut store.settings);
+        store.save_settings();
+    }
+
+    pub fn update_state(cx: &mut App, f: impl FnOnce(&mut AppState)) {
+        let store = cx.global_mut::<Self>();
+        f(&mut store.state);
+        store.save_state();
+    }
+
+    pub fn save_settings(&self) {
+        if let Some(p) = &self.paths {
+            write_toml(&p.settings, &self.settings);
+        }
+    }
+
+    pub fn save_state(&self) {
+        if let Some(p) = &self.paths {
+            write_toml(&p.state, &self.state);
+        }
+    }
+
+    /// Moves `path` to the front of the recent list.
+    pub fn add_recent(cx: &mut App, path: &Path) {
+        let limit = Self::settings(cx).recent_limit.max(1);
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        Self::update_state(cx, |s| {
+            s.recent.retain(|p| p != &path);
+            s.recent.insert(0, path.clone());
+            s.recent.truncate(limit);
+        });
+        cx.add_recent_document(&path);
+    }
+
+    pub fn snapshot_dir(cx: &App) -> Option<PathBuf> {
+        Self::global(cx).paths.as_ref().map(|p| p.snapshots.clone())
+    }
+}
+
+fn read_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<Option<T>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(toml::from_str(&text)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_toml<T: Serialize>(path: &Path, value: &T) {
+    let result = toml::to_string_pretty(value)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| write_atomic(path, text.as_bytes()));
+    if let Err(e) = result {
+        log::warn!("could not save {}: {e:#}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_settings_fill_defaults() {
+        let s: Settings = toml::from_str("theme = \"dark\"\nrow_height = 30.0").unwrap();
+        assert_eq!(s.theme, ThemePreference::Dark);
+        assert_eq!(s.row_height, 30.0);
+        assert!(s.auto_reload);
+        assert_eq!(s.default_radix, Radix::Hex);
+    }
+
+    #[test]
+    fn row_height_is_clamped() {
+        let s = Settings {
+            row_height: 2.0,
+            ..Default::default()
+        };
+        assert_eq!(s.row_height(), 18.0);
+    }
+
+    #[test]
+    fn auto_view_names_are_stable() {
+        let p = Paths {
+            settings: "s".into(),
+            state: "t".into(),
+            views: "/v".into(),
+            snapshots: "/s".into(),
+        };
+        let a = p.auto_view(Path::new("/nonexistent/sim/out.vcd"));
+        assert_eq!(a, p.auto_view(Path::new("/nonexistent/sim/out.vcd")));
+        assert!(a.to_string_lossy().starts_with("/v/out-"));
+        assert_ne!(a, p.auto_view(Path::new("/nonexistent/other/out.vcd")));
+    }
+}

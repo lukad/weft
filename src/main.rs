@@ -1,41 +1,191 @@
-use gpui_kit::component::TitleBar;
-use gpui_kit::component::{ActiveTheme as _, Theme};
+//! Weft, a fast and friendly waveform viewer.
+
+// The `Action` derive refers to `gpui::...` paths.
+extern crate gpui_kit as gpui;
+
+mod actions;
+mod assets;
+mod document;
+mod menus;
+mod preferences;
+mod settings;
+mod theme;
+mod ui;
+mod watch;
+mod workspace;
+
+use std::path::PathBuf;
+
+use clap::Parser;
+use futures::StreamExt as _;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{TitleBar, WindowExt as _};
 use gpui_kit::*;
 
-struct Shell;
+use crate::settings::{Store, WindowGeometry};
+use crate::workspace::Workspace;
 
-impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(cx.theme().background)
-            .child(TitleBar::new().child("Weft"))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Open a waveform to get started"),
-            )
-    }
+#[derive(Parser)]
+#[command(name = "weft", version, about = "A fast, friendly waveform viewer")]
+struct Args {
+    /// A waveform (.vcd) or a saved view (.weft) to open.
+    file: Option<PathBuf>,
 }
 
 fn main() {
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
-            gpui_kit::init(cx);
-            let (window, _) = gpui_kit::open_window(TitleBar::window_options(), cx, |_, cx| {
-                cx.new(|_| Shell)
-            })
-            .expect("failed to open window");
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let args = Args::parse();
+    let store = Store::load();
+
+    // Finder hands files over before the app context exists, so they travel
+    // through a channel.
+    let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let app = gpui_kit::application().with_assets(assets::Assets);
+    app.on_open_urls(move |urls| {
+        url_tx.unbounded_send(urls).ok();
+    });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        cx.set_global(store);
+        actions::bind_keys(cx);
+        menus::set(cx);
+
+        let mut options = TitleBar::window_options();
+        options.window_min_size = Some(size(px(760.), px(440.)));
+        options.window_bounds = Some(WindowBounds::Windowed(initial_bounds(cx)));
+        options.app_id = Some("dev.weft.Weft".into());
+
+        let (window, workspace) =
+            match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(window, cx))) {
+                Ok(opened) => opened,
+                Err(e) => {
+                    log::error!("could not open the window: {e:#}");
+                    cx.quit();
+                    return;
+                }
+            };
+
+        {
+            let workspace = workspace.clone();
+            cx.on_action(move |_: &actions::Quit, cx| {
+                save_session(&workspace, window, cx);
+                cx.quit();
+            });
+        }
+        {
+            let workspace = workspace.clone();
             window
-                .update(cx, |_, window, cx| Theme::sync_system_appearance(Some(window), cx))
+                .update(cx, |_, window, cx| {
+                    let handle = window.window_handle();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        save_session(&workspace, handle, cx);
+                        true
+                    });
+                })
                 .ok();
-            cx.activate(true);
-        });
+        }
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        window
+            .update(cx, |_, window, cx| {
+                theme::apply(Store::settings(cx).theme, window, cx);
+                workspace.read(cx).focus_handle(cx).focus(window, cx);
+                if let Some(error) = Store::global(cx).load_error.clone() {
+                    window.push_notification(Notification::warning(error), cx);
+                }
+                if let Some(path) = args.file.clone() {
+                    let path = std::path::absolute(&path).unwrap_or(path);
+                    workspace.update(cx, |w, cx| w.open_path(path, window, cx));
+                }
+            })
+            .ok();
+
+        cx.spawn(async move |cx| {
+            while let Some(urls) = url_rx.next().await {
+                for path in urls.iter().filter_map(|u| file_url_to_path(u)) {
+                    let workspace = workspace.clone();
+                    window
+                        .update(cx, |_, window, cx| {
+                            workspace.update(cx, |w, cx| w.open_path(path, window, cx));
+                        })
+                        .ok();
+                }
+            }
+        })
+        .detach();
+
+        cx.activate(true);
+    });
+}
+
+/// The saved window frame when it is still on a connected display,
+/// otherwise a centered default.
+fn initial_bounds(cx: &App) -> Bounds<Pixels> {
+    if let Some(g) = Store::global(cx).state.window {
+        let saved = Bounds::new(point(px(g.x), px(g.y)), size(px(g.width), px(g.height)));
+        let visible = cx.displays().iter().any(|d| d.bounds().contains(&saved.center()));
+        if visible && g.width >= 400.0 && g.height >= 300.0 {
+            return saved;
+        }
+    }
+    Bounds::centered(None, size(px(1320.), px(820.)), cx)
+}
+
+fn save_session(workspace: &Entity<Workspace>, window: AnyWindowHandle, cx: &mut App) {
+    workspace.read(cx).autosave_view(cx);
+    let bounds = window.update(cx, |_, window, _| window.bounds()).ok();
+    Store::update_state(cx, |s| {
+        if let Some(b) = bounds {
+            s.window = Some(WindowGeometry {
+                x: b.origin.x.as_f32(),
+                y: b.origin.y.as_f32(),
+                width: b.size.width.as_f32(),
+                height: b.size.height.as_f32(),
+            });
+        }
+    });
+}
+
+/// `file:///a/b%20c.vcd` to `/a/b c.vcd`.
+fn file_url_to_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(PathBuf::from(String::from_utf8(out).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: the gpui glob would shadow the builtin `#[test]`.
+    use super::file_url_to_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_urls_decode() {
+        assert_eq!(
+            file_url_to_path("file:///tmp/my%20sim/out.vcd"),
+            Some(PathBuf::from("/tmp/my sim/out.vcd"))
+        );
+        assert_eq!(file_url_to_path("https://example.com"), None);
+    }
 }

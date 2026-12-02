@@ -1,0 +1,882 @@
+//! The waveform area: signal names, values at the cursor and the canvas.
+//!
+//! The three columns share one vertical scroll offset (`Document::scroll_y`),
+//! so rows line up without syncing separate scroll containers.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use weft_core::Radix;
+use weft_core::model::{Encoding, Time};
+use weft_core::value::{Unknown, format_value};
+
+use crate::actions::*;
+use crate::document::{Document, RowId, SelectMode};
+use crate::settings::Store;
+use crate::theme::{SIGNAL_COLOR_NAMES, WaveColors};
+use crate::ui::hierarchy::VarDrag;
+use crate::ui::paint::{self, Frame, RULER_HEIGHT, RowPaint};
+
+const MIN_NAMES: f32 = 90.0;
+const MIN_VALUES: f32 = 60.0;
+const CANVAS_FONT_SIZE: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CanvasDrag {
+    Cursor,
+    Zoom { start_x: f32, x: f32 },
+    Marker { id: u32 },
+    Pan { last_x: f32 },
+}
+
+#[derive(Clone, Copy)]
+enum Column {
+    Names,
+    Values,
+}
+
+#[derive(Clone)]
+struct ColumnResize(Column);
+
+/// Rows being dragged to a new position.
+#[derive(Clone)]
+pub struct RowDrag {
+    ids: Vec<RowId>,
+    label: SharedString,
+}
+
+struct DragLabel(SharedString);
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_2()
+            .py_1()
+            .rounded(theme.radius)
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.popover_foreground)
+            .shadow_md()
+            .child(self.0.clone())
+    }
+}
+
+struct Empty;
+
+impl Render for Empty {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+pub struct WaveView {
+    doc: Entity<Document>,
+    focus: FocusHandle,
+    names_width: f32,
+    values_width: f32,
+    /// Canvas bounds from the last prepaint, in window coordinates.
+    canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+    drag: Option<CanvasDrag>,
+    hover_x: Option<f32>,
+    drop_index: Option<usize>,
+    menu_row: Option<RowId>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl WaveView {
+    pub fn new(doc: Entity<Document>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![cx.observe(&doc, |_, _, cx| cx.notify())];
+        Self {
+            doc,
+            focus: cx.focus_handle(),
+            names_width: 200.0,
+            values_width: 110.0,
+            canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            drag: None,
+            hover_x: None,
+            drop_index: None,
+            menu_row: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    fn row_height(cx: &App) -> f32 {
+        Store::settings(cx).row_height()
+    }
+
+    fn rows_height(&self) -> f32 {
+        (self.canvas_bounds.get().size.height.as_f32() - RULER_HEIGHT).max(0.0)
+    }
+
+    fn update_doc(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Document)) {
+        self.doc.update(cx, |doc, cx| {
+            f(doc);
+            cx.notify();
+        });
+    }
+
+    // Canvas input -------------------------------------------------------------
+
+    fn time_at(&self, x: f32, cx: &App) -> Time {
+        let doc = self.doc.read(cx);
+        doc.clamp_time(doc.viewport.time_at(x as f64))
+    }
+
+    /// The marker whose flag or line is within a few pixels of `x`.
+    fn marker_at(&self, x: f32, cx: &App) -> Option<u32> {
+        let doc = self.doc.read(cx);
+        doc.markers
+            .iter()
+            .map(|m| (m.id, (doc.viewport.x_of(m.time as f64) as f32 - x).abs()))
+            .filter(|(_, d)| *d <= 5.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+    }
+
+    fn canvas_mouse_down(
+        &mut self,
+        e: &MouseDownEvent,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let x = (e.position.x - bounds.left()).as_f32();
+        let y = (e.position.y - bounds.top()).as_f32();
+        self.focus.focus(window, cx);
+        match e.button {
+            MouseButton::Left => {
+                if y < RULER_HEIGHT {
+                    self.drag = Some(match self.marker_at(x, cx) {
+                        Some(id) => CanvasDrag::Marker { id },
+                        None => CanvasDrag::Zoom { start_x: x, x },
+                    });
+                } else if e.modifiers.shift {
+                    let t = self.time_at(x, cx);
+                    self.update_doc(cx, |d| d.set_baseline(Some(t)));
+                } else {
+                    let t = self.time_at(x, cx);
+                    self.update_doc(cx, |d| d.set_cursor(t));
+                    self.drag = Some(CanvasDrag::Cursor);
+                }
+            }
+            MouseButton::Middle => self.drag = Some(CanvasDrag::Pan { last_x: x }),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn canvas_mouse_move(&mut self, e: &MouseMoveEvent, bounds: Bounds<Pixels>, hovered: bool, cx: &mut Context<Self>) {
+        let x = (e.position.x - bounds.left()).as_f32();
+        let width = bounds.size.width.as_f32();
+        match self.drag {
+            Some(CanvasDrag::Cursor) => {
+                let t = self.time_at(x.clamp(0.0, width), cx);
+                self.update_doc(cx, |d| d.set_cursor(t));
+            }
+            Some(CanvasDrag::Zoom { start_x, .. }) => {
+                self.drag = Some(CanvasDrag::Zoom {
+                    start_x,
+                    x: x.clamp(0.0, width),
+                });
+                cx.notify();
+            }
+            Some(CanvasDrag::Marker { id }) => {
+                let t = self.time_at(x.clamp(0.0, width), cx);
+                self.update_doc(cx, |d| d.move_marker(id, t));
+            }
+            Some(CanvasDrag::Pan { last_x }) => {
+                self.drag = Some(CanvasDrag::Pan { last_x: x });
+                self.update_doc(cx, |d| d.pan((last_x - x) as f64));
+            }
+            None => {
+                let hover = hovered.then_some(x);
+                if hover != self.hover_x {
+                    self.hover_x = hover;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn canvas_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if let CanvasDrag::Zoom { start_x, x } = drag {
+            if (x - start_x).abs() > 4.0 {
+                let (a, b) = (start_x.min(x), start_x.max(x));
+                self.update_doc(cx, |d| {
+                    let (ta, tb) = (d.viewport.time_at(a as f64), d.viewport.time_at(b as f64));
+                    d.show_range(ta, tb);
+                });
+            } else {
+                let t = self.time_at(start_x, cx);
+                self.update_doc(cx, |d| d.set_cursor(t));
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_scroll(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let row_h = Self::row_height(cx);
+        let d = e.delta.pixel_delta(px(row_h));
+        let (dx, dy) = (d.x.as_f32(), d.y.as_f32());
+        let bounds = self.canvas_bounds.get();
+        let mouse = window.mouse_position();
+        let anchor = (bounds.contains(&mouse)).then(|| (mouse.x - bounds.left()).as_f32() as f64);
+        if e.modifiers.platform || e.modifiers.control {
+            let factor = (dy as f64 * 0.01).exp();
+            self.update_doc(cx, |doc| doc.zoom(factor, anchor));
+        } else if e.modifiers.shift && dx == 0.0 {
+            self.update_doc(cx, |doc| doc.pan(-dy as f64));
+        } else if dx.abs() > dy.abs() {
+            self.update_doc(cx, |doc| doc.pan(-dx as f64));
+        } else {
+            let view_h = self.rows_height();
+            self.update_doc(cx, |doc| doc.scroll_by(dy, row_h, view_h));
+        }
+    }
+
+    fn on_pinch(&mut self, e: &PinchEvent, cx: &mut Context<Self>) {
+        let bounds = self.canvas_bounds.get();
+        let anchor = (bounds.contains(&e.position)).then(|| (e.position.x - bounds.left()).as_f32() as f64);
+        let factor = (1.0 + e.delta as f64).max(0.1);
+        self.update_doc(cx, |doc| doc.zoom(factor, anchor));
+    }
+
+    // Rows -----------------------------------------------------------------------
+
+    /// The row boundary nearest to a window position, for dropping.
+    fn drop_index_at(&self, pos: Point<Pixels>, cx: &App) -> usize {
+        let doc = self.doc.read(cx);
+        let row_h = Self::row_height(cx);
+        let top = self.canvas_bounds.get().top().as_f32() + RULER_HEIGHT;
+        let y = pos.y.as_f32() - top + doc.scroll_y;
+        ((y / row_h).round().max(0.0) as usize).min(doc.rows.len())
+    }
+
+    fn drop_vars(&mut self, drag: &VarDrag, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.drop_index_at(window.mouse_position(), cx);
+        self.drop_index = None;
+        let vars = drag.vars.clone();
+        self.doc.update(cx, |doc, cx| {
+            doc.add_vars(&vars, Some(at), cx);
+            cx.notify();
+        });
+        self.focus.focus(window, cx);
+    }
+
+    fn drop_rows(&mut self, drag: &RowDrag, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.drop_index_at(window.mouse_position(), cx);
+        self.drop_index = None;
+        let ids = drag.ids.clone();
+        self.update_doc(cx, |doc| doc.move_rows(&ids, at));
+    }
+
+    fn row_mouse_down(&mut self, ix: usize, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        let m = e.modifiers;
+        let selected = self.doc.read(cx).rows.get(ix).is_some_and(|r| r.selected);
+        let mode = if m.shift {
+            SelectMode::Extend
+        } else if m.platform || m.control {
+            SelectMode::Toggle
+        } else if selected {
+            // Keep a multi selection so it can be dragged. A plain click
+            // narrows it on mouse up.
+            return;
+        } else {
+            SelectMode::Replace
+        };
+        self.update_doc(cx, |d| d.select_row(ix, mode));
+    }
+
+    fn row_right_down(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let doc = self.doc.read(cx);
+        let Some(row) = doc.rows.get(ix) else {
+            return;
+        };
+        let (id, selected) = (row.id, row.selected);
+        self.menu_row = Some(id);
+        if !selected {
+            self.update_doc(cx, |d| d.select_row(ix, SelectMode::Replace));
+        }
+    }
+
+    fn rename_row(&mut self, id: RowId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.doc.read(cx).rows.iter().find(|r| r.id == id).cloned() else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(row.name.clone())
+                .default_value(row.alias.clone().unwrap_or_default())
+        });
+        input.update(cx, |i, cx| i.focus(window, cx));
+        let doc = self.doc.downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let input = input.clone();
+            let doc = doc.clone();
+            dialog
+                .title("Rename Signal")
+                .width(px(380.))
+                .child(
+                    v_flex().gap_2().child(Input::new(&input)).child(
+                        div()
+                            .text_xs()
+                            .opacity(0.7)
+                            .child("Leave empty to show the original name."),
+                    ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let name = input.read(cx).value().trim().to_string();
+                    doc.update(cx, |doc, cx| {
+                        doc.edit_rows(id, |r| {
+                            r.alias = (!name.is_empty()).then(|| name.clone().into());
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+                    true
+                })
+        });
+    }
+
+    // Frame -------------------------------------------------------------------------
+
+    fn build_frame(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) -> Frame {
+        let doc = self.doc.read(cx);
+        let theme = cx.theme();
+        let colors = WaveColors::new(cx);
+        let row_h = Self::row_height(cx);
+        let rows_h = bounds.size.height.as_f32() - RULER_HEIGHT;
+        let first = (doc.scroll_y / row_h).floor().max(0.0) as usize;
+        let count = (rows_h / row_h).ceil().max(0.0) as usize + 1;
+        let rows = doc
+            .rows
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(count)
+            .map(|(i, r)| RowPaint {
+                top: i as f32 * row_h - doc.scroll_y,
+                signal: doc.signal(r),
+                encoding: r.encoding,
+                radix: r.radix,
+                enum_map: r.enum_map.clone(),
+                color: colors.signal(r.color),
+                selected: r.selected,
+            })
+            .collect();
+        let mono = font(theme.mono_font_family.clone());
+        let font_size = px(CANVAS_FONT_SIZE);
+        let font_id = window.text_system().resolve_font(&mono);
+        let char_width = window
+            .text_system()
+            .advance(font_id, font_size, '0')
+            .map(|s| s.width.as_f32())
+            .unwrap_or(CANVAS_FONT_SIZE * 0.6);
+        Frame {
+            viewport: doc.viewport,
+            span: doc.span(),
+            time_format: doc.time_format(),
+            rows,
+            row_height: row_h,
+            cursor: doc.cursor,
+            baseline: doc.baseline,
+            markers: doc.markers.clone(),
+            colors,
+            mono,
+            font_size,
+            char_width,
+            zoom_drag: match self.drag {
+                Some(CanvasDrag::Zoom { start_x, x }) => Some((start_x, x)),
+                _ => None,
+            },
+            drop_index: self.drop_index,
+            scroll_y: doc.scroll_y,
+            hover_x: if self.drag.is_none() { self.hover_x } else { None },
+        }
+    }
+
+    // Rendering -------------------------------------------------------------------------
+
+    fn render_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let doc = self.doc.clone();
+        let shared_bounds = self.canvas_bounds.clone();
+        let prepaint_view = view.clone();
+        canvas(
+            move |bounds, window, cx| {
+                let width = bounds.size.width.as_f32() as f64;
+                let old = shared_bounds.get();
+                shared_bounds.set(bounds);
+                doc.update(cx, |d, _| d.set_wave_width(width));
+                if old.size.height != bounds.size.height {
+                    // The names column sizes itself from the canvas height.
+                    prepaint_view.update(cx, |_, cx| cx.notify());
+                }
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                let frame = prepaint_view.read(cx).build_frame(bounds, window, cx);
+                (hitbox, frame)
+            },
+            move |bounds, (hitbox, frame), window, cx| {
+                paint::paint(&frame, bounds, window, cx);
+                let dragging = view.read(cx).drag;
+                let style = match dragging {
+                    Some(CanvasDrag::Zoom { .. }) | Some(CanvasDrag::Marker { .. }) | Some(CanvasDrag::Pan { .. }) => {
+                        CursorStyle::ResizeLeftRight
+                    }
+                    _ => CursorStyle::Crosshair,
+                };
+                window.set_cursor_style(style, &hitbox);
+                register_canvas_mouse(view, hitbox, bounds, window);
+            },
+        )
+        .size_full()
+    }
+
+    fn render_names(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let colors = WaveColors::new(cx);
+        let doc = self.doc.read(cx);
+        let row_h = Self::row_height(cx);
+        let scroll_y = doc.scroll_y;
+        let first = (scroll_y / row_h).floor().max(0.0) as usize;
+        let count = (self.rows_height().max(400.0) / row_h).ceil() as usize + 2;
+        let selected_count = doc.rows.iter().filter(|r| r.selected).count();
+        let rows: Vec<AnyElement> = doc
+            .rows
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(count)
+            .map(|(ix, row)| {
+                let missing = row.var.is_none();
+                let label = row.label();
+                let drag = if row.selected && selected_count > 1 {
+                    RowDrag {
+                        ids: doc.rows.iter().filter(|r| r.selected).map(|r| r.id).collect(),
+                        label: format!("{selected_count} signals").into(),
+                    }
+                } else {
+                    RowDrag {
+                        ids: vec![row.id],
+                        label: label.clone(),
+                    }
+                };
+                let badge = match row.encoding {
+                    Encoding::Bits(w) if w > 1 => Some(row.radix.short()),
+                    _ => None,
+                };
+                h_flex()
+                    .id(("name-row", row.id.0))
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(ix as f32 * row_h - scroll_y))
+                    .h(px(row_h))
+                    .pl_2()
+                    .pr_2()
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .when(row.selected, |r| r.bg(colors.row_selected))
+                    .when(!row.selected, |r| r.hover(|s| s.bg(colors.row_hover)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(3.))
+                            .h(px((row_h * 0.55).round()))
+                            .rounded_full()
+                            .bg(colors.signal(row.color)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(missing, |d| d.text_color(theme.muted_foreground).italic())
+                            .when(row.alias.is_some(), |d| d.font_semibold())
+                            .child(label),
+                    )
+                    .when(missing, |r| {
+                        r.child(div().flex_none().text_xs().text_color(colors.x).child("missing"))
+                    })
+                    .when_some(badge, |r, b| {
+                        r.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(b))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, window, cx| this.row_mouse_down(ix, e, window, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| this.row_right_down(ix, cx)),
+                    )
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                        let m = e.modifiers();
+                        if !(m.shift || m.platform || m.control) {
+                            this.update_doc(cx, |d| d.select_row(ix, SelectMode::Replace));
+                        }
+                    }))
+                    .on_drag(drag, |d: &RowDrag, _, _, cx| cx.new(|_| DragLabel(d.label.clone())))
+                    .into_any_element()
+            })
+            .collect();
+        let view = cx.entity();
+        let header = header_cell(&theme, format!("Signals ({})", doc.rows.len()));
+        v_flex()
+            .w(px(self.names_width))
+            .flex_none()
+            .h_full()
+            .child(header)
+            .child(
+                div()
+                    .id("names-body")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .children(rows)
+                    .context_menu(move |menu, window, cx| {
+                        let (doc, row) = {
+                            let this = view.read(cx);
+                            (this.doc.clone(), this.menu_row)
+                        };
+                        match row {
+                            Some(row) => row_menu(menu, doc, row, view.clone(), window, cx),
+                            None => menu,
+                        }
+                    }),
+            )
+    }
+
+    fn render_values(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let colors = WaveColors::new(cx);
+        let doc = self.doc.read(cx);
+        let row_h = Self::row_height(cx);
+        let scroll_y = doc.scroll_y;
+        let first = (scroll_y / row_h).floor().max(0.0) as usize;
+        let count = (self.rows_height().max(400.0) / row_h).ceil() as usize + 2;
+        let cursor = doc.cursor;
+        let rows: Vec<AnyElement> = doc
+            .rows
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(count)
+            .map(|(ix, row)| {
+                let value = cursor.and_then(|t| {
+                    let signal = doc.signal(row)?;
+                    let v = signal.value_at(t)?;
+                    let color = match v.unknown() {
+                        Some(Unknown::X) => colors.x,
+                        Some(Unknown::HighZ) => colors.z,
+                        None => theme.foreground,
+                    };
+                    Some((format_value(&v, row.radix, row.enum_map.as_deref()), color))
+                });
+                let (text, color) = value.unwrap_or_else(|| (String::new(), theme.muted_foreground));
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(ix as f32 * row_h - scroll_y))
+                    .h(px(row_h))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .when(row.selected, |r| r.bg(colors.row_selected))
+                    .child(div().truncate().child(text))
+                    .into_any_element()
+            })
+            .collect();
+        let header = header_cell(&theme, "Value".to_string());
+        v_flex()
+            .w(px(self.values_width))
+            .flex_none()
+            .h_full()
+            .child(header)
+            .child(div().relative().flex_1().min_h_0().overflow_hidden().children(rows))
+    }
+
+    fn render_splitter(&self, id: &'static str, column: Column, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        div()
+            .id(id)
+            .flex_none()
+            .w(px(5.))
+            .h_full()
+            .ml(px(-2.))
+            .mr(px(-2.))
+            .cursor_col_resize()
+            .flex()
+            .justify_center()
+            .child(div().w(px(1.)).h_full().bg(border))
+            .on_drag(ColumnResize(column), |_, _, _, cx| cx.new(|_| Empty))
+    }
+
+    fn render_empty_hint(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .absolute()
+            .top(px(RULER_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_1()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("No signals yet")
+                    .child(
+                        div()
+                            .text_xs()
+                            .child("Double-click a signal in the sidebar, or drag it here."),
+                    ),
+            )
+    }
+}
+
+fn row_menu(
+    menu: PopupMenu,
+    doc_entity: Entity<Document>,
+    id: RowId,
+    view: Entity<WaveView>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let doc = doc_entity.read(cx);
+    let Some(row) = doc.rows.iter().find(|r| r.id == id).cloned() else {
+        return menu;
+    };
+    let selected = doc.rows.iter().filter(|r| r.selected).count();
+    let count = if row.selected { selected.max(1) } else { 1 };
+    let cursor = doc.cursor;
+    let value_text = cursor.and_then(|t| {
+        let signal = doc.signal(&row)?;
+        let v = signal.value_at(t)?;
+        Some(format_value(&v, row.radix, row.enum_map.as_deref()))
+    });
+    let is_bus = matches!(row.encoding, Encoding::Bits(w) if w > 1);
+    let mut menu = menu;
+    if is_bus {
+        let doc_entity = doc_entity.clone();
+        let current = row.radix;
+        menu = menu.submenu("Radix", window, cx, move |mut menu, _, _| {
+            for radix in Radix::ALL {
+                let doc = doc_entity.clone();
+                menu = menu.item(PopupMenuItem::new(radix.label()).checked(radix == current).on_click(
+                    move |_, _, cx| {
+                        doc.update(cx, |d, cx| {
+                            d.edit_rows(id, |r| r.radix = radix);
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            menu
+        });
+    }
+    {
+        let doc_entity = doc_entity.clone();
+        let current = row.color;
+        menu = menu.submenu("Color", window, cx, move |mut menu, _, _| {
+            for (i, name) in SIGNAL_COLOR_NAMES.iter().enumerate() {
+                let doc = doc_entity.clone();
+                let i = i as u8;
+                menu = menu.item(
+                    PopupMenuItem::new(*name)
+                        .checked(i == current)
+                        .on_click(move |_, _, cx| {
+                            doc.update(cx, |d, cx| {
+                                d.edit_rows(id, |r| r.color = i);
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            menu
+        });
+    }
+    let rename_view = view.clone();
+    menu = menu
+        .item(PopupMenuItem::new("Rename...").on_click(move |_, window, cx| {
+            rename_view.update(cx, |this, cx| this.rename_row(id, window, cx));
+        }))
+        .separator();
+    let path = row.path.clone();
+    menu = menu.item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+    }));
+    if let Some(value) = value_text {
+        menu = menu.item(PopupMenuItem::new("Copy Value at Cursor").on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+        }));
+    }
+    let label = if count > 1 {
+        format!("Remove {count} Signals")
+    } else {
+        "Remove".to_string()
+    };
+    menu.separator()
+        .item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            doc_entity.update(cx, |d, cx| {
+                if count > 1 {
+                    d.remove_selected();
+                } else {
+                    d.remove_row(id);
+                }
+                cx.notify();
+            });
+        }))
+}
+
+fn header_cell(theme: &gpui_kit::component::Theme, text: String) -> impl IntoElement {
+    h_flex()
+        .flex_none()
+        .h(px(RULER_HEIGHT))
+        .px_2()
+        .items_center()
+        .text_xs()
+        .font_semibold()
+        .text_color(theme.muted_foreground)
+        .bg(theme.title_bar)
+        .border_b_1()
+        .border_color(theme.border)
+        .child(text)
+}
+
+fn register_canvas_mouse(view: Entity<WaveView>, hitbox: Hitbox, bounds: Bounds<Pixels>, window: &mut Window) {
+    {
+        let view = view.clone();
+        let hitbox = hitbox.clone();
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                return;
+            }
+            if matches!(e.button, MouseButton::Left | MouseButton::Middle) {
+                window.capture_pointer(hitbox.id);
+            }
+            view.update(cx, |this, cx| this.canvas_mouse_down(e, bounds, window, cx));
+        });
+    }
+    {
+        let view = view.clone();
+        let hitbox = hitbox.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let hovered = hitbox.is_hovered(window);
+            let dragging = view.read(cx).drag.is_some();
+            let had_hover = view.read(cx).hover_x.is_some();
+            if dragging || hovered || had_hover {
+                view.update(cx, |this, cx| this.canvas_mouse_move(e, bounds, hovered, cx));
+            }
+        });
+    }
+    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        if view.read(cx).drag.is_some() {
+            view.update(cx, |this, cx| this.canvas_mouse_up(cx));
+        }
+    });
+}
+
+impl Focusable for WaveView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for WaveView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        if !cx.has_active_drag() {
+            self.drop_index = None;
+        }
+        let empty = self.doc.read(cx).rows.is_empty();
+        h_flex()
+            .id("wave-view")
+            .size_full()
+            .bg(theme.background)
+            .key_context(WAVES_CONTEXT)
+            .track_focus(&self.focus)
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| this.on_scroll(e, window, cx)))
+            .on_pinch(cx.listener(|this, e: &PinchEvent, _, cx| this.on_pinch(e, cx)))
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColumnResize>, _, cx| {
+                let x = (e.event.position.x - e.bounds.left()).as_f32();
+                let total = e.bounds.size.width.as_f32();
+                match e.drag(cx).0 {
+                    Column::Names => {
+                        this.names_width = x.clamp(MIN_NAMES, (total - this.values_width - 200.0).max(MIN_NAMES));
+                    }
+                    Column::Values => {
+                        this.values_width = (x - this.names_width)
+                            .clamp(MIN_VALUES, (total - this.names_width - 200.0).max(MIN_VALUES));
+                    }
+                }
+                cx.notify();
+            }))
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<VarDrag>, _, cx| {
+                let ix = e
+                    .bounds
+                    .contains(&e.event.position)
+                    .then(|| this.drop_index_at(e.event.position, cx));
+                if ix != this.drop_index {
+                    this.drop_index = ix;
+                    cx.notify();
+                }
+            }))
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<RowDrag>, _, cx| {
+                let ix = e
+                    .bounds
+                    .contains(&e.event.position)
+                    .then(|| this.drop_index_at(e.event.position, cx));
+                if ix != this.drop_index {
+                    this.drop_index = ix;
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, d: &VarDrag, window, cx| this.drop_vars(d, window, cx)))
+            .on_drop(cx.listener(|this, d: &RowDrag, window, cx| this.drop_rows(d, window, cx)))
+            .child(self.render_names(cx))
+            .child(self.render_splitter("split-names", Column::Names, cx))
+            .child(self.render_values(cx))
+            .child(self.render_splitter("split-values", Column::Values, cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.render_canvas(cx))
+                    .when(empty, |d| d.child(self.render_empty_hint(cx))),
+            )
+    }
+}
