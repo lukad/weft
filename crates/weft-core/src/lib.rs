@@ -1,1 +1,18 @@
 //! Format independent waveform data model, loaders and queries for Weft.
+//!
+//! Nothing in this crate depends on the UI, so it builds and tests quickly.
+
+pub mod formats;
+pub mod model;
+pub mod query;
+pub mod search;
+pub mod source;
+pub mod timefmt;
+pub mod value;
+pub mod view_file;
+pub mod viewport;
+
+pub use model::{Encoding, Hierarchy, ScopeId, SignalId, Time, Timescale, Var, VarId};
+pub use source::{OpenOptions, Progress, SignalData, Waveform};
+pub use value::{Radix, Value};
+pub use viewport::{Span, Viewport};

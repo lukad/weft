@@ -1,0 +1,46 @@
+$date
+  2026-12-02
+$end
+$version
+  handwritten for weft tests
+$end
+$timescale 1ns $end
+$scope module top $end
+$var wire 1 ! clk $end
+$var reg 8 " count [7:0] $end
+$var wire 4 # bus [3:0] $end
+$var real 64 $ temp $end
+$var event 1 % tick $end
+$scope module cpu $end
+$var wire 32 & pc [31:0] $end
+$var wire 1 ! clk $end
+$var wire 160 ' wide [159:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+b0 "
+bxxxx #
+r1.5 $
+b0 &
+b0 '
+$end
+#5
+1!
+#10
+0!
+b1 "
+b10100101 "
+bz #
+r-2.25 $
+1%
+#15
+1!
+b1x01 #
+#20
+0!
+b11111111 "
+b11011110101011011011111011101111 &
+b1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001 '

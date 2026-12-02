@@ -1,0 +1,11 @@
+$timescale 10 ps $end
+$scope module tb $end
+$var wire 1 a sig $end
+$upscope $end
+$enddefinitions $end
+#0
+0a
+#3
+1a
+#7
+0a
