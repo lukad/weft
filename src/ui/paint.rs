@@ -407,36 +407,8 @@ fn paint_group(c: &Ctx, row: &RowPaint, group: &GroupLane, y: f32, window: &mut 
         return;
     }
     let (top, bottom) = padded(c, y, row.height);
-    let (t0, t1) = visible_times(c);
-    // One cell per pixel column: 1 for a change, 2 for a dense run.
     let columns = c.width.ceil().max(0.0) as usize + 1;
-    let mut marks = vec![0u8; columns];
-    let column = |x: f32| ((x - c.left).floor().max(0.0) as usize).min(columns - 1);
-    let min_dt = c.f.viewport.ticks_per_px * 1.5;
-    for signal in &group.members {
-        if signal.change_count() == 0 {
-            continue;
-        }
-        for seg in segments(signal.as_ref(), t0, t1, c.f.span.end, min_dt) {
-            match seg {
-                // The first value of a trace is where it starts, not a change.
-                Segment::Stable { start, .. } if start > c.f.span.start => {
-                    let x = c.x(start as f64);
-                    if x >= c.left && x <= c.right {
-                        let m = &mut marks[column(x)];
-                        *m = (*m).max(1);
-                    }
-                }
-                Segment::Stable { .. } => {}
-                Segment::Dense { start, end } => {
-                    let (a, b) = (c.x(start as f64).max(c.left), c.x(end as f64).min(c.right));
-                    if b >= a {
-                        marks[column(a)..=column(b)].fill(2);
-                    }
-                }
-            }
-        }
-    }
+    let marks = activity(c, &group.members, columns);
     // Runs of three or more marked columns read as one dense band.
     let mut i = 0;
     while i < columns {
@@ -454,6 +426,121 @@ fn paint_group(c: &Ctx, row: &RowPaint, group: &GroupLane, y: f32, window: &mut 
         } else {
             for col in start..i {
                 c.vline(window, c.left + col as f32 + 0.5, top, bottom, 1.5, row.color);
+            }
+        }
+    }
+}
+
+/// Where the `members` of a folded group change, one cell per pixel column:
+/// 0 quiet, 1 a change, 2 changes crowding together. Signals skip the
+/// columns whose look is already settled, so a lane full of activity costs
+/// about as much as one signal rather than all of them.
+fn activity(c: &Ctx, members: &[Arc<dyn SignalData>], columns: usize) -> Vec<u8> {
+    let vp = &c.f.viewport;
+    let (t0, t1) = visible_times(c);
+    // The first value of a trace is where it starts, not a change.
+    let earliest = t0.max(c.f.span.start + 1);
+    let crowd = vp.ticks_per_px * 1.5;
+    let column_of = |t: Time| vp.x_of(t as f64).floor().max(0.0) as usize;
+    let mut cols = Columns::new(columns);
+    for signal in members {
+        let signal = signal.as_ref();
+        let n = signal.change_count();
+        let mut col = cols.open(0);
+        let mut k = 0;
+        while col < columns && n > 0 {
+            // The first change in column `col` or after it.
+            let t = (vp.time_at(col as f64).ceil().max(0.0) as Time).max(earliest);
+            let i = change_at_from(signal, t - 1, k);
+            let i = if signal.time_at(i) >= t { i } else { i + 1 };
+            if i >= n || signal.time_at(i) > t1 {
+                break;
+            }
+            k = i;
+            let at = signal.time_at(i);
+            let ci = column_of(at);
+            if ci >= columns {
+                break;
+            }
+            if cols.settled(ci) {
+                col = cols.open(ci);
+                continue;
+            }
+            let next = (i + 1 < n).then(|| signal.time_at(i + 1));
+            match next.filter(|&t| ((t - at) as f64) < crowd) {
+                Some(t) => {
+                    let last = column_of(t).min(columns - 1);
+                    for j in ci..=last {
+                        cols.mark(j, 2);
+                    }
+                    col = cols.open(last + 1);
+                }
+                None => {
+                    cols.mark(ci, 1);
+                    col = cols.open(ci + 1);
+                }
+            }
+        }
+        if cols.open(0) == columns {
+            break;
+        }
+    }
+    cols.marks
+}
+
+/// Activity marks per pixel column, and which columns can still change how
+/// they draw. A column is settled once it holds crowded changes or sits in a
+/// run of three marked columns, since runs that long draw as one band.
+struct Columns {
+    marks: Vec<u8>,
+    /// Union find links from each settled column toward the next column that
+    /// is not, ending at the column count.
+    next: Vec<u32>,
+}
+
+impl Columns {
+    fn new(columns: usize) -> Self {
+        Columns {
+            marks: vec![0; columns],
+            next: (0..=columns as u32).collect(),
+        }
+    }
+
+    fn settled(&self, col: usize) -> bool {
+        self.next[col] as usize != col
+    }
+
+    /// The first column at or after `col` that is not settled.
+    fn open(&mut self, col: usize) -> usize {
+        let mut i = col;
+        while self.settled(i) {
+            let skip = self.next[self.next[i] as usize];
+            self.next[i] = skip;
+            i = skip as usize;
+        }
+        i
+    }
+
+    fn settle(&mut self, col: usize) {
+        if !self.settled(col) {
+            self.next[col] = col as u32 + 1;
+        }
+    }
+
+    fn mark(&mut self, col: usize, mark: u8) {
+        if self.marks[col] >= mark {
+            return;
+        }
+        self.marks[col] = mark;
+        if mark == 2 {
+            self.settle(col);
+        }
+        for start in col.saturating_sub(2)..=col {
+            if start + 3 > self.marks.len() {
+                break;
+            }
+            if self.marks[start..start + 3].iter().all(|&m| m != 0) {
+                (start..start + 3).for_each(|j| self.settle(j));
             }
         }
     }
@@ -1508,12 +1595,39 @@ fn paint_scrollbar(c: &Ctx, axis: ScrollAxis, bar: Bar, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     // Not `super::*` together with a gpui glob: that would shadow `#[test]`.
-    use super::{CHIP_GAP, Chip, Hang, place_flag};
+    use super::{CHIP_GAP, Chip, Columns, Hang, place_flag};
 
     const LANE: (f32, f32) = (0.0, 500.0);
 
     fn chip(x: f32, w: f32) -> Chip {
         Chip { x, w, hang: Hang::Free }
+    }
+
+    #[test]
+    fn activity_columns_settle() {
+        let mut c = Columns::new(10);
+        assert_eq!(c.open(0), 0);
+        // A lone change can still turn into a band.
+        c.mark(1, 1);
+        assert!(!c.settled(1));
+        // Crowded changes settle at once.
+        c.mark(5, 2);
+        assert!(c.settled(5));
+        assert_eq!(c.open(5), 6);
+        // A third column in a row settles the run.
+        c.mark(2, 1);
+        assert!(!c.settled(2));
+        c.mark(3, 1);
+        assert!((1..=3).all(|i| c.settled(i)));
+        assert_eq!(c.open(1), 4);
+        // Filling the gap joins the runs, and the end of the lane is reached.
+        c.mark(4, 1);
+        assert_eq!(c.open(0), 0);
+        assert_eq!(c.open(1), 6);
+        for i in [0, 6, 7, 8, 9] {
+            c.mark(i, 2);
+        }
+        assert_eq!(c.open(0), 10);
     }
 
     #[test]
