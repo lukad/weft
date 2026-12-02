@@ -1,0 +1,534 @@
+//! The control protocol: what other programs send to a running Weft, what
+//! they get back, and the matching that turns path patterns into signals.
+//! The app owns the transport and applies the commands.
+//!
+//! Every message is one line of JSON. A request carries a `cmd` tag and an
+//! optional `id` that its reply repeats:
+//!
+//! ```text
+//! {"id":1,"cmd":"add","paths":["top.cpu.pc","top.alu.*"]}
+//! {"id":1,"ok":true,"count":5}
+//! ```
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Hierarchy, ScopeId, Time, VarId};
+use crate::timefmt::TimeFormat;
+
+/// Bumped on every change a client or server of the previous version would
+/// misread.
+pub const PROTOCOL: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(flatten)]
+    pub command: Command,
+}
+
+impl Request {
+    pub fn new(command: Command) -> Self {
+        Self { id: None, command }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Command {
+    /// Who is there. Answered right away, even while the window is busy.
+    Hello,
+    /// Opens a waveform or a `.weft` view. A file that is already open is
+    /// reloaded if it changed, keeping the view.
+    Open {
+        path: PathBuf,
+    },
+    /// Adds signals by exact path, scope path or glob, see [`match_paths`].
+    /// Scopes come in as groups, with their submodules when `recursive`.
+    /// `all` allows imports larger than the app's usual limit.
+    Add {
+        paths: Vec<String>,
+        #[serde(default)]
+        recursive: bool,
+        #[serde(default)]
+        all: bool,
+    },
+    /// Removes the signal rows whose path matches, see [`path_matches`].
+    Remove {
+        paths: Vec<String>,
+    },
+    /// Puts the cursor at a time and scrolls it into view.
+    Goto {
+        time: TimeArg,
+    },
+    /// Shows the range from `start` to `end`.
+    Zoom {
+        start: TimeArg,
+        end: TimeArg,
+    },
+    ZoomFit,
+    /// Adds a marker, named if `name` is given.
+    Marker {
+        time: TimeArg,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    Reload,
+    /// Applies a saved `.weft` view to the open waveform.
+    View {
+        path: PathBuf,
+    },
+}
+
+/// A time as raw ticks, or as text like `1.2us` read in the timescale of
+/// the open waveform.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TimeArg {
+    Ticks(u64),
+    Text(String),
+}
+
+impl TimeArg {
+    pub fn resolve(&self, tf: &TimeFormat) -> Result<Time, String> {
+        match self {
+            TimeArg::Ticks(t) => Ok(*t),
+            TimeArg::Text(s) => tf
+                .parse(s)
+                .ok_or_else(|| format!("cannot read \"{s}\" as a time, try 1.5us or a tick count")),
+        }
+    }
+}
+
+impl From<&str> for TimeArg {
+    fn from(s: &str) -> Self {
+        TimeArg::Text(s.to_string())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Things that went partly wrong, such as patterns that matched nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Rows added or removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    /// The answer to `hello`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Instance>,
+}
+
+impl Reply {
+    pub fn ok() -> Self {
+        Self {
+            ok: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(message.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_id(mut self, id: Option<u64>) -> Self {
+        self.id = id;
+        self
+    }
+}
+
+/// A running Weft, as it describes itself in reply to `hello`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Instance {
+    pub pid: u32,
+    pub version: String,
+    pub protocol: u32,
+    /// The open waveform, if any.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// A file is being loaded.
+    #[serde(default)]
+    pub loading: bool,
+    /// When the window was last active, in milliseconds since the Unix epoch.
+    #[serde(default)]
+    pub last_active: u64,
+}
+
+/// One message as a line of JSON, newline included.
+pub fn encode<T: Serialize>(message: &T) -> String {
+    let mut line = serde_json::to_string(message).unwrap_or_else(|e| {
+        serde_json::to_string(&Reply::error(format!("could not encode the message: {e}"))).unwrap_or_default()
+    });
+    line.push('\n');
+    line
+}
+
+pub fn decode<'a, T: Deserialize<'a>>(line: &'a str) -> Result<T, String> {
+    serde_json::from_str(line.trim_end()).map_err(|e| format!("bad message: {e}"))
+}
+
+// Matching -----------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Match {
+    Var(VarId),
+    Scope(ScopeId),
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Matched {
+    /// In the order of the patterns, each glob's matches in hierarchy order,
+    /// without repeats.
+    pub items: Vec<Match>,
+    /// Patterns that matched nothing.
+    pub unmatched: Vec<String>,
+}
+
+/// Turns path patterns into signals and scopes. A pattern is one of:
+///
+/// - an exact signal path, with or without its bit range (`top.cpu.pc`),
+/// - an exact scope path (`top.cpu`),
+/// - a glob over signal paths, where `*` and `?` match within one segment
+///   and a `**` segment matches any number of segments (`top.*.valid`,
+///   `top.**.clk`). The last segment matches a signal's name with or
+///   without its bit range. Globs never match scopes.
+pub fn match_paths(h: &Hierarchy, patterns: &[String]) -> Matched {
+    let mut out = Matched::default();
+    let mut seen_vars = HashSet::new();
+    let mut seen_scopes = HashSet::new();
+    for pattern in patterns {
+        let pattern = pattern.trim();
+        let found: Vec<Match> = if is_glob(pattern) {
+            glob_vars(h, pattern).into_iter().map(Match::Var).collect()
+        } else if let Some(scope) = h.resolve_scope(pattern) {
+            vec![Match::Scope(scope)]
+        } else if let Some(var) = h.resolve_path(pattern) {
+            vec![Match::Var(var)]
+        } else {
+            Vec::new()
+        };
+        if found.is_empty() {
+            out.unmatched.push(pattern.to_string());
+        }
+        for m in found {
+            let new = match m {
+                Match::Var(v) => seen_vars.insert(v),
+                Match::Scope(s) => seen_scopes.insert(s),
+            };
+            if new {
+                out.items.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a full signal path, as [`Hierarchy::var_path`] writes it,
+/// matches a pattern: exactly, without the bit range on either side, or as
+/// a glob like in [`match_paths`].
+pub fn path_matches(pattern: &str, path: &str) -> bool {
+    let pattern = pattern.trim();
+    if !is_glob(pattern) {
+        return pattern == path || strip_range(pattern) == strip_range(path);
+    }
+    let pat: Vec<&str> = pattern.split('.').collect();
+    let segs: Vec<&str> = path.split('.').collect();
+    let Some((leaf, scopes)) = segs.split_last() else {
+        return false;
+    };
+    let mut states = closure(&pat, vec![0]);
+    for seg in scopes {
+        states = closure(&pat, step(&pat, &states, &[seg]));
+        if states.is_empty() {
+            return false;
+        }
+    }
+    let leaf_names = [*leaf, strip_range(leaf)];
+    closure(&pat, step(&pat, &states, &leaf_names)).contains(&pat.len())
+}
+
+fn is_glob(pattern: &str) -> bool {
+    pattern.contains(['*', '?'])
+}
+
+fn strip_range(path: &str) -> &str {
+    path.split_once('[').map_or(path, |(base, _)| base)
+}
+
+/// Signals whose path matches a glob, depth first in hierarchy order. Walks
+/// the scope tree and skips every scope the pattern cannot reach.
+fn glob_vars(h: &Hierarchy, pattern: &str) -> Vec<VarId> {
+    let pat: Vec<&str> = pattern.split('.').collect();
+    let mut out = Vec::new();
+    let start = closure(&pat, vec![0]);
+    visit_vars(h, &pat, &start, h.top_vars(), &mut out);
+    let mut stack: Vec<(ScopeId, Vec<usize>)> = h.top_scopes().iter().rev().map(|&s| (s, start.clone())).collect();
+    while let Some((id, parent_states)) = stack.pop() {
+        let scope = h.scope(id);
+        let states = closure(&pat, step(&pat, &parent_states, &[&scope.name]));
+        if states.is_empty() {
+            continue;
+        }
+        visit_vars(h, &pat, &states, &scope.vars, &mut out);
+        stack.extend(scope.scopes.iter().rev().map(|&s| (s, states.clone())));
+    }
+    out
+}
+
+fn visit_vars(h: &Hierarchy, pat: &[&str], states: &[usize], vars: &[VarId], out: &mut Vec<VarId>) {
+    for &id in vars {
+        let var = h.var(id);
+        let display = var.display_name();
+        let names = [display.as_str(), &var.name];
+        if closure(pat, step(pat, states, &names)).contains(&pat.len()) {
+            out.push(id);
+        }
+    }
+}
+
+/// The pattern positions reached by consuming one segment that goes by any
+/// of `names`. Position `i` means `pat[i..]` is still to match.
+fn step(pat: &[&str], states: &[usize], names: &[&str]) -> Vec<usize> {
+    let mut next = Vec::new();
+    for &i in states {
+        match pat.get(i) {
+            Some(&"**") => next.push(i),
+            Some(p) if names.iter().any(|n| wildcard(p, n)) => next.push(i + 1),
+            _ => {}
+        }
+    }
+    next.sort_unstable();
+    next.dedup();
+    next
+}
+
+/// Adds the positions reachable by letting `**` match nothing.
+fn closure(pat: &[&str], mut states: Vec<usize>) -> Vec<usize> {
+    let mut i = 0;
+    while i < states.len() {
+        let s = states[i];
+        if pat.get(s) == Some(&"**") && !states.contains(&(s + 1)) {
+            states.push(s + 1);
+        }
+        i += 1;
+    }
+    states.sort_unstable();
+    states
+}
+
+/// `*` matches any run of characters and `?` one character.
+fn wildcard(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    // The last `*` seen and the text position it was tried at.
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::model::{Direction, Encoding, HierarchyBuilder, ScopeKind, SignalId, TimeUnit, Timescale, Var, VarKind};
+
+    fn var(name: &str, signal: u32, range: Option<(i64, i64)>) -> Var {
+        let width = range.map_or(1, |(msb, lsb)| (msb - lsb + 1) as u32);
+        Var {
+            name: Arc::from(name),
+            scope: None,
+            kind: VarKind::Wire,
+            direction: Direction::Unknown,
+            encoding: Encoding::Bits(width),
+            range,
+            signal: SignalId(signal),
+            enum_map: None,
+        }
+    }
+
+    /// top { clk, cpu { pc[31:0], valid, alu { valid, out[7:0] } }, mem { valid } }
+    fn sample() -> Hierarchy {
+        let mut b = HierarchyBuilder::new();
+        b.push_scope("top", ScopeKind::Module);
+        b.add_var(var("clk", 0, None));
+        b.push_scope("cpu", ScopeKind::Module);
+        b.add_var(var("pc", 1, Some((31, 0))));
+        b.add_var(var("valid", 2, None));
+        b.push_scope("alu", ScopeKind::Module);
+        b.add_var(var("valid", 3, None));
+        b.add_var(var("out", 4, Some((7, 0))));
+        b.pop_scope();
+        b.pop_scope();
+        b.push_scope("mem", ScopeKind::Module);
+        b.add_var(var("valid", 5, None));
+        b.pop_scope();
+        b.pop_scope();
+        b.finish()
+    }
+
+    fn var_paths(h: &Hierarchy, m: &Matched) -> Vec<String> {
+        m.items
+            .iter()
+            .map(|m| match *m {
+                Match::Var(v) => h.var_path(v),
+                Match::Scope(s) => format!("scope {}", h.scope_path(s)),
+            })
+            .collect()
+    }
+
+    fn matched(h: &Hierarchy, patterns: &[&str]) -> Matched {
+        let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+        match_paths(h, &patterns)
+    }
+
+    #[test]
+    fn requests_round_trip_as_json_lines() {
+        let request = Request {
+            id: Some(7),
+            command: Command::Add {
+                paths: vec!["top.cpu.*".into()],
+                recursive: true,
+                all: false,
+            },
+        };
+        let line = encode(&request);
+        assert!(line.ends_with('\n') && !line.trim_end().contains('\n'));
+        assert_eq!(decode::<Request>(&line).unwrap(), request);
+
+        let hello: Request = decode(r#"{"cmd":"hello"}"#).unwrap();
+        assert_eq!(hello, Request::new(Command::Hello));
+        let goto: Request = decode(r#"{"cmd":"goto","time":1200}"#).unwrap();
+        assert_eq!(
+            goto.command,
+            Command::Goto {
+                time: TimeArg::Ticks(1200)
+            }
+        );
+        let add: Request = decode(r#"{"cmd":"add","paths":["a"]}"#).unwrap();
+        assert!(matches!(
+            add.command,
+            Command::Add {
+                recursive: false,
+                all: false,
+                ..
+            }
+        ));
+        assert!(decode::<Request>(r#"{"cmd":"explode"}"#).is_err());
+    }
+
+    #[test]
+    fn replies_leave_out_empty_fields() {
+        assert_eq!(encode(&Reply::ok().with_id(Some(3))), "{\"id\":3,\"ok\":true}\n");
+        let reply: Reply = decode(r#"{"ok":false,"error":"no file open"}"#).unwrap();
+        assert_eq!(reply, Reply::error("no file open"));
+    }
+
+    #[test]
+    fn times_resolve_in_the_timescale() {
+        let tf = TimeFormat::new(Some(Timescale {
+            factor: 1,
+            unit: TimeUnit::Ps,
+        }));
+        assert_eq!(TimeArg::from("1.5ns").resolve(&tf), Ok(1500));
+        assert_eq!(TimeArg::from("42").resolve(&tf), Ok(42));
+        assert_eq!(TimeArg::Ticks(9).resolve(&tf), Ok(9));
+        assert!(TimeArg::from("soon").resolve(&tf).is_err());
+    }
+
+    #[test]
+    fn exact_paths_and_scopes() {
+        let h = sample();
+        let m = matched(&h, &["top.cpu.pc", "top.cpu.alu", "top.clk", "top.nope"]);
+        assert_eq!(var_paths(&h, &m), ["top.cpu.pc[31:0]", "scope top.cpu.alu", "top.clk"]);
+        assert_eq!(m.unmatched, ["top.nope"]);
+    }
+
+    #[test]
+    fn single_star_stays_in_one_scope() {
+        let h = sample();
+        let m = matched(&h, &["top.cpu.*"]);
+        assert_eq!(var_paths(&h, &m), ["top.cpu.pc[31:0]", "top.cpu.valid"]);
+        let m = matched(&h, &["top.*.valid"]);
+        assert_eq!(var_paths(&h, &m), ["top.cpu.valid", "top.mem.valid"]);
+    }
+
+    #[test]
+    fn double_star_crosses_scopes() {
+        let h = sample();
+        let m = matched(&h, &["top.**.valid"]);
+        assert_eq!(
+            var_paths(&h, &m),
+            ["top.cpu.valid", "top.cpu.alu.valid", "top.mem.valid"]
+        );
+        let m = matched(&h, &["**.o?t"]);
+        assert_eq!(var_paths(&h, &m), ["top.cpu.alu.out[7:0]"]);
+        assert_eq!(matched(&h, &["top.**"]).items.len(), 6);
+    }
+
+    #[test]
+    fn globs_match_names_with_or_without_ranges() {
+        let h = sample();
+        assert_eq!(var_paths(&h, &matched(&h, &["top.*.pc"])), ["top.cpu.pc[31:0]"]);
+        assert_eq!(var_paths(&h, &matched(&h, &["top.*.pc[31:0]"])), ["top.cpu.pc[31:0]"]);
+    }
+
+    #[test]
+    fn repeats_are_dropped_and_order_follows_the_patterns() {
+        let h = sample();
+        let m = matched(&h, &["top.mem.valid", "top.**.valid", "top.cpu", "top.cpu"]);
+        assert_eq!(
+            var_paths(&h, &m),
+            ["top.mem.valid", "top.cpu.valid", "top.cpu.alu.valid", "scope top.cpu"]
+        );
+        assert!(matched(&h, &["*.nothing"]).items.is_empty());
+    }
+
+    #[test]
+    fn row_paths_match_patterns() {
+        assert!(path_matches("top.cpu.pc", "top.cpu.pc[31:0]"));
+        assert!(path_matches("top.cpu.pc[15:0]", "top.cpu.pc[31:0]"));
+        assert!(path_matches("top.*.pc", "top.cpu.pc[31:0]"));
+        assert!(path_matches("top.**.valid", "top.cpu.alu.valid"));
+        assert!(path_matches("**", "top.clk"));
+        assert!(!path_matches("top.*.valid", "top.cpu.alu.valid"));
+        assert!(!path_matches("top.cpu", "top.cpu.pc[31:0]"));
+    }
+
+    #[test]
+    fn wildcards() {
+        assert!(wildcard("*", ""));
+        assert!(wildcard("a*c", "abbbc"));
+        assert!(wildcard("a?c", "abc"));
+        assert!(!wildcard("a?c", "ac"));
+        assert!(wildcard("*valid*", "in_valid_q"));
+        assert!(!wildcard("valid", "valid_q"));
+    }
+}

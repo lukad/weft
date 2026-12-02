@@ -386,6 +386,17 @@ impl Hierarchy {
         })
     }
 
+    /// Finds a scope by the path [`Hierarchy::scope_path`] produces.
+    pub fn resolve_scope(&self, path: &str) -> Option<ScopeId> {
+        let mut segments = path.split('.');
+        let named = |ids: &[ScopeId], name: &str| ids.iter().copied().find(|&s| &*self.scope(s).name == name);
+        let mut cur = named(&self.top_scopes, segments.next()?)?;
+        for segment in segments {
+            cur = named(&self.scope(cur).scopes, segment)?;
+        }
+        Some(cur)
+    }
+
     /// All variables below a scope, depth first.
     pub fn vars_below(&self, id: ScopeId) -> Vec<VarId> {
         let mut out = Vec::new();
@@ -461,6 +472,16 @@ mod tests {
         assert_eq!(h.resolve_path("top.cpu.pc[31:0]"), Some(VarId(1)));
         assert_eq!(h.resolve_path("top.clk"), Some(VarId(0)));
         assert_eq!(h.resolve_path("top.missing"), None);
+    }
+
+    #[test]
+    fn scopes_resolve_by_path() {
+        let h = sample();
+        let cpu = h.resolve_scope("top.cpu").unwrap();
+        assert_eq!(h.scope_path(cpu), "top.cpu");
+        assert_eq!(h.resolve_scope("top"), Some(h.top_scopes()[0]));
+        assert_eq!(h.resolve_scope("top.cpu.pc"), None);
+        assert_eq!(h.resolve_scope("cpu"), None);
     }
 
     #[test]

@@ -8073,6 +8073,7 @@ dependencies = [
  "dunce",
  "nucleo-matcher",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "wellen",
