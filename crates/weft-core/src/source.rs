@@ -5,13 +5,15 @@
 //! [`Waveform`] caches it. Adding a format means implementing these traits
 //! and registering the format in [`formats`].
 
+use std::any::Any;
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 
 use crate::formats;
 use crate::model::{Hierarchy, SignalId, Time, Timescale};
@@ -152,8 +154,17 @@ impl Waveform {
             None => None,
         };
         let load_path = snapshot.as_ref().map_or(path, |s| s.path.as_path());
-        let loaded = format
-            .load(load_path, progress)
+        // Parsers index and unwrap their way through damaged files. A panic
+        // here would unwind out of a background thread and take the app with
+        // it, so it becomes a load error like any other.
+        let loaded = catch_unwind(AssertUnwindSafe(|| format.load(load_path, progress)))
+            .unwrap_or_else(|panic| {
+                Err(anyhow!(
+                    "the file looks damaged, the {} reader gave up: {}",
+                    format.name(),
+                    panic_message(&*panic)
+                ))
+            })
             .with_context(|| format!("failed to load {}", path.display()))?;
         let keep_snapshot = format.reads_lazily();
 
@@ -208,11 +219,54 @@ impl Waveform {
         if missing.is_empty() {
             return;
         }
-        let loaded = self.backend.lock().unwrap().load(&missing);
+        // Caught inside the lock, so a panic does not poison the backend.
+        let loaded = {
+            let mut backend = self.backend.lock().unwrap();
+            catch_unwind(AssertUnwindSafe(|| backend.load(&missing)))
+        };
         let mut cache = self.cache.write().unwrap();
-        for (id, data) in loaded {
-            cache.insert(id, data);
+        match loaded {
+            Ok(loaded) => {
+                for (id, data) in loaded {
+                    cache.insert(id, data);
+                }
+            }
+            // Lazy readers can still trip over a damaged block long after the
+            // header parsed. Those signals show no data instead of loading
+            // forever.
+            Err(_) => {
+                for id in missing {
+                    cache.insert(id, Arc::new(NoData));
+                }
+            }
         }
+    }
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s
+    } else {
+        "unknown error"
+    }
+}
+
+/// Stands in for a signal the backend failed to read.
+struct NoData;
+
+impl SignalData for NoData {
+    fn change_count(&self) -> usize {
+        0
+    }
+
+    fn time_at(&self, _k: usize) -> Time {
+        0
+    }
+
+    fn value(&self, _k: usize) -> Value<'_> {
+        Value::Event
     }
 }
 

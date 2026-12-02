@@ -1,5 +1,5 @@
-//! VCD through the `wellen` crate. This is the only module that touches
-//! wellen types, everything else sees Weft's own model.
+//! VCD, FST and GHW through the `wellen` crate. This is the only module that
+//! touches wellen types, everything else sees Weft's own model.
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -18,11 +18,31 @@ use crate::model::{
 use crate::source::{Loaded, Progress, SignalBackend, SignalData, WaveFormat};
 use crate::value::{Bits, Logic, Value};
 
-pub struct WellenVcd;
+/// One of the formats wellen reads. They share a loader, wellen picks the
+/// parser from the file contents.
+pub struct WellenFormat {
+    format: wellen::FileFormat,
+    name: &'static str,
+}
 
-impl WaveFormat for WellenVcd {
+pub static VCD: WellenFormat = WellenFormat {
+    format: wellen::FileFormat::Vcd,
+    name: "VCD",
+};
+
+pub static FST: WellenFormat = WellenFormat {
+    format: wellen::FileFormat::Fst,
+    name: "FST",
+};
+
+pub static GHW: WellenFormat = WellenFormat {
+    format: wellen::FileFormat::Ghw,
+    name: "GHW",
+};
+
+impl WaveFormat for WellenFormat {
     fn name(&self) -> &'static str {
-        "VCD"
+        self.name
     }
 
     fn detect(&self, path: &Path) -> bool {
@@ -30,7 +50,7 @@ impl WaveFormat for WellenVcd {
             return false;
         };
         let mut reader = BufReader::new(file);
-        viewers::detect_file_format(&mut reader) == wellen::FileFormat::Vcd
+        viewers::detect_file_format(&mut reader) == self.format
     }
 
     fn load(&self, path: &Path, progress: &Progress) -> Result<Loaded> {
@@ -39,6 +59,7 @@ impl WaveFormat for WellenVcd {
             remove_scopes_with_empty_name: false,
         };
         let header = viewers::read_header_from_file(path, &options)?;
+        // FST reports no body length because its body is read per signal later.
         progress.total.store(header.body_len.max(1), Ordering::Relaxed);
         let body = viewers::read_body(header.body, &header.hierarchy, Some(progress.done.clone()))?;
         progress.done.store(header.body_len.max(1), Ordering::Relaxed);
@@ -59,6 +80,12 @@ impl WaveFormat for WellenVcd {
                 time_table,
             }),
         })
+    }
+
+    /// VCD and GHW load into memory. FST keeps the file open and decodes
+    /// value blocks whenever signals are requested.
+    fn reads_lazily(&self) -> bool {
+        self.format == wellen::FileFormat::Fst
     }
 }
 
