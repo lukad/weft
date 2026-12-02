@@ -45,9 +45,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # GitHub's commit and event filters can lag by hours behind new runs,
+          # so this filters the latest runs here instead.
           for attempt in 1 2 3 4 5 6; do
-            run_id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
-              --event push --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+            run_id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --limit 100 \
+              --json databaseId,headSha,event \
+              --jq 'map(select(.headSha == env.GITHUB_SHA and .event == "push")) | .[0].databaseId // empty')"
             [[ -n "$run_id" ]] && break
             sleep 10
           done
