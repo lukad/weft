@@ -9,6 +9,9 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
   (`query.rs`), viewport math (`viewport.rs`), time text (`timefmt.rs`), fuzzy search (`search.rs`) and the
   `.weft` view file (`view_file.rs`).
 - `src/`: the GPUI app. Entry point, actions/keymap, menus, settings, theme, document state and the UI views.
+- Remote control: the protocol and path matching are `weft-core::control`. `src/control/` has the socket
+  server, instance registry, client and CLI. `src/workspace/remote.rs` applies commands to the open file.
+  Bump `control::PROTOCOL` on any change a client or server of the previous version would misread.
 - `assets/icon/weft.svg`: the app icon, the single source for every icon format. Edit the SVG, never the renders.
 - `xtask/`: build tasks run with `cargo xtask` (alias in `.cargo/config.toml`).
 - `packaging/`: per-platform packaging scripts and metadata, and the Homebrew cask template. `build.rs` embeds

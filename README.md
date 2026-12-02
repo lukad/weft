@@ -36,6 +36,44 @@ then "Run anyway".
 Both need glibc 2.36 or newer (Debian 12, Ubuntu 22.04, Fedora 37 and later) and a GPU driver with
 Vulkan or OpenGL support.
 
+## Controlling Weft from other tools
+
+Scripts, Makefiles, editors and test runners can drive a running Weft from the command line:
+
+```sh
+weft sim.fst                     # opens in the running window, or starts Weft
+weft sim.fst --add top.cpu.pc --range 1us..2us --goto 1.5us --marker 1.2us:fail
+weft add top.cpu.pc 'top.alu.*'  # exact paths, scopes and globs
+weft add 'top.**.valid'          # ** crosses scopes
+weft add top.cpu --recursive     # a scope as a group, with its submodules
+weft remove 'top.alu.*'
+weft goto 1.2us                  # times take a unit, or are raw ticks
+weft zoom 1us 2us                # or: weft zoom fit
+weft marker 3.4us fail
+weft reload
+weft view layout.weft            # applies a saved view to the open file
+weft list
+```
+
+Opening a file that is already shown reloads it if it changed and keeps the view. With several windows
+open, `weft FILE` goes to the window that shows FILE and other commands go to the window used last.
+`-w PID` or `-w FILE` (or `WEFT_WINDOW`) picks one, and `--new` starts another window. A command exits
+with 1 when it failed or something did not match, and with 2 when no Weft window could take it.
+
+Under the hood every window listens on a local socket that only your user can open. The sockets are
+registered in `~/Library/Caches/weft/instances` on macOS, in `$XDG_RUNTIME_DIR/weft/instances` (or
+`~/.cache/weft/instances`) on Linux and in `%LOCALAPPDATA%\weft\instances` on Windows, where they are
+named pipes. Each request and each reply is one line of JSON, so any language can talk to it directly:
+
+```text
+{"id":1,"cmd":"add","paths":["top.cpu.pc"]}
+{"id":1,"ok":true,"count":1}
+```
+
+The commands are `open {path}`, `add {paths, recursive, all}`, `remove {paths}`, `goto {time}`,
+`zoom {start, end}`, `zoom_fit`, `marker {time, name}`, `reload`, `view {path}` and `hello`, which
+describes the window. Times are tick counts or strings like `"1.5us"`.
+
 ## Building from source
 
 ```sh
