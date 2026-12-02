@@ -520,7 +520,12 @@ impl Workspace {
                 .small()
                 .icon(icon)
                 .tooltip_with_action(tip, action.as_ref(), None)
-                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                .on_click(move |_, window, cx| {
+                    // The title bar zooms or fills the window on a double
+                    // click, and two quick presses on a button are one.
+                    cx.stop_propagation();
+                    window.dispatch_action(action.boxed_clone(), cx);
+                })
         };
         TitleBar::new().child(
             h_flex()
