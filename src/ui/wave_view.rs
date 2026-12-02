@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -434,11 +435,23 @@ impl WaveView {
                     prepaint_view.update(cx, |_, cx| cx.notify());
                 }
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                let started = Instant::now();
                 let frame = prepaint_view.read(cx).build_frame(bounds, window, cx);
-                (hitbox, frame)
+                (hitbox, frame, started.elapsed())
             },
-            move |bounds, (hitbox, frame), window, cx| {
+            move |bounds, (hitbox, frame, build_time), window, cx| {
+                let started = Instant::now();
                 paint::paint(&frame, bounds, window, cx);
+                let paint_time = started.elapsed();
+                // RUST_LOG=weft=debug shows frames slow enough to drop below 120 Hz.
+                if build_time + paint_time > Duration::from_millis(8) {
+                    log::debug!(
+                        "slow wave frame: {} rows, build {:.1} ms, paint {:.1} ms",
+                        frame.rows.len(),
+                        build_time.as_secs_f64() * 1e3,
+                        paint_time.as_secs_f64() * 1e3
+                    );
+                }
                 let dragging = view.read(cx).drag;
                 let style = match dragging {
                     Some(CanvasDrag::Zoom { .. }) | Some(CanvasDrag::Marker { .. }) | Some(CanvasDrag::Pan { .. }) => {
