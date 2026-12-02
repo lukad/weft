@@ -260,8 +260,26 @@ impl HierarchyBuilder {
         id
     }
 
+    /// Closes the current scope. One without signals, in it or below it, is
+    /// dropped, and its id goes to the next scope pushed. GHW files list every
+    /// VHDL package this way, most of them empty.
     pub fn pop_scope(&mut self) {
-        self.stack.pop();
+        let Some(id) = self.stack.pop() else {
+            return;
+        };
+        let scope = &self.h.scopes[id.index()];
+        if !scope.vars.is_empty() || !scope.scopes.is_empty() {
+            return;
+        }
+        // Empty children were dropped already, so an empty scope is always
+        // the last one pushed and the last child of its parent.
+        debug_assert_eq!(id.index(), self.h.scopes.len() - 1);
+        let siblings = match scope.parent {
+            Some(p) => &mut self.h.scopes[p.index()].scopes,
+            None => &mut self.h.top_scopes,
+        };
+        siblings.pop();
+        self.h.scopes.pop();
     }
 
     pub fn add_var(&mut self, mut var: Var) -> VarId {
@@ -408,6 +426,32 @@ mod tests {
         b.pop_scope();
         b.pop_scope();
         b.finish()
+    }
+
+    #[test]
+    fn scopes_without_signals_are_dropped() {
+        let mut b = HierarchyBuilder::new();
+        b.push_scope("std_logic_1164", ScopeKind::Package);
+        b.pop_scope();
+        b.push_scope("tb", ScopeKind::Module);
+        b.push_scope("empty", ScopeKind::Begin);
+        b.push_scope("nested", ScopeKind::Begin);
+        b.pop_scope();
+        b.pop_scope();
+        b.push_scope("dut", ScopeKind::Module);
+        b.add_var(var("clk", 0, 1, None));
+        b.pop_scope();
+        b.pop_scope();
+        b.push_scope("textio", ScopeKind::Package);
+        b.pop_scope();
+        let h = b.finish();
+
+        assert_eq!(h.scope_count(), 2);
+        let names = |ids: &[ScopeId]| ids.iter().map(|&s| h.scope(s).name.to_string()).collect::<Vec<_>>();
+        assert_eq!(names(h.top_scopes()), ["tb"]);
+        assert_eq!(names(&h.scope(h.top_scopes()[0]).scopes), ["dut"]);
+        let clk = h.resolve_path("tb.dut.clk").unwrap();
+        assert_eq!(h.scope_path(h.var(clk).scope.unwrap()), "tb.dut");
     }
 
     #[test]
