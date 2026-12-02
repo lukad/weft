@@ -33,9 +33,12 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
   notarization, so it runs locally as is.
 - `packaging/windows/package.ps1` (Inno Setup installer and portable zip) and `packaging/linux/package.sh`
   (AppImage in a `debian:bookworm` container for glibc 2.36, plus a tarball) only run in `release.yml`.
-- Releasing: bump `version` in `[workspace.package]`, commit, tag `vX.Y.Z` and push the tag. The tag must match
-  the Cargo version. Tags with a `-` (`v0.2.0-rc.1`) become prereleases and leave the Homebrew cask alone.
-  Running `release.yml` by hand is a dry run that only uploads artifacts.
+- Releasing: bump `version` in `[workspace.package]`, commit, push main, tag `vX.Y.Z` and push the tag. The tag
+  must match the Cargo version. The release jobs skip the tests and wait for the commit's CI run to pass instead.
+  Tags with a `-` (`v0.2.0-rc.1`) become prereleases and leave the Homebrew cask alone. Running `release.yml` by
+  hand is a dry run that only uploads artifacts.
+- CI builds with `--profile ci` (no debug info, unoptimized dependencies) to keep builds fast and caches under
+  GitHub's 10 GB limit. Only runs on main save caches.
 - Repo secrets: `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` (Developer ID Application certificate),
   `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` (App Store Connect key for notarization) and
   `HOMEBREW_TAP_TOKEN` (push access to `lukad/homebrew-tap`). Each step skips itself when its secrets are missing.

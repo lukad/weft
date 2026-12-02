@@ -21,6 +21,9 @@ env:
 jobs:
   version:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -35,6 +38,27 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match the Cargo version $version"
             exit 1
           fi
+      # The build jobs skip the tests, so a tag needs a green CI run on its
+      # commit. A tag pushed together with its commit waits for that run.
+      - name: Wait for CI on the tagged commit
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            run_id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+              --event push --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+            [[ -n "$run_id" ]] && break
+            sleep 10
+          done
+          if [[ -z "$run_id" ]]; then
+            echo "::error::No CI run for $GITHUB_SHA. Tag a commit that was pushed to main."
+            exit 1
+          fi
+          if ! gh run watch "$run_id" -R "$GITHUB_REPOSITORY" --exit-status --interval 30 > /dev/null; then
+            echo "::error::CI run $run_id did not pass for $GITHUB_SHA"
+            exit 1
+          fi
 
   macos:
     needs: version
@@ -47,7 +71,10 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked
+        with:
+          # Tag caches are only visible to the same tag, so only dry runs on
+          # main save one.
+          save-if: ${{ github.ref_type != 'tag' }}
       - name: Build, sign and notarize
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
@@ -78,7 +105,10 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked
+        with:
+          # Tag caches are only visible to the same tag, so only dry runs on
+          # main save one.
+          save-if: ${{ github.ref_type != 'tag' }}
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
       - run: ./packaging/windows/package.ps1 -OutDir target/dist
@@ -116,7 +146,10 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked
+        with:
+          # Tag caches are only visible to the same tag, so only dry runs on
+          # main save one.
+          save-if: ${{ github.ref_type != 'tag' }}
       - run: packaging/linux/package.sh target/dist
       - name: Smoke test
         run: |

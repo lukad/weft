@@ -49,3 +49,12 @@ opt-level = 2
 
 [profile.release]
 lto = "thin"
+
+# For CI: unoptimized dependencies and no debug info compile much faster and
+# keep the Actions caches small. The tests run in well under a second anyway.
+[profile.ci]
+inherits = "dev"
+debug = false
+
+[profile.ci.package."*"]
+opt-level = 0
