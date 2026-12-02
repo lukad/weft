@@ -244,8 +244,7 @@ impl WaveView {
         } else if dx.abs() > dy.abs() {
             self.update_doc(cx, |doc| doc.pan(-dx as f64));
         } else {
-            let view_h = self.rows_height();
-            self.update_doc(cx, |doc| doc.scroll_by(dy, row_h, view_h));
+            self.update_doc(cx, |doc| doc.scroll_by(dy));
         }
     }
 
@@ -424,7 +423,12 @@ impl WaveView {
                 let width = bounds.size.width.as_f32() as f64;
                 let old = shared_bounds.get();
                 shared_bounds.set(bounds);
-                doc.update(cx, |d, _| d.set_wave_width(width));
+                let row_h = Store::settings(cx).row_height();
+                let rows_h = (bounds.size.height.as_f32() - RULER_HEIGHT).max(0.0);
+                doc.update(cx, |d, _| {
+                    d.set_wave_width(width);
+                    d.set_row_layout(rows_h, row_h);
+                });
                 if old.size.height != bounds.size.height {
                     // The names column sizes itself from the canvas height.
                     prepaint_view.update(cx, |_, cx| cx.notify());

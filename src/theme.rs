@@ -68,8 +68,8 @@ impl WaveColors {
             grid: t.border.opacity(if dark { 0.55 } else { 0.7 }),
             text: t.foreground,
             muted: t.muted_foreground,
-            row_selected: t.accent.opacity(if dark { 0.55 } else { 0.8 }),
-            row_hover: t.accent.opacity(0.35),
+            row_selected: hsla(212.0 / 360.0, 0.9, 0.55, if dark { 0.28 } else { 0.16 }),
+            row_hover: t.foreground.opacity(if dark { 0.06 } else { 0.04 }),
             x: if dark {
                 hsla(0.0, 0.85, 0.62, 1.0)
             } else {

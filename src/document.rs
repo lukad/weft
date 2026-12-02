@@ -75,6 +75,11 @@ pub struct Document {
     pub view_path: Option<PathBuf>,
     fit_pending: bool,
     anchor: Option<usize>,
+    /// The moving end of a keyboard selection.
+    lead: Option<usize>,
+    /// Height of the rows area and of one row, as last laid out.
+    view_height: f32,
+    row_height: f32,
     next_row: u64,
     next_marker: u32,
     next_color: u8,
@@ -101,6 +106,9 @@ impl Document {
             view_path: None,
             fit_pending: true,
             anchor: None,
+            lead: None,
+            view_height: 0.0,
+            row_height: 26.0,
             next_row: 0,
             next_marker: 1,
             next_color: 0,
@@ -163,10 +171,30 @@ impl Document {
         }
     }
 
-    pub fn scroll_by(&mut self, dy: f32, row_height: f32, view_height: f32) {
-        let content = self.rows.len() as f32 * row_height;
-        let max = (content - view_height + row_height).max(0.0);
-        self.scroll_y = (self.scroll_y - dy).clamp(0.0, max);
+    /// Called with the laid out height of the rows area and the row height.
+    pub fn set_row_layout(&mut self, view_height: f32, row_height: f32) {
+        self.view_height = view_height;
+        self.row_height = row_height;
+    }
+
+    fn max_scroll(&self) -> f32 {
+        let content = self.rows.len() as f32 * self.row_height;
+        (content - self.view_height + self.row_height).max(0.0)
+    }
+
+    pub fn scroll_by(&mut self, dy: f32) {
+        self.scroll_y = (self.scroll_y - dy).clamp(0.0, self.max_scroll());
+    }
+
+    /// Scrolls the least amount that shows row `ix` in full.
+    fn reveal_row(&mut self, ix: usize) {
+        let top = ix as f32 * self.row_height;
+        let bottom = top + self.row_height;
+        if top < self.scroll_y {
+            self.scroll_y = top;
+        } else if self.view_height > 0.0 && bottom > self.scroll_y + self.view_height {
+            self.scroll_y = (bottom - self.view_height).min(self.max_scroll());
+        }
     }
 
     // Rows ---------------------------------------------------------------
@@ -252,6 +280,7 @@ impl Document {
         if ix >= self.rows.len() {
             return;
         }
+        self.lead = Some(ix);
         match mode {
             SelectMode::Replace => {
                 for (i, r) in self.rows.iter_mut().enumerate() {
@@ -280,8 +309,62 @@ impl Document {
     }
 
     pub fn remove_selected(&mut self) {
+        let first = self.rows.iter().position(|r| r.selected);
         self.rows.retain(|r| !r.selected);
         self.anchor = None;
+        self.lead = None;
+        // Keep a selection where the removed rows were, so Backspace can repeat.
+        if let Some(ix) = first.filter(|_| !self.rows.is_empty()) {
+            self.select_row(ix.min(self.rows.len() - 1), SelectMode::Replace);
+        }
+        self.scroll_y = self.scroll_y.min(self.max_scroll());
+    }
+
+    /// Moves the selection one row, or grows it from the anchor with `extend`.
+    pub fn step_selection(&mut self, forward: bool, extend: bool) {
+        let Some(last) = self.rows.len().checked_sub(1) else {
+            return;
+        };
+        let next = match self.lead.or(self.anchor) {
+            None if forward => 0,
+            None => last,
+            Some(i) if forward => (i + 1).min(last),
+            Some(i) => i.saturating_sub(1),
+        };
+        let mode = if extend {
+            SelectMode::Extend
+        } else {
+            SelectMode::Replace
+        };
+        self.select_row(next, mode);
+        self.reveal_row(next);
+    }
+
+    /// Moves the selected rows one place up or down as a block.
+    pub fn move_selected(&mut self, up: bool) {
+        let selected: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].selected).collect();
+        let (Some(&first), Some(&last)) = (selected.first(), selected.last()) else {
+            return;
+        };
+        if up {
+            if first == 0 {
+                return;
+            }
+            for &i in &selected {
+                self.rows.swap(i - 1, i);
+            }
+        } else {
+            if last + 1 >= self.rows.len() {
+                return;
+            }
+            for &i in selected.iter().rev() {
+                self.rows.swap(i, i + 1);
+            }
+        }
+        let shift = |i: usize| if up { i - 1 } else { i + 1 };
+        self.anchor = self.anchor.map(shift);
+        self.lead = self.lead.map(shift);
+        self.reveal_row(if up { first - 1 } else { last + 1 });
     }
 
     pub fn remove_row(&mut self, id: RowId) {

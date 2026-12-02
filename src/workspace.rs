@@ -742,6 +742,20 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ClearMarkers, _, cx| this.with_doc(cx, |d| d.markers.clear())))
             .on_action(cx.listener(|this, _: &RemoveSelected, _, cx| this.with_doc(cx, |d| d.remove_selected())))
             .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| this.with_doc(cx, |d| d.select_all())))
+            .on_action(
+                cx.listener(|this, _: &SelectPrevRow, _, cx| this.with_doc(cx, |d| d.step_selection(false, false))),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectNextRow, _, cx| this.with_doc(cx, |d| d.step_selection(true, false))),
+            )
+            .on_action(
+                cx.listener(|this, _: &ExtendPrevRow, _, cx| this.with_doc(cx, |d| d.step_selection(false, true))),
+            )
+            .on_action(
+                cx.listener(|this, _: &ExtendNextRow, _, cx| this.with_doc(cx, |d| d.step_selection(true, true))),
+            )
+            .on_action(cx.listener(|this, _: &MoveRowsUp, _, cx| this.with_doc(cx, |d| d.move_selected(true))))
+            .on_action(cx.listener(|this, _: &MoveRowsDown, _, cx| this.with_doc(cx, |d| d.move_selected(false))))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if let Some(path) = paths.paths().first() {
                     this.open_path(path.clone(), window, cx);

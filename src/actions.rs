@@ -36,6 +36,12 @@ actions!(
         TreeDown,
         TreeExpand,
         TreeCollapse,
+        SelectPrevRow,
+        SelectNextRow,
+        ExtendPrevRow,
+        ExtendNextRow,
+        MoveRowsUp,
+        MoveRowsDown,
     ]
 );
 
@@ -78,6 +84,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", RemoveSelected, waves),
         KeyBinding::new("delete", RemoveSelected, waves),
         KeyBinding::new("cmd-a", SelectAllRows, waves),
+        KeyBinding::new("up", SelectPrevRow, waves),
+        KeyBinding::new("down", SelectNextRow, waves),
+        KeyBinding::new("shift-up", ExtendPrevRow, waves),
+        KeyBinding::new("shift-down", ExtendNextRow, waves),
+        KeyBinding::new("alt-up", MoveRowsUp, waves),
+        KeyBinding::new("alt-down", MoveRowsDown, waves),
         KeyBinding::new("/", FocusSearch, waves),
         KeyBinding::new("enter", AddSelectedSignals, tree),
         KeyBinding::new("up", TreeUp, tree),

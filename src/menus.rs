@@ -62,6 +62,10 @@ pub fn set(cx: &mut App) {
         Menu::new("Signal").items([
             MenuItem::action("Add Selected Signals", AddSelectedSignals),
             MenuItem::action("Select All Rows", SelectAllRows),
+            MenuItem::separator(),
+            MenuItem::action("Move Up", MoveRowsUp),
+            MenuItem::action("Move Down", MoveRowsDown),
+            MenuItem::separator(),
             MenuItem::action("Remove Selected Rows", RemoveSelected),
         ]),
         Menu::new("Window").items([]),
