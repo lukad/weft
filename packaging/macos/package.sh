@@ -57,6 +57,9 @@ if [[ -n "${MACOS_CERT_P12:-}" ]]; then
     security unlock-keychain -p "$keychain_password" "$keychain"
     echo "$MACOS_CERT_P12" | base64 --decode > "$tmp/cert.p12"
     security import "$tmp/cert.p12" -k "$keychain" -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign
+    # Developer ID certificates chain to the G2 intermediate, which a fresh
+    # macOS lacks until Xcode adds it. Without it codesign cannot build the chain.
+    security import packaging/macos/DeveloperIDG2CA.cer -k "$keychain"
     security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
     # codesign only looks in keychains on the search list.
     security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
