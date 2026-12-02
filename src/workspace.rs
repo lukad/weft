@@ -61,6 +61,12 @@ impl Workspace {
             }
         })
         .detach();
+        Store::remember_window(cx, window.window_bounds().get_bounds());
+        cx.observe_window_bounds(window, |_, window, cx| {
+            // The restore frame, so a maximized window comes back at its normal size.
+            Store::remember_window(cx, window.window_bounds().get_bounds());
+        })
+        .detach();
         Self {
             focus: cx.focus_handle(),
             doc: None,

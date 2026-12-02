@@ -407,6 +407,7 @@ impl WaveView {
             },
             drop_index: self.drop_index,
             scroll_y: doc.scroll_y,
+            row_count: doc.rows.len(),
             hover_x: if self.drag.is_none() { self.hover_x } else { None },
         }
     }

@@ -409,7 +409,7 @@ impl HierarchyPanel {
                             .child(
                                 div()
                                     .truncate()
-                                    .when(shown.contains(id), |d| d.text_color(theme.primary))
+                                    .when(shown.contains(id), |d| d.text_color(theme.blue))
                                     .child(label),
                             )
                             .child(width_badge(var.range, var.encoding, &theme))
@@ -418,11 +418,29 @@ impl HierarchyPanel {
                     }
                     Item::Hit { hit } => {
                         let var = h.var(hit.var);
-                        let path = h.var_path(hit.var);
+                        // Match indices count chars of the full path. Split it into
+                        // the leaf name, shown first, and the muted scope path.
+                        let name = var.display_name();
+                        let scope = var.scope.map(|s| h.scope_path(s)).unwrap_or_default();
+                        let name_start = if scope.is_empty() { 0 } else { scope.chars().count() + 1 };
                         let drag = self.drag_payload(hit.var, var.name.to_string().into());
                         row.pl(px(6.))
                             .child(var_icon(var.kind, var.encoding, &theme))
-                            .child(div().truncate().child(highlighted(&path, &hit.indices, theme.primary)))
+                            .child(div().flex_none().max_w(relative(0.7)).truncate().child(highlighted(
+                                &name,
+                                &hit.indices,
+                                name_start,
+                                theme.blue,
+                            )))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(highlighted(&scope, &hit.indices, 0, theme.blue)),
+                            )
                             .on_drag(drag, |d: &VarDrag, _, _, cx| cx.new(|_| DragPreview(d.label.clone())))
                             .into_any_element()
                     }
@@ -490,14 +508,15 @@ fn width_badge(range: Option<(i64, i64)>, encoding: Encoding, theme: &gpui_kit::
         .child(text)
 }
 
-/// Renders `text` with the chars at `indices` in the accent color.
-fn highlighted(text: &str, indices: &[u32], accent: Hsla) -> impl IntoElement {
+/// Renders `text` with matched chars in the accent color. `offset` is the
+/// char index of `text` within the string the indices refer to.
+fn highlighted(text: &str, indices: &[u32], offset: usize, accent: Hsla) -> impl IntoElement {
     let mut highlights = Vec::new();
     let mut byte_ix = 0;
     let set: HashSet<u32> = indices.iter().copied().collect();
     for (char_ix, c) in text.chars().enumerate() {
         let len = c.len_utf8();
-        if set.contains(&(char_ix as u32)) {
+        if set.contains(&((char_ix + offset) as u32)) {
             highlights.push((
                 byte_ix..byte_ix + len,
                 HighlightStyle {

@@ -168,6 +168,17 @@ impl Store {
         }
     }
 
+    /// Remembers the window frame in memory. It is written out with the rest
+    /// of the state when the app quits.
+    pub fn remember_window(cx: &mut App, bounds: gpui_kit::Bounds<gpui_kit::Pixels>) {
+        cx.global_mut::<Self>().state.window = Some(WindowGeometry {
+            x: bounds.origin.x.as_f32(),
+            y: bounds.origin.y.as_f32(),
+            width: bounds.size.width.as_f32(),
+            height: bounds.size.height.as_f32(),
+        });
+    }
+
     /// Moves `path` to the front of the recent list.
     pub fn add_recent(cx: &mut App, path: &Path) {
         let limit = Self::settings(cx).recent_limit.max(1);

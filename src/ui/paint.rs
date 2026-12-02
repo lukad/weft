@@ -49,6 +49,8 @@ pub struct Frame {
     /// Where dragged rows would land, as a row boundary index.
     pub drop_index: Option<usize>,
     pub scroll_y: f32,
+    /// Number of rows in the document, for the scroll indicator.
+    pub row_count: usize,
     pub hover_x: Option<f32>,
 }
 
@@ -116,6 +118,16 @@ impl Ctx<'_> {
             w,
             color,
         );
+    }
+
+    /// A run of changes too close to draw one by one: a light band between
+    /// both levels, edged at top and bottom.
+    fn dense(&self, window: &mut Window, x0: f32, x1: f32, top: f32, bottom: f32, color: Hsla) {
+        let x0 = self.px.snap(x0.max(self.left));
+        let x1 = x1.min(self.right).max(x0 + self.px.line(1.0));
+        self.quad(window, x0, top, x1 - x0, bottom - top, color.opacity(0.22));
+        self.hline(window, x0, x1, top, 1.0, color.opacity(0.85));
+        self.hline(window, x0, x1, bottom, 1.0, color.opacity(0.85));
     }
 
     fn text(&self, window: &mut Window, cx: &mut App, text: String, (x, y): (f32, f32), color: Hsla, size: Pixels) {
@@ -283,7 +295,14 @@ fn paint_row(c: &Ctx, row: &RowPaint, y: f32, window: &mut Window, cx: &mut App)
     if signal.change_count() == 0 {
         return;
     }
-    let min_dt = c.f.viewport.ticks_per_px * 1.5;
+    // Values narrower than this many pixels merge into a dense run. Buses
+    // need more room than levels before a value reads as one.
+    let min_px = match row.encoding {
+        Encoding::Bits(w) if w > 1 => 4.0,
+        Encoding::Real | Encoding::String => 4.0,
+        _ => 1.5,
+    };
+    let min_dt = c.f.viewport.ticks_per_px * min_px;
     let segs = segments(signal.as_ref(), t0, t1, c.f.span.end, min_dt);
     match row.encoding {
         Encoding::Event => paint_events(c, row, signal.as_ref(), segs, top, bottom, window),
@@ -324,14 +343,7 @@ fn paint_bit<'a>(
         let x1c = x1.min(c.right);
         match seg {
             Segment::Dense { .. } => {
-                c.quad(
-                    window,
-                    c.px.snap(x0c),
-                    top,
-                    (x1c - x0c).max(c.px.line(1.0)),
-                    bottom - top,
-                    row.color.opacity(0.55),
-                );
+                c.dense(window, x0c, x1c, top, bottom, row.color);
                 prev = None;
             }
             Segment::Stable { change, .. } => {
@@ -403,16 +415,7 @@ fn paint_events<'a>(
         let x = c.x(seg.start() as f64);
         match seg {
             Segment::Dense { .. } => {
-                let x1 = c.x(seg.end() as f64).min(c.right);
-                let x0 = x.max(c.left);
-                c.quad(
-                    window,
-                    x0,
-                    top,
-                    (x1 - x0).max(c.px.line(1.0)),
-                    bottom - top,
-                    row.color.opacity(0.5),
-                );
+                c.dense(window, x, c.x(seg.end() as f64), top, bottom, row.color);
             }
             Segment::Stable { .. } => {
                 if x < c.left || x > c.right {
@@ -486,18 +489,7 @@ fn paint_bus<'a>(
             continue;
         }
         match seg {
-            Segment::Dense { .. } => {
-                let x0c = x0.max(c.left);
-                let x1c = x1.min(c.right);
-                c.quad(
-                    window,
-                    c.px.snap(x0c),
-                    top,
-                    (x1c - x0c).max(c.px.line(1.0)),
-                    bottom - top,
-                    row.color.opacity(0.45),
-                );
-            }
+            Segment::Dense { .. } => c.dense(window, x0, x1, top, bottom, row.color),
             Segment::Stable { change, .. } => {
                 let value = signal.value(change);
                 let unknown = value.unknown();
@@ -645,6 +637,18 @@ fn paint_overlay(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
         if y >= rows_top - 1.0 && y <= bottom {
             c.quad(window, c.left, y - 1.0, c.width, 2.0, colors.cursor);
         }
+    }
+
+    // Scroll indicator when rows overflow.
+    let view_h = bottom - rows_top;
+    let content_h = c.f.row_count as f32 * c.f.row_height;
+    if content_h > view_h && view_h > 0.0 {
+        let max_scroll = (content_h - view_h + c.f.row_height).max(1.0);
+        let thumb_h = (view_h * view_h / content_h).max(24.0).min(view_h);
+        let thumb_y = rows_top + (view_h - thumb_h) * (c.f.scroll_y / max_scroll).clamp(0.0, 1.0);
+        window.paint_quad(
+            fill(rect(c.right - 7.0, thumb_y, 4.0, thumb_h), colors.muted.opacity(0.4)).corner_radii(px(2.)),
+        );
     }
 
     // Cursor and its time pill.

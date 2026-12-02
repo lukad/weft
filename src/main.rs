@@ -22,7 +22,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{TitleBar, WindowExt as _};
 use gpui_kit::*;
 
-use crate::settings::{Store, WindowGeometry};
+use crate::settings::Store;
 use crate::workspace::Workspace;
 
 #[derive(Parser)]
@@ -68,7 +68,7 @@ fn main() {
         {
             let workspace = workspace.clone();
             cx.on_action(move |_: &actions::Quit, cx| {
-                save_session(&workspace, window, cx);
+                save_session(&workspace, cx);
                 cx.quit();
             });
         }
@@ -76,9 +76,8 @@ fn main() {
             let workspace = workspace.clone();
             window
                 .update(cx, |_, window, cx| {
-                    let handle = window.window_handle();
                     window.on_window_should_close(cx, move |_, cx| {
-                        save_session(&workspace, handle, cx);
+                        save_session(&workspace, cx);
                         true
                     });
                 })
@@ -136,19 +135,10 @@ fn initial_bounds(cx: &App) -> Bounds<Pixels> {
     Bounds::centered(None, size(px(1320.), px(820.)), cx)
 }
 
-fn save_session(workspace: &Entity<Workspace>, window: AnyWindowHandle, cx: &mut App) {
+fn save_session(workspace: &Entity<Workspace>, cx: &mut App) {
     workspace.read(cx).autosave_view(cx);
-    let bounds = window.update(cx, |_, window, _| window.bounds()).ok();
-    Store::update_state(cx, |s| {
-        if let Some(b) = bounds {
-            s.window = Some(WindowGeometry {
-                x: b.origin.x.as_f32(),
-                y: b.origin.y.as_f32(),
-                width: b.size.width.as_f32(),
-                height: b.size.height.as_f32(),
-            });
-        }
-    });
+    // Window geometry is kept current by the workspace as the window moves.
+    Store::global(cx).save_state();
 }
 
 /// `file:///a/b%20c.vcd` to `/a/b c.vcd`.
