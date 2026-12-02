@@ -7,15 +7,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, NumberInput};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use weft_core::Radix;
 use weft_core::format::format_value;
-use weft_core::model::{Encoding, Time};
+use weft_core::format::{Gray, MAX_FRAC_BITS};
+use weft_core::model::Time;
 use weft_core::value::Unknown;
+use weft_core::{Format, Radix};
 
 use crate::actions::*;
 use crate::document::{Document, RowId, SelectMode};
@@ -354,6 +355,65 @@ impl WaveView {
                     doc.update(cx, |doc, cx| {
                         doc.edit_rows(id, |r| {
                             r.alias = (!name.is_empty()).then(|| name.clone().into());
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+                    true
+                })
+        });
+    }
+
+    /// Asks for the fraction bits of a fixed point format, then applies it
+    /// to the row and the rows selected with it.
+    fn fixed_point_dialog(&mut self, id: RowId, signed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.doc.read(cx).rows.iter().find(|r| r.id == id).cloned() else {
+            return;
+        };
+        let width = row.width().unwrap_or(1).max(1);
+        let max = width.min(MAX_FRAC_BITS as u32);
+        let current = row.format.frac_bits_for(width);
+        let start = if current > 0 { current } else { width / 2 }.clamp(1, max);
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(start.to_string())
+                .step(1.0)
+                .min(1.0)
+                .max(max as f64)
+        });
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        let doc = self.doc.downgrade();
+        let radix = if signed { Radix::Signed } else { Radix::Unsigned };
+        let title = if signed {
+            "Signed Fixed Point"
+        } else {
+            "Unsigned Fixed Point"
+        };
+        let hint = format!("Fraction bits, 1 to {max}. With 8 of them, 0x180 shows as 1.5.");
+        window.open_dialog(cx, move |dialog, _, _| {
+            let input = input.clone();
+            let doc = doc.clone();
+            dialog
+                .title(title)
+                .width(px(380.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(NumberInput::new(&input).accessibility_label("Fraction bits"))
+                        .child(div().text_xs().opacity(0.7).child(hint.clone())),
+                )
+                .on_ok(move |_, _, cx| {
+                    let Ok(frac) = input.read(cx).value().trim().parse::<u32>() else {
+                        return false;
+                    };
+                    let frac = frac.clamp(1, max) as u8;
+                    doc.update(cx, |doc, cx| {
+                        doc.edit_rows(id, |r| {
+                            r.format.radix = radix;
+                            r.format.frac_bits = frac;
                         });
                         cx.notify();
                     })
@@ -704,25 +764,96 @@ fn row_menu(
         let v = signal.value_at(t)?;
         Some(format_value(&v, &row.format, &doc.format_context(&row)))
     });
-    let is_bus = matches!(row.encoding, Encoding::Bits(w) if w > 1);
+    let width = row.width().unwrap_or(0);
+    let format = row.format;
     let mut menu = menu;
-    if is_bus {
-        let doc_entity = doc_entity.clone();
-        let current = row.format.radix;
-        menu = menu.submenu("Radix", window, cx, move |mut menu, _, _| {
+    if width > 1 {
+        let format_doc = doc_entity.clone();
+        let view = view.clone();
+        menu = menu.submenu("Format", window, cx, move |mut menu, _, _| {
+            let doc_entity = &format_doc;
+            let fixed = format.frac_bits_for(width);
             for radix in Radix::ALL {
-                let doc = doc_entity.clone();
-                menu = menu.item(PopupMenuItem::new(radix.label()).checked(radix == current).on_click(
-                    move |_, _, cx| {
-                        doc.update(cx, |d, cx| {
-                            d.edit_rows(id, |r| r.format.radix = radix);
-                            cx.notify();
-                        });
-                    },
-                ));
+                let checked = radix == format.radix && fixed == 0;
+                menu = menu.item(format_item(radix.label(), checked, doc_entity, id, move |f| {
+                    f.radix = radix;
+                    f.frac_bits = 0;
+                }));
+            }
+            menu = menu.separator();
+            for signed in [false, true] {
+                let radix = if signed { Radix::Signed } else { Radix::Unsigned };
+                let kind = if signed { "Signed" } else { "Unsigned" };
+                let checked = fixed > 0 && format.radix == radix;
+                let label = if checked {
+                    format!("{kind} fixed point, {fixed} fraction bits...")
+                } else {
+                    format!("{kind} fixed point...")
+                };
+                let view = view.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(checked)
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| this.fixed_point_dialog(id, signed, window, cx));
+                        }),
+                );
+            }
+            menu = menu.separator();
+            let has_float = matches!(width, 16 | 32 | 64);
+            let float_label = if has_float {
+                Radix::Float.label().to_string()
+            } else {
+                format!("{} (16, 32 or 64 bits)", Radix::Float.label())
+            };
+            for (radix, label) in [
+                (Radix::Float, float_label),
+                (Radix::Time, Radix::Time.label().to_string()),
+                (Radix::Popcount, Radix::Popcount.label().to_string()),
+            ] {
+                let item = format_item(label, format.radix == radix, doc_entity, id, move |f| {
+                    f.radix = radix;
+                    f.frac_bits = 0;
+                });
+                menu = menu.item(item.disabled(radix == Radix::Float && !has_float));
             }
             menu
         });
+        let bits_doc = doc_entity.clone();
+        menu = menu.submenu("Bits", window, cx, move |menu, _, _| {
+            let doc_entity = &bits_doc;
+            // Picking the active Gray conversion again turns it off.
+            let gray = move |to: Gray| if format.gray == to { Gray::None } else { to };
+            menu.item(format_item("Invert", format.invert, doc_entity, id, move |f| {
+                f.invert = !format.invert
+            }))
+            .item(format_item(
+                "Reverse bit order",
+                format.reverse,
+                doc_entity,
+                id,
+                move |f| f.reverse = !format.reverse,
+            ))
+            .separator()
+            .item(format_item(
+                "Gray to binary",
+                format.gray == Gray::Decode,
+                doc_entity,
+                id,
+                move |f| f.gray = gray(Gray::Decode),
+            ))
+            .item(format_item(
+                "Binary to gray",
+                format.gray == Gray::Encode,
+                doc_entity,
+                id,
+                move |f| f.gray = gray(Gray::Encode),
+            ))
+        });
+    } else if width == 1 {
+        menu = menu.item(format_item("Invert", format.invert, &doc_entity, id, move |f| {
+            f.invert = !format.invert
+        }));
     }
     {
         let doc_entity = doc_entity.clone();
@@ -786,6 +917,24 @@ fn row_menu(
                 cx.notify();
             });
         }))
+}
+
+/// A menu item that edits the format of a row, and of the rows selected
+/// with it when it is part of the selection.
+fn format_item(
+    label: impl Into<SharedString>,
+    checked: bool,
+    doc: &Entity<Document>,
+    id: RowId,
+    edit: impl Fn(&mut Format) + 'static,
+) -> PopupMenuItem {
+    let doc = doc.clone();
+    PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+        doc.update(cx, |d, cx| {
+            d.edit_rows(id, |r| edit(&mut r.format));
+            cx.notify();
+        });
+    })
 }
 
 fn header_cell(theme: &gpui_kit::component::Theme, text: String) -> impl IntoElement {
