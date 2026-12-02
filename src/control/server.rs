@@ -138,7 +138,7 @@ fn id_of(line: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use futures::StreamExt as _;
     use weft_core::control::PROTOCOL;
 
@@ -151,7 +151,7 @@ mod tests {
         dir
     }
 
-    fn instance(pid: u32) -> SharedInstance {
+    pub fn instance(pid: u32) -> SharedInstance {
         Arc::new(Mutex::new(Instance {
             pid,
             version: "test".into(),

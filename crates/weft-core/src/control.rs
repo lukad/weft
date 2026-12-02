@@ -109,6 +109,12 @@ impl From<&str> for TimeArg {
     }
 }
 
+impl From<String> for TimeArg {
+    fn from(s: String) -> Self {
+        TimeArg::Text(s)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reply {
     #[serde(default, skip_serializing_if = "Option::is_none")]

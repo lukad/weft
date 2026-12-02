@@ -8089,6 +8089,7 @@ dependencies = [
  "serde_json",
  "toml 1.2.3+spec-1.1.0",
  "weft-core",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

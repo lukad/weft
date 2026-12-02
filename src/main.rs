@@ -23,25 +23,26 @@ mod workspace;
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::Parser as _;
 use futures::StreamExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
 use gpui_kit::*;
 
+use crate::control::ControlRequest;
+use crate::control::cli::{self, Plan};
 use crate::settings::Store;
 use crate::workspace::Workspace;
 
-#[derive(Parser)]
-#[command(name = "weft", version, about = "A fast, friendly waveform viewer")]
-struct Args {
-    /// A waveform (.vcd, .fst, .ghw) or a saved view (.weft) to open.
-    file: Option<PathBuf>,
-}
-
 fn main() {
+    attach_console();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let args = Args::parse();
+    // Commands for a running window end here. So does opening a file when
+    // a window is already running.
+    let (file, launch_commands) = match cli::plan(cli::Args::parse()) {
+        Plan::Exit(code) => std::process::exit(code),
+        Plan::App { file, commands } => (file, commands),
+    };
     let store = Store::load();
     // Before anything opens, so no load of ours is between copy and parse.
     if let Some(paths) = &store.paths {
@@ -77,7 +78,7 @@ fn main() {
                 }
             };
 
-        let mut server = start_control(workspace.read(cx).instance(), control_tx);
+        let mut server = start_control(workspace.read(cx).instance(), control_tx.clone());
 
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
         // Every way out ends here: the menu, the Dock, logging out and
@@ -119,12 +120,24 @@ fn main() {
                 if let Some(error) = Store::global(cx).load_error.clone() {
                     window.push_notification(Notification::warning(error), cx);
                 }
-                if let Some(path) = args.file.clone() {
-                    let path = std::path::absolute(&path).unwrap_or(path);
+                if let Some(path) = file {
                     workspace.update(cx, |w, cx| w.open_path(path, window, cx));
                 }
             })
             .ok();
+
+        // The flags after the file run once it is loaded, the same way a
+        // running window takes them.
+        for command in launch_commands {
+            let (request, reply) = ControlRequest::new(command);
+            control_tx.unbounded_send(request).ok();
+            cx.spawn(async move |_| {
+                if let Ok(reply) = reply.await {
+                    cli::report(&reply);
+                }
+            })
+            .detach();
+        }
 
         {
             let workspace = workspace.clone();
@@ -158,6 +171,20 @@ fn main() {
         cx.activate(true);
     });
 }
+
+/// Release builds on Windows have no console of their own. Borrowing the
+/// one of the terminal that started Weft, if any, lets command output show.
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // Fails when there is no such terminal, which is fine.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_console() {}
 
 /// The saved window frame when it is still on a connected display,
 /// otherwise a centered default.

@@ -3,6 +3,8 @@
 //! in the instance directory. The protocol itself is in
 //! `weft_core::control`.
 
+pub mod cli;
+pub mod client;
 pub mod server;
 
 use std::io;
@@ -49,6 +51,19 @@ pub fn entry_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.{ENTRY_EXTENSION}"))
 }
 
+/// The entries in `dir`, live or stale.
+pub fn entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = read
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == ENTRY_EXTENSION))
+        .collect();
+    out.sort();
+    out
+}
+
 fn create_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -78,6 +93,12 @@ pub fn socket_name(entry: &Path) -> io::Result<Name<'static>> {
 fn pipe_name(pipe: &str) -> io::Result<Name<'static>> {
     use interprocess::local_socket::{GenericNamespaced, ToNsName as _};
     std::ffi::OsString::from(pipe).to_ns_name::<GenericNamespaced>()
+}
+
+/// Whether a failed connection means nobody is behind the entry any more,
+/// as after a crash. Other errors may pass, so they keep the entry.
+pub fn is_stale(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound)
 }
 
 /// Milliseconds since the Unix epoch.

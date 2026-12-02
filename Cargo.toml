@@ -33,12 +33,16 @@ toml.workspace = true
 log.workspace = true
 gpui-kit = "=0.12.0"
 env_logger = "0.11"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 dirs = "7"
 futures = "0.3"
 notify = "9"
 notify-debouncer-full = "0.8"
 interprocess = "2"
+
+# Lets the windowed release build print to the terminal that started it.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.12.0", features = ["test-support"] }

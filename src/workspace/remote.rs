@@ -41,6 +41,8 @@ impl Workspace {
             request.answer(Reply::error(format!("{} is not a file", path.display())));
             return;
         }
+        // Whoever opened the file wants to look at it.
+        cx.activate(true);
         window.activate_window();
         let is_view = path
             .extension()

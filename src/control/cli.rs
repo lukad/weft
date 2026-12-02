@@ -1,0 +1,385 @@
+//! The command line. `weft FILE` opens the file in the running window, or
+//! starts Weft when none runs. The subcommands control a running window.
+
+use std::cmp::Reverse;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use weft_core::control::{Command, Instance, PROTOCOL, Reply};
+
+use super::client::{Connection, Found, PickError, Selector, discover, normalize, pick};
+use super::{instance_dir, now_ms};
+
+#[derive(Parser)]
+#[command(
+    name = "weft",
+    version,
+    about = "A fast, friendly waveform viewer",
+    // So `weft -w 12 goto 1us` reads goto as the command, not as FILE.
+    subcommand_precedence_over_arg = true,
+    after_help = "When Weft is already running, FILE opens in its window. Without -w, commands go to the \
+                  window that shows FILE, or else to the window used last."
+)]
+pub struct Args {
+    /// A waveform (.vcd, .fst, .ghw) or a saved view (.weft) to open.
+    pub file: Option<PathBuf>,
+    /// Start a new window even when Weft is already running.
+    #[arg(long, requires = "file")]
+    pub new: bool,
+    /// Add signals once FILE is open. Repeat it for more.
+    #[arg(long, value_name = "PATH", requires = "file")]
+    pub add: Vec<String>,
+    /// Put the cursor at TIME once FILE is open.
+    #[arg(long, value_name = "TIME", requires = "file")]
+    pub goto: Option<String>,
+    /// Show the time range START..END once FILE is open.
+    #[arg(long, value_name = "START..END", requires = "file")]
+    pub range: Option<String>,
+    /// Add a marker at TIME, named when given as TIME:NAME. Repeat it for more.
+    #[arg(long, value_name = "TIME[:NAME]", requires = "file")]
+    pub marker: Vec<String>,
+    /// The window to control: its process id, or a file it shows.
+    #[arg(short, long, global = true, env = "WEFT_WINDOW", value_name = "PID|FILE")]
+    pub window: Option<String>,
+    #[command(subcommand)]
+    pub command: Option<Verb>,
+}
+
+#[derive(Subcommand)]
+pub enum Verb {
+    /// Add signals: exact paths, scopes, or globs like 'top.*.valid' and 'top.**.clk'.
+    Add {
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
+        /// Bring the submodules of a scope as well.
+        #[arg(short, long)]
+        recursive: bool,
+        /// Go ahead when that adds more than 2000 signals.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Remove signal rows by path or glob.
+    Remove {
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
+    },
+    /// Put the cursor at a time, like 1.5us or a tick count.
+    Goto { time: String },
+    /// Show a time range (1us 2us, or 1us..2us), or the whole file (fit).
+    Zoom {
+        #[arg(required = true, num_args = 1..=2, value_name = "RANGE")]
+        range: Vec<String>,
+    },
+    /// Add a marker at a time.
+    Marker { time: String, name: Option<String> },
+    /// Read the file again, keeping the view.
+    Reload,
+    /// Apply a saved .weft view to the open file.
+    View { file: PathBuf },
+    /// List the running Weft windows.
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// What `main` does next.
+pub enum Plan {
+    /// Start Weft in this process, open `file` and run `commands` on it.
+    App {
+        file: Option<PathBuf>,
+        commands: Vec<Command>,
+    },
+    /// The work was done by a running window.
+    Exit(i32),
+}
+
+pub fn plan(args: Args) -> Plan {
+    run(args).unwrap_or_else(|e| {
+        eprintln!("weft: {e}");
+        Plan::Exit(2)
+    })
+}
+
+fn run(args: Args) -> Result<Plan, String> {
+    let selector = args.window.as_deref().map(Selector::parse);
+    if let Some(verb) = args.command {
+        if args.file.is_some() {
+            return Err("give either a file or a command, not both".into());
+        }
+        return run_verb(verb, selector.as_ref());
+    }
+    let commands = launch_commands(&args)?;
+    let file = args.file.map(|f| std::path::absolute(&f).unwrap_or(f));
+    let (Some(file), false) = (file.clone(), args.new) else {
+        return Ok(Plan::App { file, commands });
+    };
+    let mut found = running();
+    // An older or newer Weft would misread the commands.
+    found.retain(|f| {
+        let ok = f.instance.protocol == PROTOCOL;
+        if !ok && selector.is_none() {
+            eprintln!(
+                "weft: leaving Weft {} (process {}) alone, it needs a restart to take commands",
+                f.instance.version, f.instance.pid
+            );
+        }
+        ok
+    });
+    let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
+    match pick(&instances, selector.as_ref(), Some(&normalize(&file))) {
+        Err(PickError::NoneRunning) if selector.is_none() => Ok(Plan::App {
+            file: Some(file),
+            commands,
+        }),
+        Err(e) => Err(e.to_string()),
+        Ok(i) => {
+            let all = std::iter::once(Command::Open { path: file }).chain(commands).collect();
+            Ok(Plan::Exit(send_all(&mut found[i].connection, all)))
+        }
+    }
+}
+
+fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
+    let commands = match verb {
+        Verb::List { json } => return list(json).map(|()| Plan::Exit(0)),
+        Verb::Add { paths, recursive, all } => vec![Command::Add { paths, recursive, all }],
+        Verb::Remove { paths } => vec![Command::Remove { paths }],
+        Verb::Goto { time } => vec![Command::Goto { time: time.into() }],
+        Verb::Zoom { range } => vec![zoom(&range)?],
+        Verb::Marker { time, name } => vec![Command::Marker {
+            time: time.into(),
+            name,
+        }],
+        Verb::Reload => vec![Command::Reload],
+        Verb::View { file } => vec![Command::View {
+            path: std::path::absolute(&file).unwrap_or(file),
+        }],
+    };
+    let mut found = running();
+    let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
+    let i = pick(&instances, selector, None).map_err(|e| e.to_string())?;
+    let instance = &instances[i];
+    if instance.protocol != PROTOCOL {
+        return Err(format!(
+            "Weft {} (process {}) needs a restart to take commands from this version",
+            instance.version, instance.pid
+        ));
+    }
+    Ok(Plan::Exit(send_all(&mut found[i].connection, commands)))
+}
+
+fn running() -> Vec<Found> {
+    instance_dir().map(|dir| discover(&dir)).unwrap_or_default()
+}
+
+/// What the flags after FILE ask for, in the order they apply.
+fn launch_commands(args: &Args) -> Result<Vec<Command>, String> {
+    let mut out = Vec::new();
+    if !args.add.is_empty() {
+        out.push(Command::Add {
+            paths: args.add.clone(),
+            recursive: false,
+            all: false,
+        });
+    }
+    if let Some(range) = &args.range {
+        let (start, end) = split_range(range)?;
+        out.push(Command::Zoom {
+            start: start.into(),
+            end: end.into(),
+        });
+    }
+    if let Some(time) = &args.goto {
+        out.push(Command::Goto {
+            time: time.as_str().into(),
+        });
+    }
+    for marker in &args.marker {
+        let (time, name) = match marker.split_once(':') {
+            Some((time, name)) => (time, Some(name.to_string())),
+            None => (marker.as_str(), None),
+        };
+        out.push(Command::Marker {
+            time: time.into(),
+            name,
+        });
+    }
+    Ok(out)
+}
+
+fn zoom(range: &[String]) -> Result<Command, String> {
+    let (start, end) = match range {
+        [one] if one.eq_ignore_ascii_case("fit") => return Ok(Command::ZoomFit),
+        [one] => split_range(one)?,
+        [start, end] => (start.as_str(), end.as_str()),
+        _ => return Err("zoom takes a range or fit".into()),
+    };
+    Ok(Command::Zoom {
+        start: start.into(),
+        end: end.into(),
+    })
+}
+
+fn split_range(range: &str) -> Result<(&str, &str), String> {
+    range
+        .split_once("..")
+        .ok_or_else(|| format!("\"{range}\" is not a range, write it as 1us..2us"))
+}
+
+/// Sends the commands in order and stops at the first that fails. The exit
+/// code is 1 when one failed or warned.
+fn send_all(connection: &mut Connection, commands: Vec<Command>) -> i32 {
+    let mut code = 0;
+    for command in commands {
+        match connection.send(command) {
+            Ok(reply) => {
+                if !report(&reply) {
+                    return 1;
+                }
+                if !reply.warnings.is_empty() {
+                    code = 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("weft: {e}");
+                return 1;
+            }
+        }
+    }
+    code
+}
+
+/// Prints a reply's warnings and error. Returns whether it succeeded.
+pub fn report(reply: &Reply) -> bool {
+    for warning in &reply.warnings {
+        eprintln!("weft: {warning}");
+    }
+    if let Some(error) = &reply.error {
+        eprintln!("weft: {error}");
+    }
+    reply.ok
+}
+
+fn list(json: bool) -> Result<(), String> {
+    let mut instances: Vec<Instance> = running().into_iter().map(|f| f.instance).collect();
+    instances.sort_by_key(|i| Reverse(i.last_active));
+    if json {
+        let text = serde_json::to_string_pretty(&instances).map_err(|e| e.to_string())?;
+        println!("{text}");
+        return Ok(());
+    }
+    if instances.is_empty() {
+        eprintln!("weft: Weft is not running");
+        return Ok(());
+    }
+    let now = now_ms();
+    println!("{:<8} {:<12} FILE", "PID", "ACTIVE");
+    for i in &instances {
+        let mut file = i
+            .file
+            .as_deref()
+            .map_or("(no file)".into(), |p| p.display().to_string());
+        if i.loading {
+            file.push_str(" (loading)");
+        }
+        if i.protocol != PROTOCOL {
+            file.push_str(&format!(" (Weft {}, needs a restart)", i.version));
+        }
+        println!("{:<8} {:<12} {file}", i.pid, ago(now.saturating_sub(i.last_active)));
+    }
+    Ok(())
+}
+
+/// `ms` milliseconds as a short "how long ago".
+fn ago(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..10 => "now".into(),
+        10..60 => format!("{s} s ago"),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86400 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use weft_core::control::TimeArg;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Args {
+        Args::try_parse_from(std::iter::once("weft").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn subcommands_win_over_files() {
+        let args = parse(&["add", "top.a", "top.b", "-r"]);
+        assert!(args.file.is_none());
+        assert!(matches!(args.command, Some(Verb::Add { ref paths, recursive: true, .. }) if paths.len() == 2));
+        let args = parse(&["./add"]);
+        assert_eq!(args.file.as_deref(), Some(Path::new("./add")));
+        assert!(matches!(plan(parse(&["sim.fst", "reload"])), Plan::Exit(2)));
+    }
+
+    #[test]
+    fn window_selector_goes_anywhere() {
+        for args in [&["-w", "12", "goto", "1us"][..], &["goto", "1us", "-w", "12"]] {
+            let args = parse(args);
+            assert_eq!(args.window.as_deref(), Some("12"));
+            assert!(args.file.is_none());
+            assert!(matches!(args.command, Some(Verb::Goto { .. })));
+        }
+    }
+
+    #[test]
+    fn launch_flags_need_a_file() {
+        assert!(Args::try_parse_from(["weft", "--goto", "1us"]).is_err());
+        let args = parse(&[
+            "sim.fst", "--add", "a", "--add", "b.*", "--range", "1us..2us", "--marker", "3us:fail",
+        ]);
+        let commands = launch_commands(&args).unwrap();
+        assert_eq!(
+            commands,
+            [
+                Command::Add {
+                    paths: vec!["a".into(), "b.*".into()],
+                    recursive: false,
+                    all: false
+                },
+                Command::Zoom {
+                    start: TimeArg::from("1us"),
+                    end: TimeArg::from("2us")
+                },
+                Command::Marker {
+                    time: TimeArg::from("3us"),
+                    name: Some("fail".into())
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn zoom_takes_fit_a_range_or_two_times() {
+        assert_eq!(zoom(&["fit".into()]), Ok(Command::ZoomFit));
+        let two = Command::Zoom {
+            start: TimeArg::from("1us"),
+            end: TimeArg::from("2us"),
+        };
+        assert_eq!(zoom(&["1us..2us".into()]), Ok(two.clone()));
+        assert_eq!(zoom(&["1us".into(), "2us".into()]), Ok(two));
+        assert!(zoom(&["1us".into()]).is_err());
+    }
+
+    #[test]
+    fn ages_read_short() {
+        assert_eq!(ago(3_000), "now");
+        assert_eq!(ago(42_000), "42 s ago");
+        assert_eq!(ago(5 * 60_000), "5 min ago");
+        assert_eq!(ago(3 * 3_600_000), "3 h ago");
+    }
+}
