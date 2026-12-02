@@ -72,6 +72,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Bump to drop old caches. v0 held test builds the release jobs no longer make.
+          prefix-key: v1-rust
           # Tag caches are only visible to the same tag, so only dry runs on
           # main save one.
           save-if: ${{ github.ref_type != 'tag' }}
@@ -106,6 +108,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Bump to drop old caches. v0 held test builds the release jobs no longer make.
+          prefix-key: v1-rust
           # Tag caches are only visible to the same tag, so only dry runs on
           # main save one.
           save-if: ${{ github.ref_type != 'tag' }}
@@ -147,6 +151,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Bump to drop old caches. v0 held test builds the release jobs no longer make.
+          prefix-key: v1-rust
           # Tag caches are only visible to the same tag, so only dry runs on
           # main save one.
           save-if: ${{ github.ref_type != 'tag' }}
