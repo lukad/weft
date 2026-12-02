@@ -22,6 +22,7 @@ use crate::settings::Store;
 use crate::theme::{SIGNAL_COLOR_NAMES, WaveColors};
 use crate::ui::hierarchy::VarDrag;
 use crate::ui::paint::{self, Frame, RULER_HEIGHT, RowPaint};
+use crate::ui::scroll_gesture::{ScrollGesture, ScrollMode};
 
 const MIN_NAMES: f32 = 90.0;
 const MIN_VALUES: f32 = 60.0;
@@ -85,6 +86,7 @@ pub struct WaveView {
     values_width: f32,
     /// Canvas bounds from the last prepaint, in window coordinates.
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+    scroll_gesture: ScrollGesture,
     drag: Option<CanvasDrag>,
     hover_x: Option<f32>,
     drop_index: Option<usize>,
@@ -101,6 +103,7 @@ impl WaveView {
             names_width: 200.0,
             values_width: 110.0,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            scroll_gesture: ScrollGesture::default(),
             drag: None,
             hover_x: None,
             drop_index: None,
@@ -237,15 +240,20 @@ impl WaveView {
         let bounds = self.canvas_bounds.get();
         let mouse = window.mouse_position();
         let anchor = (bounds.contains(&mouse)).then(|| (mouse.x - bounds.left()).as_f32() as f64);
-        if e.modifiers.platform || e.modifiers.control {
-            let factor = (dy as f64 * 0.01).exp();
-            self.update_doc(cx, |doc| doc.zoom(factor, anchor));
-        } else if e.modifiers.shift && dx == 0.0 {
-            self.update_doc(cx, |doc| doc.pan(-dy as f64));
-        } else if dx.abs() > dy.abs() {
-            self.update_doc(cx, |doc| doc.pan(-dx as f64));
-        } else {
-            self.update_doc(cx, |doc| doc.scroll_by(dy));
+        let mode = self
+            .scroll_gesture
+            .mode(e.touch_phase, e.delta.precise(), e.modifiers, (dx, dy), Instant::now());
+        match mode {
+            Some(ScrollMode::Zoom) => {
+                let factor = (dy as f64 * 0.01).exp();
+                self.update_doc(cx, |doc| doc.zoom(factor, anchor));
+            }
+            Some(ScrollMode::Pan { vertical }) => {
+                let d = if vertical { dy } else { dx };
+                self.update_doc(cx, |doc| doc.pan(-d as f64));
+            }
+            Some(ScrollMode::Rows) => self.update_doc(cx, |doc| doc.scroll_by(dy)),
+            None => {}
         }
     }
 
