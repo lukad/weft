@@ -52,6 +52,9 @@ pub struct SignalEntry {
     pub color: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// Height in row units, when taller than one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u8>,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -196,6 +199,7 @@ mod tests {
             radix: Some(Radix::Hex),
             color: Some(3),
             alias: Some("PC".into()),
+            height: Some(3),
             ..Default::default()
         });
         v.signals.push(SignalEntry {

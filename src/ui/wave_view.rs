@@ -20,6 +20,7 @@ use weft_core::{Format, Radix};
 
 use crate::actions::*;
 use crate::document::{Document, EditStart, RowId, SelectMode};
+use crate::layout::Line;
 use crate::settings::Store;
 use crate::theme::{SIGNAL_COLOR_NAMES, WaveColors};
 use crate::ui::hierarchy::VarDrag;
@@ -30,6 +31,8 @@ use crate::ui::scrollbar::{Extent, ScrollAxis, Scrollbars};
 const MIN_NAMES: f32 = 90.0;
 const MIN_VALUES: f32 = 60.0;
 const CANVAS_FONT_SIZE: f32 = 12.0;
+/// The heights the row menu offers, in row units.
+const ROW_HEIGHTS: [u8; 6] = [1, 2, 3, 4, 6, 8];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CanvasDrag {
@@ -176,7 +179,7 @@ impl WaveView {
         let doc = self.doc.read(cx);
         let (width, height) = (size.width.as_f32(), size.height.as_f32());
         let view_h = (height - RULER_HEIGHT).max(0.0);
-        let rows_h = doc.rows.len() as f32 * Self::row_height(cx);
+        let rows_h = doc.layout().total() as f32 * Self::row_height(cx);
         let rows = Extent {
             // Rows that fit show no bar, even with the spare row below them.
             content: if rows_h > view_h {
@@ -364,17 +367,24 @@ impl WaveView {
 
     // Rows -----------------------------------------------------------------------
 
-    /// The row boundary nearest to a window position, for dropping.
+    /// The line boundary nearest to a window position, for dropping.
     fn drop_index_at(&self, pos: Point<Pixels>, cx: &App) -> usize {
         let doc = self.doc.read(cx);
         let row_h = Self::row_height(cx);
         let top = self.canvas_bounds.get().top().as_f32() + RULER_HEIGHT;
         let y = pos.y.as_f32() - top + doc.scroll_y;
-        ((y / row_h).round().max(0.0) as usize).min(doc.rows.len())
+        doc.layout().boundary_at(y / row_h)
+    }
+
+    /// The row index a drop at a line boundary inserts at.
+    fn drop_row_at(&self, pos: Point<Pixels>, cx: &App) -> usize {
+        let boundary = self.drop_index_at(pos, cx);
+        let doc = self.doc.read(cx);
+        doc.layout().get(boundary).map_or(doc.rows.len(), |l| l.row)
     }
 
     fn drop_vars(&mut self, drag: &VarDrag, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.drop_index_at(window.mouse_position(), cx);
+        let at = self.drop_row_at(window.mouse_position(), cx);
         self.drop_index = None;
         let vars = drag.vars.clone();
         self.doc.update(cx, |doc, cx| {
@@ -385,7 +395,7 @@ impl WaveView {
     }
 
     fn drop_rows(&mut self, drag: &RowDrag, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.drop_index_at(window.mouse_position(), cx);
+        let at = self.drop_row_at(window.mouse_position(), cx);
         self.drop_index = None;
         let ids = drag.ids.clone();
         self.update_doc(cx, |doc| doc.move_rows(&ids, at));
@@ -526,17 +536,15 @@ impl WaveView {
         let theme = cx.theme();
         let colors = WaveColors::new(cx);
         let row_h = Self::row_height(cx);
-        let rows_h = bounds.size.height.as_f32() - RULER_HEIGHT;
-        let first = (doc.scroll_y / row_h).floor().max(0.0) as usize;
-        let count = (rows_h / row_h).ceil().max(0.0) as usize + 1;
-        let rows = doc
-            .rows
+        let rows_h = (bounds.size.height.as_f32() - RULER_HEIGHT).max(0.0);
+        let layout = doc.layout();
+        let shown = layout.visible(doc.scroll_y / row_h, (doc.scroll_y + rows_h) / row_h);
+        let rows = layout.lines()[shown]
             .iter()
-            .enumerate()
-            .skip(first)
-            .take(count)
-            .map(|(i, r)| RowPaint {
-                top: i as f32 * row_h - doc.scroll_y,
+            .map(|line| (line, &doc.rows[line.row]))
+            .map(|(line, r)| RowPaint {
+                top: line.top as f32 * row_h - doc.scroll_y,
+                height: line.units as f32 * row_h,
                 signal: doc.signal(r),
                 encoding: r.encoding,
                 format: r.format,
@@ -570,8 +578,9 @@ impl WaveView {
                 Some(CanvasDrag::Zoom { start_x, x }) => Some((start_x, x)),
                 _ => None,
             },
-            drop_index: self.drop_index,
-            scroll_y: doc.scroll_y,
+            drop_y: self
+                .drop_index
+                .map(|b| layout.boundary_top(b) as f32 * row_h - doc.scroll_y),
             scrollbars: self.scrollbars(bounds.size, cx),
             active_bar: match self.drag {
                 Some(CanvasDrag::Scroll { axis, .. }) => Some(axis),
@@ -646,22 +655,30 @@ impl WaveView {
         .size_full()
     }
 
+    /// The lines the names and values columns render. Before the canvas
+    /// has a height, enough for a typical window.
+    fn shown_lines(&self, cx: &App) -> Vec<Line> {
+        let doc = self.doc.read(cx);
+        let row_h = Self::row_height(cx);
+        let height = self.rows_height().max(400.0);
+        let layout = doc.layout();
+        let range = layout.visible(doc.scroll_y / row_h, (doc.scroll_y + height) / row_h);
+        layout.lines()[range].to_vec()
+    }
+
     fn render_names(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let colors = WaveColors::new(cx);
         let doc = self.doc.read(cx);
         let row_h = Self::row_height(cx);
         let scroll_y = doc.scroll_y;
-        let first = (scroll_y / row_h).floor().max(0.0) as usize;
-        let count = (self.rows_height().max(400.0) / row_h).ceil() as usize + 2;
         let selected_count = doc.rows.iter().filter(|r| r.selected).count();
-        let rows: Vec<AnyElement> = doc
-            .rows
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(count)
-            .map(|(ix, row)| {
+        let rows: Vec<AnyElement> = self
+            .shown_lines(cx)
+            .into_iter()
+            .map(|line| {
+                let ix = line.row;
+                let row = &doc.rows[ix];
                 let missing = row.var.is_none();
                 let label = row.label();
                 let drag = if row.selected && selected_count > 1 {
@@ -676,20 +693,13 @@ impl WaveView {
                     }
                 };
                 let badge = row.width().and_then(|w| row.format.badge(w));
-                h_flex()
-                    .id(("name-row", row.id.0))
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(ix as f32 * row_h - scroll_y))
+                // A tall row keeps its name in its first unit.
+                let content = h_flex()
                     .h(px(row_h))
                     .pl_2()
                     .pr_2()
                     .gap_2()
                     .items_center()
-                    .text_sm()
-                    .when(row.selected, |r| r.bg(colors.row_selected))
-                    .when(!row.selected, |r| r.hover(|s| s.bg(colors.row_hover)))
                     .child(
                         div()
                             .flex_none()
@@ -712,7 +722,18 @@ impl WaveView {
                     })
                     .when_some(badge, |r, b| {
                         r.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(b))
-                    })
+                    });
+                div()
+                    .id(("name-row", row.id.0))
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(line.top as f32 * row_h - scroll_y))
+                    .h(px(line.units as f32 * row_h))
+                    .text_sm()
+                    .when(row.selected, |r| r.bg(colors.row_selected))
+                    .when(!row.selected, |r| r.hover(|s| s.bg(colors.row_hover)))
+                    .child(content)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, e: &MouseDownEvent, window, cx| this.row_mouse_down(ix, e, window, cx)),
@@ -765,16 +786,12 @@ impl WaveView {
         let doc = self.doc.read(cx);
         let row_h = Self::row_height(cx);
         let scroll_y = doc.scroll_y;
-        let first = (scroll_y / row_h).floor().max(0.0) as usize;
-        let count = (self.rows_height().max(400.0) / row_h).ceil() as usize + 2;
         let cursor = doc.cursor;
-        let rows: Vec<AnyElement> = doc
-            .rows
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(count)
-            .map(|(ix, row)| {
+        let rows: Vec<AnyElement> = self
+            .shown_lines(cx)
+            .into_iter()
+            .map(|line| {
+                let row = &doc.rows[line.row];
                 let value = cursor.and_then(|t| {
                     let signal = doc.signal(row)?;
                     let v = signal.value_at(t)?;
@@ -790,16 +807,20 @@ impl WaveView {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px(ix as f32 * row_h - scroll_y))
-                    .h(px(row_h))
-                    .px_2()
-                    .flex()
-                    .items_center()
+                    .top(px(line.top as f32 * row_h - scroll_y))
+                    .h(px(line.units as f32 * row_h))
                     .font_family(theme.mono_font_family.clone())
                     .text_size(px(12.))
                     .text_color(color)
                     .when(row.selected, |r| r.bg(colors.row_selected))
-                    .child(div().truncate().child(text))
+                    .child(
+                        div()
+                            .h(px(row_h))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .child(div().truncate().child(text)),
+                    )
                     .into_any_element()
             })
             .collect();
@@ -989,6 +1010,31 @@ fn row_menu(
                         .on_click(move |_, _, cx| {
                             doc.update(cx, |d, cx| {
                                 d.edit_rows(id, |r| r.color = i);
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            menu
+        });
+    }
+    {
+        let doc_entity = doc_entity.clone();
+        let current = row.height;
+        menu = menu.submenu("Height", window, cx, move |mut menu, _, _| {
+            for units in ROW_HEIGHTS {
+                let doc = doc_entity.clone();
+                let label = if units == 1 {
+                    "1 Row".to_string()
+                } else {
+                    format!("{units} Rows")
+                };
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(units == current)
+                        .on_click(move |_, _, cx| {
+                            doc.update(cx, |d, cx| {
+                                d.edit_rows(id, |r| r.height = units);
                                 cx.notify();
                             });
                         }),

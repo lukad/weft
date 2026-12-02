@@ -25,6 +25,8 @@ const MAX_TICKS: usize = 400;
 pub struct RowPaint {
     /// Top of the row relative to the top of the rows area, after scrolling.
     pub top: f32,
+    /// Height in pixels, a whole number of row units.
+    pub height: f32,
     pub signal: Option<Arc<dyn SignalData>>,
     pub encoding: Encoding,
     pub format: Format,
@@ -38,6 +40,7 @@ pub struct Frame {
     pub span: Span,
     pub time_format: TimeFormat,
     pub rows: Vec<RowPaint>,
+    /// Height of one row unit.
     pub row_height: f32,
     pub cursor: Option<Time>,
     pub baseline: Option<Time>,
@@ -48,9 +51,9 @@ pub struct Frame {
     pub char_width: f32,
     /// A ruler drag in progress, as x positions relative to the canvas.
     pub zoom_drag: Option<(f32, f32)>,
-    /// Where dragged rows would land, as a row boundary index.
-    pub drop_index: Option<usize>,
-    pub scroll_y: f32,
+    /// Where dragged rows would land, relative to the top of the rows area
+    /// after scrolling.
+    pub drop_y: Option<f32>,
     pub scrollbars: Scrollbars,
     /// The scrollbar under the mouse or being dragged, drawn wider.
     pub active_bar: Option<ScrollAxis>,
@@ -235,24 +238,10 @@ pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
             for row in &frame.rows {
                 let y = rows_top + row.top;
                 if row.selected {
-                    c.quad(
-                        window,
-                        left,
-                        y,
-                        width,
-                        frame.row_height,
-                        colors.row_selected.opacity(0.45),
-                    );
+                    c.quad(window, left, y, width, row.height, colors.row_selected.opacity(0.45));
                 }
                 // Row separator, very faint.
-                c.hline(
-                    window,
-                    left,
-                    c.right,
-                    y + frame.row_height,
-                    1.0,
-                    colors.grid.opacity(0.35),
-                );
+                c.hline(window, left, c.right, y + row.height, 1.0, colors.grid.opacity(0.35));
                 paint_row(&c, row, y, window, cx);
             }
         });
@@ -345,10 +334,10 @@ fn paint_row(c: &Ctx, row: &RowPaint, y: f32, window: &mut Window, cx: &mut App)
     let Some(signal) = &row.signal else {
         return;
     };
-    let h = c.f.row_height;
-    let pad = (h * 0.2).round().max(3.0);
+    // Tall rows keep the padding of a one unit row.
+    let pad = (c.f.row_height * 0.2).round().max(3.0);
     let top = y + pad;
-    let bottom = y + h - pad;
+    let bottom = y + row.height - pad;
     let (t0, t1) = visible_times(c);
     if signal.change_count() == 0 {
         return;
@@ -678,8 +667,8 @@ fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window
     }
 
     // Drop indicator for dragged rows.
-    if let Some(ix) = c.f.drop_index {
-        let y = rows_top + ix as f32 * c.f.row_height - c.f.scroll_y;
+    if let Some(dy) = c.f.drop_y {
+        let y = rows_top + dy;
         if y >= rows_top - 1.0 && y <= bottom {
             c.quad(window, c.left, y - 1.0, c.width, 2.0, colors.cursor);
         }

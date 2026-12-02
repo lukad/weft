@@ -10,6 +10,7 @@ mod actions;
 mod assets;
 mod document;
 mod history;
+mod layout;
 mod menus;
 mod preferences;
 mod settings;

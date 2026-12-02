@@ -13,6 +13,7 @@ use weft_core::view_file::{MarkerEntry, SignalEntry, ViewFile};
 use weft_core::{Format, FormatContext, Radix, SignalData, SignalId, Span, Viewport, Waveform};
 
 use crate::history::{History, Weight};
+use crate::layout::{Layout, MAX_UNITS};
 
 /// Undo keeps at most this many steps.
 const UNDO_STEPS: usize = 200;
@@ -36,6 +37,8 @@ pub struct Row {
     pub format: Format,
     pub color: u8,
     pub alias: Option<SharedString>,
+    /// Height in row units, 1 to `MAX_UNITS`.
+    pub height: u8,
     pub selected: bool,
 }
 
@@ -101,6 +104,8 @@ pub struct Document {
     pub wave: Arc<Waveform>,
     pub search: Option<Arc<SearchIndex>>,
     pub rows: Vec<Row>,
+    /// Where the rows sit, rebuilt after every change to them.
+    layout: Layout,
     pub viewport: Viewport,
     /// Width of the waveform area in pixels, as last laid out.
     pub wave_width: f64,
@@ -141,6 +146,7 @@ impl Document {
             wave,
             search: None,
             rows: Vec::new(),
+            layout: Layout::default(),
             wave_width: 0.0,
             scroll_y: 0.0,
             cursor: None,
@@ -233,11 +239,24 @@ impl Document {
         self.row_height = row_height;
     }
 
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Lays the rows out again. Every edit of the rows ends with this.
+    fn relayout(&mut self) {
+        self.layout = Layout::build(self.rows.iter().enumerate().map(|(i, r)| (i, r.height as u32)));
+    }
+
+    /// Height of all rows in pixels.
+    pub fn content_height(&self) -> f32 {
+        self.layout.total() as f32 * self.row_height
+    }
+
     /// How far the rows scroll. One spare row past the last keeps it clear
     /// of the bottom edge.
     pub fn max_scroll(&self) -> f32 {
-        let content = self.rows.len() as f32 * self.row_height;
-        (content - self.view_height + self.row_height).max(0.0)
+        (self.content_height() - self.view_height + self.row_height).max(0.0)
     }
 
     pub fn scroll_by(&mut self, dy: f32) {
@@ -248,14 +267,18 @@ impl Document {
         self.scroll_y = y.clamp(0.0, self.max_scroll());
     }
 
-    /// Scrolls the least amount that shows row `ix` in full.
+    /// Scrolls the least amount that shows row `ix` in full, or its top
+    /// when it is taller than the view.
     fn reveal_row(&mut self, ix: usize) {
-        let top = ix as f32 * self.row_height;
-        let bottom = top + self.row_height;
+        let Some(line) = self.layout.line_of_row(ix).and_then(|l| self.layout.get(l)) else {
+            return;
+        };
+        let top = line.top as f32 * self.row_height;
+        let bottom = line.bottom() as f32 * self.row_height;
         if top < self.scroll_y {
             self.scroll_y = top;
         } else if self.view_height > 0.0 && bottom > self.scroll_y + self.view_height {
-            self.scroll_y = (bottom - self.view_height).min(self.max_scroll());
+            self.scroll_y = (bottom - self.view_height).min(top).min(self.max_scroll());
         }
     }
 
@@ -309,6 +332,7 @@ impl Document {
             format,
             color,
             alias,
+            height: 1,
             selected: false,
         }
     }
@@ -384,6 +408,7 @@ impl Document {
             if let Some(ix) = first.filter(|_| !d.rows.is_empty()) {
                 d.select_row(ix.min(d.rows.len() - 1), SelectMode::Replace);
             }
+            d.relayout();
             d.scroll_y = d.scroll_y.min(d.max_scroll());
         });
     }
@@ -436,6 +461,7 @@ impl Document {
         let shift = |i: usize| if up { i - 1 } else { i + 1 };
         self.anchor = self.anchor.map(shift);
         self.lead = self.lead.map(shift);
+        self.relayout();
         self.reveal_row(if up { first - 1 } else { last + 1 });
     }
 
@@ -621,6 +647,7 @@ impl Document {
                     path: r.path.clone(),
                     color: Some(r.color),
                     alias: r.alias.as_ref().map(|a| a.to_string()),
+                    height: (r.height > 1).then_some(r.height),
                     ..Default::default()
                 };
                 entry.set_format(&r.format);
@@ -644,17 +671,14 @@ impl Document {
             let format = entry.format(self.default_radix);
             let color = entry.color.unwrap_or(0);
             let alias = entry.alias.clone().map(SharedString::from);
-            match self.wave.hierarchy.resolve_path(&entry.path) {
-                Some(var) => {
-                    let row = self.make_row(var, format, color, alias);
-                    self.rows.push(row);
-                }
-                None => {
-                    let row = self.missing_row(entry.path.clone(), format, color, alias);
-                    self.rows.push(row);
-                }
-            }
+            let mut row = match self.wave.hierarchy.resolve_path(&entry.path) {
+                Some(var) => self.make_row(var, format, color, alias),
+                None => self.missing_row(entry.path.clone(), format, color, alias),
+            };
+            row.height = entry.height.unwrap_or(1).clamp(1, MAX_UNITS);
+            self.rows.push(row);
         }
+        self.relayout();
         self.next_color = (self.rows.len() % 7) as u8;
         self.markers.clear();
         for m in &view.markers {
@@ -691,6 +715,7 @@ impl Document {
             format,
             color,
             alias,
+            height: 1,
             selected: false,
         }
     }
@@ -701,6 +726,7 @@ impl Document {
         self.wave_gen += 1;
         let old = std::mem::take(&mut self.rows);
         self.rows = self.resolve_rows(old);
+        self.relayout();
         if self.wave_width > 0.0 {
             let span = self.span();
             self.viewport.clamp(self.wave_width, span);
@@ -734,6 +760,7 @@ impl Document {
         }
         self.edit_depth += 1;
         let result = f(self);
+        self.relayout();
         self.edit_depth -= 1;
         if self.edit_depth == 0
             && let Some(before) = self.edit_start.take()
@@ -789,6 +816,7 @@ impl Document {
         } else {
             self.resolve_rows(s.rows)
         };
+        self.relayout();
         self.markers = s.markers;
         self.baseline = s.baseline;
         self.next_color = s.next_color;
@@ -813,6 +841,7 @@ impl Document {
                     None => self.missing_row(r.path.clone(), r.format, r.color, r.alias.clone()),
                 };
                 row.id = r.id;
+                row.height = r.height;
                 row.selected = r.selected;
                 row
             })
@@ -906,6 +935,29 @@ mod tests {
             assert_eq!(d.markers[0].time, 10);
             assert!(d.undo(cx));
             assert!(d.markers.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tall_rows_lay_out_and_save(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..3], None, cx);
+            d.select_row(1, SelectMode::Replace);
+            let id = d.rows[1].id;
+            d.edit_rows(id, |r| r.height = 4);
+            assert_eq!(d.layout().total(), 6);
+            assert_eq!(d.layout().lines()[2].top, 5);
+            assert!(d.undo(cx));
+            assert_eq!(d.layout().total(), 3);
+            assert!(d.redo(cx));
+
+            let view = d.to_view_file();
+            assert_eq!(view.signals[1].height, Some(4));
+            assert_eq!(view.signals[0].height, None);
+            d.apply_view(&view, cx);
+            assert_eq!(d.rows[1].height, 4);
+            assert_eq!(d.layout().total(), 6);
         });
     }
 
