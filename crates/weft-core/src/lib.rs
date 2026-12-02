@@ -2,6 +2,7 @@
 //!
 //! Nothing in this crate depends on the UI, so it builds and tests quickly.
 
+pub mod analog;
 pub mod format;
 pub mod formats;
 pub mod model;
@@ -13,6 +14,7 @@ pub mod value;
 pub mod view_file;
 pub mod viewport;
 
+pub use analog::{Analog, Envelope, Interpolation, Scale};
 pub use format::{Format, FormatContext, Gray};
 pub use model::{Encoding, Hierarchy, ScopeId, SignalId, Time, Timescale, Var, VarId};
 pub use source::{OpenOptions, Progress, SignalData, Waveform};

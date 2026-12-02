@@ -462,23 +462,48 @@ fn ascii(bits: &Bits) -> String {
 /// IEEE 754 bits as a float, in the shortest form that reads back as the
 /// same value. Widths other than 16, 32 and 64 have no layout and show as hex.
 fn float(bits: &Bits) -> String {
-    let width = bits.width();
-    if !matches!(width, 16 | 32 | 64) {
+    if !matches!(bits.width(), 16 | 32 | 64) {
         return grouped(bits, 4);
     }
-    let Some(raw) = bits.to_u128() else {
-        return unknown_text(bits);
-    };
-    match width {
-        16 => half_text(raw as u16),
-        32 => {
-            let v = f32::from_bits(raw as u32);
-            float_text(v, v.abs() as f64)
+    match Ieee::decode(bits) {
+        Some(Ieee::Half(h)) => half_text(h),
+        Some(Ieee::Single(v)) => float_text(v, v.abs() as f64),
+        Some(Ieee::Double(v)) => float_text(v, v.abs()),
+        None => unknown_text(bits),
+    }
+}
+
+/// The number that IEEE 754 half, single or double precision bits stand for.
+/// `None` for other widths and for unknown bits.
+pub fn decode_float(bits: &Bits) -> Option<f64> {
+    Some(match Ieee::decode(bits)? {
+        Ieee::Half(h) => half_to_f64(h),
+        Ieee::Single(v) => v as f64,
+        Ieee::Double(v) => v,
+    })
+}
+
+/// A float bus in its own precision, so text output can print the shortest
+/// form of that precision rather than of an f64.
+enum Ieee {
+    Half(u16),
+    Single(f32),
+    Double(f64),
+}
+
+impl Ieee {
+    /// `None` for widths other than 16, 32 and 64 and for unknown bits.
+    fn decode(bits: &Bits) -> Option<Ieee> {
+        let width = bits.width();
+        if !matches!(width, 16 | 32 | 64) {
+            return None;
         }
-        _ => {
-            let v = f64::from_bits(raw as u64);
-            float_text(v, v.abs())
-        }
+        let raw = bits.to_u128()?;
+        Some(match width {
+            16 => Ieee::Half(raw as u16),
+            32 => Ieee::Single(f32::from_bits(raw as u32)),
+            _ => Ieee::Double(f64::from_bits(raw as u64)),
+        })
     }
 }
 
