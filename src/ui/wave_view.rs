@@ -9,22 +9,25 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputState, NumberInput};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::format::format_value;
 use weft_core::format::{Gray, MAX_FRAC_BITS};
-use weft_core::model::Time;
+use weft_core::model::{Encoding, Time};
 use weft_core::value::Unknown;
 use weft_core::{Format, Radix};
 
 use crate::actions::*;
 use crate::document::{Document, EditStart, RowId, SelectMode};
 use crate::layout::Line;
+use crate::outline::Slot;
 use crate::settings::Store;
 use crate::theme::{SIGNAL_COLOR_NAMES, WaveColors};
 use crate::ui::hierarchy::VarDrag;
-use crate::ui::paint::{self, Frame, RULER_HEIGHT, RowPaint};
+use crate::ui::paint::{self, Frame, GroupLane, MAX_ACTIVITY, RULER_HEIGHT, RowPaint};
 use crate::ui::scroll_gesture::{ScrollGesture, ScrollMode};
 use crate::ui::scrollbar::{Extent, ScrollAxis, Scrollbars};
 
@@ -33,6 +36,17 @@ const MIN_VALUES: f32 = 60.0;
 const CANVAS_FONT_SIZE: f32 = 12.0;
 /// The heights the row menu offers, in row units.
 const ROW_HEIGHTS: [u8; 6] = [1, 2, 3, 4, 6, 8];
+/// Left padding of a name, and the indent of each group level.
+const NAME_PAD: f32 = 8.0;
+const INDENT: f32 = 14.0;
+
+/// Where dragged rows or signals would land.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DropTarget {
+    /// The line boundary, for drawing.
+    boundary: usize,
+    slot: Slot,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CanvasDrag {
@@ -111,7 +125,9 @@ pub struct WaveView {
     hover_x: Option<f32>,
     /// The scrollbar under the mouse, drawn wider.
     hover_bar: Option<ScrollAxis>,
-    drop_index: Option<usize>,
+    drop: Option<DropTarget>,
+    /// Left edge of the view, from the last drag over it.
+    view_left: f32,
     menu_row: Option<RowId>,
     _subscriptions: Vec<Subscription>,
 }
@@ -130,7 +146,8 @@ impl WaveView {
             marker_edit: None,
             hover_x: None,
             hover_bar: None,
-            drop_index: None,
+            drop: None,
+            view_left: 0.0,
             menu_row: None,
             _subscriptions: subscriptions,
         }
@@ -376,27 +393,41 @@ impl WaveView {
         doc.layout().boundary_at(y / row_h)
     }
 
-    /// The row index a drop at a line boundary inserts at.
-    fn drop_row_at(&self, pos: Point<Pixels>, cx: &App) -> usize {
+    /// Where a drop at a window position lands. Over the names the depth
+    /// follows the mouse, elsewhere a drop at the end of a group goes into it.
+    fn drop_target(&self, pos: Point<Pixels>, cx: &App) -> DropTarget {
         let boundary = self.drop_index_at(pos, cx);
-        let doc = self.doc.read(cx);
-        doc.layout().get(boundary).map_or(doc.rows.len(), |l| l.row)
+        let x = pos.x.as_f32() - self.view_left;
+        let depth = (x < self.names_width).then(|| ((x - NAME_PAD) / INDENT).floor().max(0.0) as u8);
+        DropTarget {
+            boundary,
+            slot: self.doc.read(cx).slot_at(boundary, depth),
+        }
+    }
+
+    fn drag_over(&mut self, pos: Point<Pixels>, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.view_left = bounds.left().as_f32();
+        let target = bounds.contains(&pos).then(|| self.drop_target(pos, cx));
+        if target != self.drop {
+            self.drop = target;
+            cx.notify();
+        }
     }
 
     fn drop_vars(&mut self, drag: &VarDrag, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.drop_row_at(window.mouse_position(), cx);
-        self.drop_index = None;
-        let vars = drag.vars.clone();
+        let at = self.drop_target(window.mouse_position(), cx).slot;
+        self.drop = None;
+        let items = drag.items.clone();
         self.doc.update(cx, |doc, cx| {
-            doc.add_vars(&vars, Some(at), cx);
+            doc.add_outline(&items, Some(at), cx);
             cx.notify();
         });
         self.focus.focus(window, cx);
     }
 
     fn drop_rows(&mut self, drag: &RowDrag, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.drop_row_at(window.mouse_position(), cx);
-        self.drop_index = None;
+        let at = self.drop_target(window.mouse_position(), cx).slot;
+        self.drop = None;
         let ids = drag.ids.clone();
         self.update_doc(cx, |doc| doc.move_rows(&ids, at));
     }
@@ -431,16 +462,20 @@ impl WaveView {
         }
     }
 
-    fn rename_row(&mut self, id: RowId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn rename_row(&mut self, id: RowId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.doc.read(cx).rows.iter().find(|r| r.id == id).cloned() else {
             return;
         };
+        if row.is_group() {
+            self.rename_group(id, row.name, window, cx);
+            return;
+        }
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(row.name.clone())
                 .default_value(row.alias.clone().unwrap_or_default())
         });
-        input.update(cx, |i, cx| i.focus(window, cx));
+        let field = input.clone();
         let doc = self.doc.downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
             let input = input.clone();
@@ -468,6 +503,48 @@ impl WaveView {
                     true
                 })
         });
+        focus_field(&field, window, cx);
+    }
+
+    fn rename_group(&mut self, id: RowId, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let field = input.clone();
+        let doc = self.doc.downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let input = input.clone();
+            let doc = doc.clone();
+            dialog
+                .title("Rename Group")
+                .width(px(380.))
+                .child(Input::new(&input))
+                .on_ok(move |_, _, cx| {
+                    let name = input.read(cx).value().trim().to_string();
+                    if !name.is_empty() {
+                        doc.update(cx, |doc, cx| {
+                            doc.rename_group(id, name.into());
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                    true
+                })
+        });
+        focus_field(&field, window, cx);
+    }
+
+    /// Puts the selected rows into a new group and asks for its name.
+    pub fn group_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.doc.update(cx, |d, cx| {
+            cx.notify();
+            d.group_selected()
+        });
+        if let Some(id) = id {
+            self.rename_row(id, window, cx);
+        }
+    }
+
+    fn toggle_fold(&mut self, id: RowId, cx: &mut Context<Self>) {
+        self.update_doc(cx, |d| d.toggle_collapsed(id));
     }
 
     /// Asks for the fraction bits of a fixed point format, then applies it
@@ -476,9 +553,12 @@ impl WaveView {
         let Some(row) = self.doc.read(cx).rows.iter().find(|r| r.id == id).cloned() else {
             return;
         };
-        let width = row.width().unwrap_or(1).max(1);
+        let Some(sig) = row.as_signal() else {
+            return;
+        };
+        let width = sig.width().unwrap_or(1).max(1);
         let max = width.min(MAX_FRAC_BITS as u32);
-        let current = row.format.frac_bits_for(width);
+        let current = sig.format.frac_bits_for(width);
         let start = if current > 0 { current } else { width / 2 }.clamp(1, max);
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -487,10 +567,7 @@ impl WaveView {
                 .min(1.0)
                 .max(max as f64)
         });
-        input.update(cx, |i, cx| {
-            i.focus(window, cx);
-            i.select_all(window, cx);
-        });
+        let field = input.clone();
         let doc = self.doc.downgrade();
         let radix = if signed { Radix::Signed } else { Radix::Unsigned };
         let title = if signed {
@@ -517,9 +594,9 @@ impl WaveView {
                     };
                     let frac = frac.clamp(1, max) as u8;
                     doc.update(cx, |doc, cx| {
-                        doc.edit_rows(id, |r| {
-                            r.format.radix = radix;
-                            r.format.frac_bits = frac;
+                        doc.edit_signals(id, |s| {
+                            s.format.radix = radix;
+                            s.format.frac_bits = frac;
                         });
                         cx.notify();
                     })
@@ -527,6 +604,7 @@ impl WaveView {
                     true
                 })
         });
+        focus_field(&field, window, cx);
     }
 
     // Frame -------------------------------------------------------------------------
@@ -546,11 +624,22 @@ impl WaveView {
                 top: line.top as f32 * row_h - doc.scroll_y,
                 height: line.units as f32 * row_h,
                 signal: doc.signal(r),
-                encoding: r.encoding,
-                format: r.format,
-                enum_map: r.enum_map.clone(),
+                encoding: r.as_signal().map_or(Encoding::Bits(1), |s| s.encoding),
+                format: r.as_signal().map(|s| s.format).unwrap_or_default(),
+                enum_map: r.as_signal().and_then(|s| s.enum_map.clone()),
                 color: colors.signal(r.color),
                 selected: r.selected,
+                group: r.is_group().then(|| GroupLane {
+                    collapsed: doc.is_collapsed(r.id),
+                    members: if doc.is_collapsed(r.id) {
+                        doc.members(line.row)
+                            .filter_map(|m| doc.signal(m))
+                            .take(MAX_ACTIVITY)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                }),
             })
             .collect();
         let mono = font(theme.mono_font_family.clone());
@@ -579,8 +668,8 @@ impl WaveView {
                 _ => None,
             },
             drop_y: self
-                .drop_index
-                .map(|b| layout.boundary_top(b) as f32 * row_h - doc.scroll_y),
+                .drop
+                .map(|d| layout.boundary_top(d.boundary) as f32 * row_h - doc.scroll_y),
             scrollbars: self.scrollbars(bounds.size, cx),
             active_bar: match self.drag {
                 Some(CanvasDrag::Scroll { axis, .. }) => Some(axis),
@@ -673,18 +762,23 @@ impl WaveView {
         let row_h = Self::row_height(cx);
         let scroll_y = doc.scroll_y;
         let selected_count = doc.rows.iter().filter(|r| r.selected).count();
-        let rows: Vec<AnyElement> = self
+        let selected_noun = if doc.rows.iter().any(|r| r.selected && r.is_group()) {
+            "rows"
+        } else {
+            "signals"
+        };
+        let mut rows: Vec<AnyElement> = self
             .shown_lines(cx)
             .into_iter()
             .map(|line| {
                 let ix = line.row;
                 let row = &doc.rows[ix];
-                let missing = row.var.is_none();
+                let missing = row.as_signal().is_some_and(|s| s.var.is_none());
                 let label = row.label();
                 let drag = if row.selected && selected_count > 1 {
                     RowDrag {
                         ids: doc.rows.iter().filter(|r| r.selected).map(|r| r.id).collect(),
-                        label: format!("{selected_count} signals").into(),
+                        label: format!("{selected_count} {selected_noun}").into(),
                     }
                 } else {
                     RowDrag {
@@ -692,37 +786,79 @@ impl WaveView {
                         label: label.clone(),
                     }
                 };
-                let badge = row.width().and_then(|w| row.format.badge(w));
+                let badge = row.as_signal().and_then(|s| s.width().and_then(|w| s.format.badge(w)));
+                let id = row.id;
                 // A tall row keeps its name in its first unit.
                 let content = h_flex()
                     .h(px(row_h))
-                    .pl_2()
+                    .pl(px(NAME_PAD + row.depth as f32 * INDENT))
                     .pr_2()
                     .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(3.))
-                            .h(px((row_h * 0.55).round()))
-                            .rounded_full()
-                            .bg(colors.signal(row.color)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when(missing, |d| d.text_color(theme.muted_foreground).italic())
-                            .when(row.alias.is_some(), |d| d.font_semibold())
-                            .child(label),
-                    )
-                    .when(missing, |r| {
-                        r.child(div().flex_none().text_xs().text_color(colors.x).child("missing"))
-                    })
-                    .when_some(badge, |r, b| {
-                        r.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(b))
-                    });
+                    .items_center();
+                let content = if row.is_group() {
+                    let chevron = if doc.is_collapsed(id) {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    };
+                    content
+                        .child(
+                            div()
+                                .id(("fold", id.0))
+                                .flex_none()
+                                .w(px(14.))
+                                .ml(px(-5.))
+                                .mr(px(-3.))
+                                .cursor_pointer()
+                                .child(Icon::new(chevron).xsmall().text_color(colors.signal(row.color)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_fold(id, cx))),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().font_semibold().child(label))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(doc.signal_count(ix).to_string()),
+                        )
+                } else {
+                    content
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(3.))
+                                .h(px((row_h * 0.55).round()))
+                                .rounded_full()
+                                .bg(colors.signal(row.color)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(missing, |d| d.text_color(theme.muted_foreground).italic())
+                                .when(row.alias.is_some(), |d| d.font_semibold())
+                                .child(label),
+                        )
+                        .when(missing, |r| {
+                            r.child(div().flex_none().text_xs().text_color(colors.x).child("missing"))
+                        })
+                        .when_some(badge, |r, b| {
+                            r.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(b))
+                        })
+                };
+                // A faint line for each group the row is in.
+                let guides = (0..row.depth).map(|d| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(NAME_PAD + d as f32 * INDENT + 1.0))
+                        .w(px(1.))
+                        .bg(theme.border)
+                });
+                let is_group = row.is_group();
                 div()
                     .id(("name-row", row.id.0))
                     .absolute()
@@ -733,6 +869,7 @@ impl WaveView {
                     .text_sm()
                     .when(row.selected, |r| r.bg(colors.row_selected))
                     .when(!row.selected, |r| r.hover(|s| s.bg(colors.row_hover)))
+                    .children(guides)
                     .child(content)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -747,13 +884,31 @@ impl WaveView {
                         if !(m.shift || m.platform || m.control) {
                             this.update_doc(cx, |d| d.select_row(ix, SelectMode::Replace));
                         }
+                        if is_group && e.click_count() == 2 {
+                            this.toggle_fold(id, cx);
+                        }
                     }))
                     .on_drag(drag, |d: &RowDrag, _, _, cx| cx.new(|_| DragLabel(d.label.clone())))
                     .into_any_element()
             })
             .collect();
+        // The drop line, indented to the depth the drop lands at.
+        if let Some(drop) = self.drop {
+            let y = doc.layout().boundary_top(drop.boundary) as f32 * row_h - scroll_y;
+            rows.push(
+                div()
+                    .absolute()
+                    .top(px(y - 1.0))
+                    .left(px(NAME_PAD + drop.slot.depth as f32 * INDENT))
+                    .right_0()
+                    .h(px(2.))
+                    .bg(colors.cursor)
+                    .into_any_element(),
+            );
+        }
         let view = cx.entity();
-        let header = header_cell(&theme, format!("Signals ({})", doc.rows.len()));
+        let signals = doc.rows.iter().filter(|r| !r.is_group()).count();
+        let header = header_cell(&theme, format!("Signals ({signals})"));
         v_flex()
             .w(px(self.names_width))
             .flex_none()
@@ -793,6 +948,7 @@ impl WaveView {
             .map(|line| {
                 let row = &doc.rows[line.row];
                 let value = cursor.and_then(|t| {
+                    let sig = row.as_signal()?;
                     let signal = doc.signal(row)?;
                     let v = signal.value_at(t)?;
                     let color = match v.unknown() {
@@ -800,7 +956,7 @@ impl WaveView {
                         Some(Unknown::HighZ) => colors.z,
                         None => theme.foreground,
                     };
-                    Some((format_value(&v, &row.format, &doc.format_context(row)), color))
+                    Some((format_value(&v, &sig.format, &doc.format_context(sig)), color))
                 });
                 let (text, color) = value.unwrap_or_else(|| (String::new(), theme.muted_foreground));
                 div()
@@ -892,13 +1048,25 @@ fn row_menu(
     let count = if row.selected { selected.max(1) } else { 1 };
     let cursor = doc.cursor;
     let value_text = cursor.and_then(|t| {
+        let sig = row.as_signal()?;
         let signal = doc.signal(&row)?;
         let v = signal.value_at(t)?;
-        Some(format_value(&v, &row.format, &doc.format_context(&row)))
+        Some(format_value(&v, &sig.format, &doc.format_context(sig)))
     });
     let width = row.width().unwrap_or(0);
-    let format = row.format;
+    let format = row.as_signal().map(|s| s.format).unwrap_or_default();
     let mut menu = menu;
+    if row.is_group() {
+        let folded = doc.is_collapsed(id);
+        let fold_view = view.clone();
+        menu = menu
+            .item(
+                PopupMenuItem::new(if folded { "Expand" } else { "Collapse" }).on_click(move |_, _, cx| {
+                    fold_view.update(cx, |this, cx| this.toggle_fold(id, cx));
+                }),
+            )
+            .separator();
+    }
     if width > 1 {
         let format_doc = doc_entity.clone();
         let view = view.clone();
@@ -1009,7 +1177,7 @@ fn row_menu(
                         .checked(i == current)
                         .on_click(move |_, _, cx| {
                             doc.update(cx, |d, cx| {
-                                d.edit_rows(id, |r| r.color = i);
+                                d.edit_deep(id, |r| r.color = i);
                                 cx.notify();
                             });
                         }),
@@ -1018,9 +1186,8 @@ fn row_menu(
             menu
         });
     }
-    {
+    if let Some(current) = row.as_signal().map(|s| s.height) {
         let doc_entity = doc_entity.clone();
-        let current = row.height;
         menu = menu.submenu("Height", window, cx, move |mut menu, _, _| {
             for units in ROW_HEIGHTS {
                 let doc = doc_entity.clone();
@@ -1034,7 +1201,7 @@ fn row_menu(
                         .checked(units == current)
                         .on_click(move |_, _, cx| {
                             doc.update(cx, |d, cx| {
-                                d.edit_rows(id, |r| r.height = units);
+                                d.edit_signals(id, |s| s.height = units);
                                 cx.notify();
                             });
                         }),
@@ -1044,22 +1211,40 @@ fn row_menu(
         });
     }
     let rename_view = view.clone();
+    let group_view = view.clone();
     menu = menu
         .item(PopupMenuItem::new("Rename...").on_click(move |_, window, cx| {
             rename_view.update(cx, |this, cx| this.rename_row(id, window, cx));
         }))
-        .separator();
-    let path = row.path.clone();
-    menu = menu.item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-    }));
+        .item(PopupMenuItem::new("Group...").on_click(move |_, window, cx| {
+            group_view.update(cx, |this, cx| this.group_selection(window, cx));
+        }));
+    if row.is_group() {
+        let doc = doc_entity.clone();
+        menu = menu.item(PopupMenuItem::new("Ungroup").on_click(move |_, _, cx| {
+            doc.update(cx, |d, cx| {
+                d.ungroup(id);
+                cx.notify();
+            });
+        }));
+    }
+    if row.as_signal().is_some() {
+        menu = menu.separator();
+    }
+    if let Some(path) = row.as_signal().map(|s| s.path.clone()) {
+        menu = menu.item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+        }));
+    }
     if let Some(value) = value_text {
         menu = menu.item(PopupMenuItem::new("Copy Value at Cursor").on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
         }));
     }
     let label = if count > 1 {
-        format!("Remove {count} Signals")
+        format!("Remove {count} Rows")
+    } else if row.is_group() {
+        "Remove Group and Signals".to_string()
     } else {
         "Remove".to_string()
     };
@@ -1088,10 +1273,22 @@ fn format_item(
     let doc = doc.clone();
     PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
         doc.update(cx, |d, cx| {
-            d.edit_rows(id, |r| edit(&mut r.format));
+            d.edit_signals(id, |s| edit(&mut s.format));
             cx.notify();
         });
     })
+}
+
+/// Focuses a dialog's input and selects its text. Call it after
+/// `open_dialog`, which remembers what had focus before and gives focus back
+/// to it when the dialog closes. Focusing the input first would make the
+/// dialog hand focus back to the input, and the wave view would stop
+/// hearing keys.
+fn focus_field(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    input.update(cx, |i, cx| {
+        i.focus(window, cx);
+        i.select_all(window, cx);
+    });
 }
 
 fn header_cell(theme: &gpui_kit::component::Theme, text: String) -> impl IntoElement {
@@ -1158,7 +1355,7 @@ impl Render for WaveView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         if !cx.has_active_drag() {
-            self.drop_index = None;
+            self.drop = None;
         }
         let empty = self.doc.read(cx).rows.is_empty();
         h_flex()
@@ -1183,26 +1380,12 @@ impl Render for WaveView {
                 }
                 cx.notify();
             }))
-            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<VarDrag>, _, cx| {
-                let ix = e
-                    .bounds
-                    .contains(&e.event.position)
-                    .then(|| this.drop_index_at(e.event.position, cx));
-                if ix != this.drop_index {
-                    this.drop_index = ix;
-                    cx.notify();
-                }
-            }))
-            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<RowDrag>, _, cx| {
-                let ix = e
-                    .bounds
-                    .contains(&e.event.position)
-                    .then(|| this.drop_index_at(e.event.position, cx));
-                if ix != this.drop_index {
-                    this.drop_index = ix;
-                    cx.notify();
-                }
-            }))
+            .on_drag_move(
+                cx.listener(|this, e: &DragMoveEvent<VarDrag>, _, cx| this.drag_over(e.event.position, e.bounds, cx)),
+            )
+            .on_drag_move(
+                cx.listener(|this, e: &DragMoveEvent<RowDrag>, _, cx| this.drag_over(e.event.position, e.bounds, cx)),
+            )
             .on_drop(cx.listener(|this, d: &VarDrag, window, cx| this.drop_vars(d, window, cx)))
             .on_drop(cx.listener(|this, d: &RowDrag, window, cx| this.drop_rows(d, window, cx)))
             .child(self.render_names(cx))

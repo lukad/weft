@@ -12,6 +12,7 @@ mod document;
 mod history;
 mod layout;
 mod menus;
+mod outline;
 mod preferences;
 mod settings;
 mod theme;

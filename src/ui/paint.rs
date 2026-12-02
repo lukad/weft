@@ -33,7 +33,20 @@ pub struct RowPaint {
     pub enum_map: Option<Arc<EnumMap>>,
     pub color: Hsla,
     pub selected: bool,
+    /// Set for a group header.
+    pub group: Option<GroupLane>,
 }
+
+/// What a group header's lane shows.
+pub struct GroupLane {
+    pub collapsed: bool,
+    /// Signals whose changes a folded group shows, at most `MAX_ACTIVITY`.
+    pub members: Vec<Arc<dyn SignalData>>,
+}
+
+/// Most signals a folded group combines into its activity lane. Each costs
+/// about as much as drawing its own row.
+pub const MAX_ACTIVITY: usize = 256;
 
 pub struct Frame {
     pub viewport: Viewport,
@@ -331,6 +344,10 @@ fn paint_grid(c: &Ctx, rows_top: f32, window: &mut Window) {
 // Rows -------------------------------------------------------------------------
 
 fn paint_row(c: &Ctx, row: &RowPaint, y: f32, window: &mut Window, cx: &mut App) {
+    if let Some(group) = &row.group {
+        paint_group(c, row, group, y, window);
+        return;
+    }
     let Some(signal) = &row.signal else {
         return;
     };
@@ -355,6 +372,68 @@ fn paint_row(c: &Ctx, row: &RowPaint, y: f32, window: &mut Window, cx: &mut App)
         Encoding::Event => paint_events(c, row, signal.as_ref(), segs, top, bottom, window),
         e if e.is_single_bit() => paint_bit(c, row, signal.as_ref(), segs, top, bottom, window),
         _ => paint_bus(c, row, signal.as_ref(), segs, top, bottom, window, cx),
+    }
+}
+
+/// A group header lane: a faint band in the group color, and for a folded
+/// group a tick wherever one of its signals changes, or a dense band where
+/// changes crowd together.
+fn paint_group(c: &Ctx, row: &RowPaint, group: &GroupLane, y: f32, window: &mut Window) {
+    c.quad(window, c.left, y, c.width, row.height, row.color.opacity(0.06));
+    if !group.collapsed || group.members.is_empty() {
+        return;
+    }
+    let pad = (c.f.row_height * 0.2).round().max(3.0);
+    let (top, bottom) = (y + pad, y + row.height - pad);
+    let (t0, t1) = visible_times(c);
+    // One cell per pixel column: 1 for a change, 2 for a dense run.
+    let columns = c.width.ceil().max(0.0) as usize + 1;
+    let mut marks = vec![0u8; columns];
+    let column = |x: f32| ((x - c.left).floor().max(0.0) as usize).min(columns - 1);
+    let min_dt = c.f.viewport.ticks_per_px * 1.5;
+    for signal in &group.members {
+        if signal.change_count() == 0 {
+            continue;
+        }
+        for seg in segments(signal.as_ref(), t0, t1, c.f.span.end, min_dt) {
+            match seg {
+                // The first value of a trace is where it starts, not a change.
+                Segment::Stable { start, .. } if start > c.f.span.start => {
+                    let x = c.x(start as f64);
+                    if x >= c.left && x <= c.right {
+                        let m = &mut marks[column(x)];
+                        *m = (*m).max(1);
+                    }
+                }
+                Segment::Stable { .. } => {}
+                Segment::Dense { start, end } => {
+                    let (a, b) = (c.x(start as f64).max(c.left), c.x(end as f64).min(c.right));
+                    if b >= a {
+                        marks[column(a)..=column(b)].fill(2);
+                    }
+                }
+            }
+        }
+    }
+    // Runs of three or more marked columns read as one dense band.
+    let mut i = 0;
+    while i < columns {
+        if marks[i] == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < columns && marks[i] != 0 {
+            i += 1;
+        }
+        let dense = i - start >= 3 || marks[start..i].contains(&2);
+        if dense {
+            c.dense(window, c.left + start as f32, c.left + i as f32, top, bottom, row.color);
+        } else {
+            for col in start..i {
+                c.vline(window, c.left + col as f32 + 0.5, top, bottom, 1.5, row.color);
+            }
+        }
     }
 }
 

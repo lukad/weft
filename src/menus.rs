@@ -116,6 +116,11 @@ fn menus(cx: &App) -> Vec<Menu> {
             MenuItem::action("Move Up", MoveRowsUp),
             MenuItem::action("Move Down", MoveRowsDown),
             MenuItem::separator(),
+            MenuItem::action("Group Selected Rows", GroupSelected),
+            MenuItem::action("Ungroup", Ungroup),
+            MenuItem::action("Collapse All Groups", CollapseAllGroups),
+            MenuItem::action("Expand All Groups", ExpandAllGroups),
+            MenuItem::separator(),
             MenuItem::action("Remove Selected Rows", RemoveSelected),
         ]),
     ]);

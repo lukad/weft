@@ -10,11 +10,11 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Window
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::Waveform;
-use weft_core::model::{Encoding, ScopeId, VarId, VarKind};
+use weft_core::model::{Encoding, Hierarchy, ScopeId, VarId, VarKind};
 use weft_core::search::SearchHit;
 
 use crate::actions::*;
-use crate::document::{Document, DocumentEvent};
+use crate::document::{Document, DocumentEvent, OutlineItem};
 use crate::workspace::group_thousands;
 
 const ROW_HEIGHT: f32 = 24.0;
@@ -52,8 +52,36 @@ impl Item {
 /// Dragged from the browser onto the waveform rows.
 #[derive(Clone)]
 pub struct VarDrag {
-    pub vars: Vec<VarId>,
+    /// What a drop adds: plain signals, or a module as a group.
+    pub items: Vec<(u8, OutlineItem)>,
     pub label: SharedString,
+}
+
+impl VarDrag {
+    fn vars(vars: impl IntoIterator<Item = VarId>, label: SharedString) -> Self {
+        let items = vars.into_iter().map(|v| (0, OutlineItem::Var(v))).collect();
+        Self { items, label }
+    }
+}
+
+/// A module as a group named after it, holding its signals. With
+/// `recursive`, its submodules follow inside it as groups of their own. A
+/// module with no signals of its own gives nothing without `recursive`.
+pub fn scope_outline(h: &Hierarchy, id: ScopeId, recursive: bool) -> Vec<(u8, OutlineItem)> {
+    if !recursive && h.scope(id).vars.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(id, 0u8)];
+    while let Some((s, depth)) = stack.pop() {
+        let scope = h.scope(s);
+        out.push((depth, OutlineItem::Group(scope.name.to_string().into())));
+        out.extend(scope.vars.iter().map(|&v| (depth + 1, OutlineItem::Var(v))));
+        if recursive {
+            stack.extend(scope.scopes.iter().rev().map(|&c| (c, depth + 1)));
+        }
+    }
+    out
 }
 
 struct DragPreview(SharedString);
@@ -355,28 +383,28 @@ impl HierarchyPanel {
         }
     }
 
-    /// Adds every signal of a module, and of its submodules with
-    /// `recursive`. Very large imports ask first.
+    /// Adds a module as a group of its signals, with its submodules as
+    /// groups inside it with `recursive`. Very large imports ask first.
     fn add_scope(&mut self, id: ScopeId, recursive: bool, window: &mut Window, cx: &mut Context<Self>) {
         let h = &self.wave.hierarchy;
-        let vars = if recursive {
-            h.vars_below(id)
-        } else {
-            h.scope(id).vars.clone()
-        };
-        if vars.len() <= LARGE_IMPORT {
-            self.add_vars(vars, window, cx);
+        let items = scope_outline(h, id, recursive);
+        let count = items.iter().filter(|(_, i)| matches!(i, OutlineItem::Var(_))).count();
+        if count == 0 {
             return;
         }
-        let title = format!("Add {} signals?", group_thousands(vars.len()));
+        if count <= LARGE_IMPORT {
+            self.doc.update(cx, |doc, cx| doc.add_outline(&items, None, cx));
+            return;
+        }
+        let title = format!("Add {} signals?", group_thousands(count));
         let description = format!(
             "Every signal in {} will be loaded, which can take a while and use a lot of memory.",
             h.scope_path(id)
         );
-        let vars: Arc<[VarId]> = vars.into();
+        let items: Arc<[(u8, OutlineItem)]> = items.into();
         let doc = self.doc.downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let vars = vars.clone();
+            let items = items.clone();
             let doc = doc.clone();
             alert
                 .title(title.clone())
@@ -384,7 +412,7 @@ impl HierarchyPanel {
                 .ok_text("Add Signals")
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
-                    doc.update(cx, |doc, cx| doc.add_vars(&vars, None, cx)).ok();
+                    doc.update(cx, |doc, cx| doc.add_outline(&items, None, cx)).ok();
                     true
                 })
         });
@@ -424,7 +452,7 @@ impl HierarchyPanel {
 
     fn render_items(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
-        let shown: HashSet<VarId> = self.doc.read(cx).rows.iter().filter_map(|r| r.var).collect();
+        let shown: HashSet<VarId> = self.doc.read(cx).rows.iter().filter_map(|r| r.var()).collect();
         let h = &self.wave.hierarchy;
         range
             .filter_map(|ix| self.items.get(ix).cloned().map(|item| (ix, item)))
@@ -455,9 +483,9 @@ impl HierarchyPanel {
                         let scope = h.scope(*id);
                         let open = self.expanded.contains(id);
                         let empty = scope.scopes.is_empty() && scope.vars.is_empty();
-                        // Dragging a module drags its own signals.
+                        // Dragging a module drags it as a group of its own signals.
                         let drag = (!scope.vars.is_empty()).then(|| VarDrag {
-                            vars: scope.vars.clone(),
+                            items: scope_outline(h, *id, false),
                             label: format!("{} ({} signals)", scope.name, scope.vars.len()).into(),
                         });
                         row.pl(px(4.0 + *depth as f32 * INDENT))
@@ -547,12 +575,9 @@ impl HierarchyPanel {
                 .filter_map(Item::var)
                 .filter(|v| self.marked.contains(v))
                 .collect();
-            VarDrag {
-                label: format!("{} signals", vars.len()).into(),
-                vars,
-            }
+            VarDrag::vars(vars.iter().copied(), format!("{} signals", vars.len()).into())
         } else {
-            VarDrag { vars: vec![var], label }
+            VarDrag::vars([var], label)
         }
     }
 }
@@ -755,5 +780,44 @@ impl Render for HierarchyPanel {
                     .border_color(theme.sidebar_border)
                     .child(footer),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use weft_core::{OpenOptions, Progress, Waveform};
+
+    use super::scope_outline;
+    use crate::document::OutlineItem;
+
+    #[test]
+    fn modules_become_nested_groups() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/weft-core/tests/data/basic.vcd");
+        let wave = Waveform::open(&path, &OpenOptions::default(), &Progress::new()).unwrap();
+        let h = &wave.hierarchy;
+        let top = h.top_scopes()[0];
+        let show = |items: Vec<(u8, OutlineItem)>| -> Vec<String> {
+            items
+                .into_iter()
+                .map(|(depth, item)| {
+                    let name = match item {
+                        OutlineItem::Group(name) => format!("[{name}]"),
+                        OutlineItem::Var(v) => h.var(v).name.to_string(),
+                    };
+                    format!("{}{name}", "  ".repeat(depth as usize))
+                })
+                .collect()
+        };
+        assert_eq!(
+            show(scope_outline(h, top, false)),
+            ["[top]", "  clk", "  count", "  bus", "  temp", "  tick"]
+        );
+        let nested = show(scope_outline(h, top, true));
+        assert_eq!(nested[6..], ["  [cpu]", "    pc", "    clk", "    wide"]);
+        // A submodule added alone is a top level group of its own.
+        let cpu = h.scope(top).scopes[0];
+        assert_eq!(show(scope_outline(h, cpu, false))[0], "[cpu]");
     }
 }

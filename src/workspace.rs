@@ -914,6 +914,18 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &MoveRowsUp, _, cx| this.with_doc(cx, |d| d.move_selected(true))))
             .on_action(cx.listener(|this, _: &MoveRowsDown, _, cx| this.with_doc(cx, |d| d.move_selected(false))))
+            .on_action(cx.listener(|this, _: &GroupSelected, window, cx| {
+                if let Some(waves) = this.waves.clone() {
+                    waves.update(cx, |w, cx| w.group_selection(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Ungroup, _, cx| this.with_doc(cx, |d| d.ungroup_selected())))
+            .on_action(
+                cx.listener(|this, _: &CollapseAllGroups, _, cx| this.with_doc(cx, |d| d.set_all_collapsed(true))),
+            )
+            .on_action(
+                cx.listener(|this, _: &ExpandAllGroups, _, cx| this.with_doc(cx, |d| d.set_all_collapsed(false))),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if let Some(path) = paths.paths().first() {
                     this.open_path(path.clone(), window, cx);

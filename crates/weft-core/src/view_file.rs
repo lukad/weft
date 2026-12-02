@@ -13,7 +13,8 @@ use crate::value::Radix;
 use crate::viewport::Viewport;
 
 pub const EXTENSION: &str = "weft";
-pub const VERSION: u32 = 1;
+/// 2 added groups and row heights.
+pub const VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewFile {
@@ -33,9 +34,21 @@ pub struct ViewFile {
     pub markers: Vec<MarkerEntry>,
 }
 
+/// One row: a signal by its path, or a group header when `group` is set.
+/// The rows after a group that are deeper than it are inside it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignalEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
+    /// The group's name, for a group header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Whether the group is folded.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub collapsed: bool,
+    /// Nesting level, 0 at the top.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub depth: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radix: Option<Radix>,
     /// Fixed point fraction bits, with the unsigned and signed radixes.

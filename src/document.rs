@@ -14,6 +14,7 @@ use weft_core::{Format, FormatContext, Radix, SignalData, SignalId, Span, Viewpo
 
 use crate::history::{History, Weight};
 use crate::layout::{Layout, MAX_UNITS};
+use crate::outline::{self, Node, Slot};
 
 /// Undo keeps at most this many steps.
 const UNDO_STEPS: usize = 200;
@@ -24,29 +25,41 @@ const UNDO_BUDGET: usize = 200_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RowId(pub u64);
 
+/// One line of the signal list: a signal, or a group header that holds the
+/// deeper rows after it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub id: RowId,
+    /// The signal's own name, or the group's name.
+    pub name: SharedString,
+    pub alias: Option<SharedString>,
+    pub color: u8,
+    /// Nesting level, 0 at the top. See `outline`.
+    pub depth: u8,
+    pub selected: bool,
+    pub kind: RowKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowKind {
+    Signal(SignalRow),
+    Group,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalRow {
     /// The variable, or `None` when it vanished after a reload.
     pub var: Option<VarId>,
     pub signal: Option<SignalId>,
     pub path: String,
-    pub name: SharedString,
     pub encoding: Encoding,
     pub enum_map: Option<Arc<EnumMap>>,
     pub format: Format,
-    pub color: u8,
-    pub alias: Option<SharedString>,
     /// Height in row units, 1 to `MAX_UNITS`.
     pub height: u8,
-    pub selected: bool,
 }
 
-impl Row {
-    pub fn label(&self) -> SharedString {
-        self.alias.clone().unwrap_or_else(|| self.name.clone())
-    }
-
+impl SignalRow {
     /// The bus width, or `None` for reals, strings and events.
     pub fn width(&self) -> Option<u32> {
         match self.encoding {
@@ -54,6 +67,67 @@ impl Row {
             _ => None,
         }
     }
+}
+
+impl Row {
+    pub fn label(&self) -> SharedString {
+        self.alias.clone().unwrap_or_else(|| self.name.clone())
+    }
+
+    pub fn as_signal(&self) -> Option<&SignalRow> {
+        match &self.kind {
+            RowKind::Signal(s) => Some(s),
+            RowKind::Group => None,
+        }
+    }
+
+    pub fn as_signal_mut(&mut self) -> Option<&mut SignalRow> {
+        match &mut self.kind {
+            RowKind::Signal(s) => Some(s),
+            RowKind::Group => None,
+        }
+    }
+
+    pub fn is_group(&self) -> bool {
+        matches!(self.kind, RowKind::Group)
+    }
+
+    /// The variable this row shows, if it is a signal that resolved.
+    pub fn var(&self) -> Option<VarId> {
+        self.as_signal().and_then(|s| s.var)
+    }
+
+    /// The bus width, or `None` for groups, reals, strings and events.
+    pub fn width(&self) -> Option<u32> {
+        self.as_signal().and_then(SignalRow::width)
+    }
+
+    /// Height in row units.
+    pub fn units(&self) -> u8 {
+        self.as_signal().map_or(1, |s| s.height)
+    }
+}
+
+impl Node for Row {
+    fn depth(&self) -> u8 {
+        self.depth
+    }
+
+    fn set_depth(&mut self, depth: u8) {
+        self.depth = depth;
+    }
+
+    fn is_group(&self) -> bool {
+        Row::is_group(self)
+    }
+}
+
+/// One thing to add: a group, or a variable. Each comes with its depth
+/// relative to where the adding happens.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutlineItem {
+    Group(SharedString),
+    Var(VarId),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +178,9 @@ pub struct Document {
     pub wave: Arc<Waveform>,
     pub search: Option<Arc<SearchIndex>>,
     pub rows: Vec<Row>,
+    /// Groups that are folded. Folding is navigation, like scrolling, so it
+    /// is not part of undo.
+    collapsed: HashSet<RowId>,
     /// Where the rows sit, rebuilt after every change to them.
     layout: Layout,
     pub viewport: Viewport,
@@ -117,9 +194,9 @@ pub struct Document {
     /// Saved view file, if the view came from or was saved to one.
     pub view_path: Option<PathBuf>,
     fit_pending: bool,
-    anchor: Option<usize>,
+    anchor: Option<RowId>,
     /// The moving end of a keyboard selection.
-    lead: Option<usize>,
+    lead: Option<RowId>,
     /// Height of the rows area and of one row, as last laid out.
     view_height: f32,
     row_height: f32,
@@ -146,6 +223,7 @@ impl Document {
             wave,
             search: None,
             rows: Vec::new(),
+            collapsed: HashSet::new(),
             layout: Layout::default(),
             wave_width: 0.0,
             scroll_y: 0.0,
@@ -197,7 +275,7 @@ impl Document {
     }
 
     /// What formatting a row's values needs besides the value.
-    pub fn format_context<'a>(&self, row: &'a Row) -> FormatContext<'a> {
+    pub fn format_context<'a>(&self, row: &'a SignalRow) -> FormatContext<'a> {
         FormatContext {
             enum_map: row.enum_map.as_deref(),
             time: Some(self.time_format()),
@@ -213,7 +291,7 @@ impl Document {
     }
 
     pub fn signal(&self, row: &Row) -> Option<Arc<dyn SignalData>> {
-        row.signal.and_then(|s| self.wave.signal(s))
+        row.as_signal()?.signal.and_then(|s| self.wave.signal(s))
     }
 
     // Layout -------------------------------------------------------------
@@ -243,9 +321,34 @@ impl Document {
         &self.layout
     }
 
-    /// Lays the rows out again. Every edit of the rows ends with this.
+    /// Fixes the outline and lays the rows out again. Every edit of the rows
+    /// ends with this.
     fn relayout(&mut self) {
-        self.layout = Layout::build(self.rows.iter().enumerate().map(|(i, r)| (i, r.height as u32)));
+        outline::normalize(&mut self.rows);
+        let shown = outline::shown(&self.rows, |i| self.is_folded(i));
+        self.layout = Layout::build(shown.into_iter().map(|i| (i, self.rows[i].units() as u32)));
+    }
+
+    /// Whether the row at `ix` is a folded group.
+    pub fn is_folded(&self, ix: usize) -> bool {
+        let r = &self.rows[ix];
+        r.is_group() && self.collapsed.contains(&r.id)
+    }
+
+    /// The index of the row with `id`.
+    pub fn index_of(&self, id: RowId) -> Option<usize> {
+        self.rows.iter().position(|r| r.id == id)
+    }
+
+    /// The signal rows a group holds, at any depth.
+    pub fn members(&self, ix: usize) -> impl Iterator<Item = &Row> {
+        let end = outline::subtree_end(&self.rows, ix);
+        self.rows[ix + 1..end].iter().filter(|r| !r.is_group())
+    }
+
+    /// How many signals a group holds, at any depth.
+    pub fn signal_count(&self, ix: usize) -> usize {
+        self.members(ix).count()
     }
 
     /// Height of all rows in pixels.
@@ -285,66 +388,112 @@ impl Document {
     // Rows ---------------------------------------------------------------
 
     /// Adds variables as rows at `at` (or the end), skipping ones already shown.
-    pub fn add_vars(&mut self, vars: &[VarId], at: Option<usize>, cx: &mut Context<Self>) {
-        self.undoable(|d| d.insert_vars(vars, at, cx));
+    pub fn add_vars(&mut self, vars: &[VarId], at: Option<Slot>, cx: &mut Context<Self>) {
+        let items: Vec<(u8, OutlineItem)> = vars.iter().map(|&v| (0, OutlineItem::Var(v))).collect();
+        self.add_outline(&items, at, cx);
     }
 
-    fn insert_vars(&mut self, vars: &[VarId], at: Option<usize>, cx: &mut Context<Self>) {
-        let shown: HashSet<VarId> = self.rows.iter().filter_map(|r| r.var).collect();
+    /// Adds groups and variables at `at` (or the end). A plain list of
+    /// variables skips the ones already shown. Groups bring all of theirs,
+    /// so a group always holds what it was made from. The rows added at the
+    /// top level of `items` end up selected.
+    pub fn add_outline(&mut self, items: &[(u8, OutlineItem)], at: Option<Slot>, cx: &mut Context<Self>) {
+        self.undoable(|d| d.insert_outline(items, at, cx));
+    }
+
+    fn insert_outline(&mut self, items: &[(u8, OutlineItem)], at: Option<Slot>, cx: &mut Context<Self>) {
+        let plain = items.iter().all(|(_, i)| matches!(i, OutlineItem::Var(_)));
+        let mut seen: HashSet<VarId> = if plain {
+            self.rows.iter().filter_map(Row::var).collect()
+        } else {
+            HashSet::new()
+        };
+        let slot = at.unwrap_or(Slot {
+            at: self.rows.len(),
+            depth: 0,
+        });
         let mut new_rows = Vec::new();
-        for &var in vars {
-            if shown.contains(&var) || new_rows.iter().any(|r: &Row| r.var == Some(var)) {
-                continue;
-            }
-            let color = self.next_color;
-            self.next_color = (self.next_color + 1) % 7;
-            new_rows.push(self.make_row(var, Format::new(self.default_radix), color, None));
+        for (depth, item) in items {
+            let mut row = match item {
+                OutlineItem::Var(var) => {
+                    if plain && !seen.insert(*var) {
+                        continue;
+                    }
+                    let color = self.take_color();
+                    self.make_row(*var, Format::new(self.default_radix), color, None)
+                }
+                OutlineItem::Group(name) => {
+                    let color = self.take_color();
+                    self.group_row(name.clone(), color)
+                }
+            };
+            row.depth = slot.depth.saturating_add(*depth);
+            row.selected = *depth == 0;
+            new_rows.push(row);
         }
         if new_rows.is_empty() {
             return;
         }
-        let at = at.unwrap_or(self.rows.len()).min(self.rows.len());
+        let at = slot.at.min(self.rows.len());
         for r in self.rows.iter_mut() {
             r.selected = false;
         }
-        let count = new_rows.len();
+        self.anchor = Some(new_rows[0].id);
+        self.lead = None;
         self.rows.splice(at..at, new_rows);
-        for r in &mut self.rows[at..at + count] {
-            r.selected = true;
-        }
-        self.anchor = Some(at);
         self.load_signals(cx);
         cx.notify();
     }
 
+    fn take_color(&mut self) -> u8 {
+        let color = self.next_color;
+        self.next_color = (self.next_color + 1) % 7;
+        color
+    }
+
+    fn next_id(&mut self) -> RowId {
+        self.next_row += 1;
+        RowId(self.next_row)
+    }
+
     fn make_row(&mut self, var: VarId, format: Format, color: u8, alias: Option<SharedString>) -> Row {
+        let id = self.next_id();
         let h = &self.wave.hierarchy;
         let v = h.var(var);
-        self.next_row += 1;
         Row {
-            id: RowId(self.next_row),
-            var: Some(var),
-            signal: Some(v.signal),
-            path: h.var_path(var),
+            id,
             name: v.display_name().into(),
-            encoding: v.encoding,
-            enum_map: v.enum_map.clone(),
-            format,
-            color,
             alias,
-            height: 1,
+            color,
+            depth: 0,
             selected: false,
+            kind: RowKind::Signal(SignalRow {
+                var: Some(var),
+                signal: Some(v.signal),
+                path: h.var_path(var),
+                encoding: v.encoding,
+                enum_map: v.enum_map.clone(),
+                format,
+                height: 1,
+            }),
+        }
+    }
+
+    fn group_row(&mut self, name: SharedString, color: u8) -> Row {
+        Row {
+            id: self.next_id(),
+            name,
+            alias: None,
+            color,
+            depth: 0,
+            selected: false,
+            kind: RowKind::Group,
         }
     }
 
     /// Loads every shown signal that is not in memory yet, off the UI thread.
     fn load_signals(&mut self, cx: &mut Context<Self>) {
-        let missing: Vec<SignalId> = self
-            .rows
-            .iter()
-            .filter_map(|r| r.signal)
-            .filter(|&s| !self.wave.is_loaded(s))
-            .collect();
+        let missing: Vec<SignalId> = self.signal_ids().filter(|&s| !self.wave.is_loaded(s)).collect();
         if missing.is_empty() {
             return;
         }
@@ -359,139 +508,445 @@ impl Document {
         }));
     }
 
-    pub fn is_loading_signals(&self) -> bool {
-        self.rows
-            .iter()
-            .filter_map(|r| r.signal)
-            .any(|s| !self.wave.is_loaded(s))
+    fn signal_ids(&self) -> impl Iterator<Item = SignalId> + '_ {
+        self.rows.iter().filter_map(|r| r.as_signal()?.signal)
     }
 
+    pub fn is_loading_signals(&self) -> bool {
+        self.signal_ids().any(|s| !self.wave.is_loaded(s))
+    }
+
+    // Selection ------------------------------------------------------------
+
+    /// Selects the row at index `ix`. Extending selects the shown rows
+    /// between the anchor and `ix`.
     pub fn select_row(&mut self, ix: usize, mode: SelectMode) {
-        if ix >= self.rows.len() {
+        let Some(id) = self.rows.get(ix).map(|r| r.id) else {
             return;
-        }
-        self.lead = Some(ix);
+        };
+        self.lead = Some(id);
         match mode {
             SelectMode::Replace => {
-                for (i, r) in self.rows.iter_mut().enumerate() {
-                    r.selected = i == ix;
+                for r in self.rows.iter_mut() {
+                    r.selected = r.id == id;
                 }
-                self.anchor = Some(ix);
+                self.anchor = Some(id);
             }
             SelectMode::Toggle => {
                 self.rows[ix].selected = !self.rows[ix].selected;
-                self.anchor = Some(ix);
+                self.anchor = Some(id);
             }
             SelectMode::Extend => {
-                let a = self.anchor.unwrap_or(ix).min(self.rows.len() - 1);
-                let (lo, hi) = if a <= ix { (a, ix) } else { (ix, a) };
-                for (i, r) in self.rows.iter_mut().enumerate() {
-                    r.selected = (lo..=hi).contains(&i);
+                let line = |d: &Self, ix: usize| d.layout.line_of_row(ix);
+                let to = line(self, ix);
+                let from = self.anchor.and_then(|a| self.index_of(a)).and_then(|a| line(self, a));
+                let (Some(to), from) = (to, from.or(to)) else {
+                    return;
+                };
+                let from = from.unwrap_or(to);
+                let (lo, hi) = (from.min(to), from.max(to));
+                for r in self.rows.iter_mut() {
+                    r.selected = false;
+                }
+                for l in &self.layout.lines()[lo..=hi] {
+                    self.rows[l.row].selected = true;
                 }
             }
         }
     }
 
     pub fn select_all(&mut self) {
-        for r in self.rows.iter_mut() {
-            r.selected = true;
+        let shown: Vec<usize> = self.layout.lines().iter().map(|l| l.row).collect();
+        for ix in shown {
+            self.rows[ix].selected = true;
         }
     }
 
-    pub fn remove_selected(&mut self) {
-        self.undoable(|d| {
-            let first = d.rows.iter().position(|r| r.selected);
-            d.rows.retain(|r| !r.selected);
-            d.anchor = None;
-            d.lead = None;
-            // Keep a selection where the removed rows were, so Backspace can repeat.
-            if let Some(ix) = first.filter(|_| !d.rows.is_empty()) {
-                d.select_row(ix.min(d.rows.len() - 1), SelectMode::Replace);
-            }
-            d.relayout();
-            d.scroll_y = d.scroll_y.min(d.max_scroll());
-        });
-    }
-
-    /// Moves the selection one row, or grows it from the anchor with `extend`.
+    /// Moves the selection one shown row, or grows it from the anchor with
+    /// `extend`.
     pub fn step_selection(&mut self, forward: bool, extend: bool) {
-        let Some(last) = self.rows.len().checked_sub(1) else {
+        let lines = self.layout.lines();
+        let Some(last) = lines.len().checked_sub(1) else {
             return;
         };
-        let next = match self.lead.or(self.anchor) {
+        let current = self
+            .lead
+            .or(self.anchor)
+            .and_then(|id| self.index_of(id))
+            .and_then(|ix| self.layout.line_of_row(ix));
+        let next = match current {
             None if forward => 0,
             None => last,
             Some(i) if forward => (i + 1).min(last),
             Some(i) => i.saturating_sub(1),
         };
+        let ix = lines[next].row;
         let mode = if extend {
             SelectMode::Extend
         } else {
             SelectMode::Replace
         };
-        self.select_row(next, mode);
-        self.reveal_row(next);
+        self.select_row(ix, mode);
+        self.reveal_row(ix);
     }
 
-    /// Moves the selected rows one place up or down as a block.
+    /// Selects `ix` if a selected row hides inside it, so nothing selected
+    /// is out of sight after a fold.
+    fn lift_selection(&mut self, ix: usize) {
+        let end = outline::subtree_end(&self.rows, ix);
+        let mut hidden = false;
+        for r in &mut self.rows[ix + 1..end] {
+            hidden |= r.selected;
+            r.selected = false;
+        }
+        if hidden {
+            self.rows[ix].selected = true;
+        }
+        let inside = |id: Option<RowId>, rows: &[Row]| {
+            id.and_then(|id| rows.iter().position(|r| r.id == id))
+                .is_some_and(|i| i > ix && i < end)
+        };
+        let id = self.rows[ix].id;
+        if inside(self.anchor, &self.rows) {
+            self.anchor = Some(id);
+        }
+        if inside(self.lead, &self.rows) {
+            self.lead = Some(id);
+        }
+    }
+
+    // Editing --------------------------------------------------------------
+
+    /// Removes the selected rows, and everything inside selected groups.
+    pub fn remove_selected(&mut self) {
+        self.undoable(|d| {
+            let units = outline::units(&d.rows, |i| d.rows[i].selected);
+            let Some(first) = units.first().map(|u| u.start) else {
+                return;
+            };
+            d.remove_units(&units);
+            // Keep a selection where the removed rows were, so Backspace can repeat.
+            if let Some(ix) = d.layout.lines().iter().map(|l| l.row).find(|&r| r >= first) {
+                d.select_row(ix, SelectMode::Replace);
+            } else if let Some(l) = d.layout.lines().last() {
+                d.select_row(l.row, SelectMode::Replace);
+            }
+        });
+    }
+
+    /// Removes a row, and everything inside it when it is a group.
+    pub fn remove_row(&mut self, id: RowId) {
+        self.undoable(|d| {
+            if let Some(ix) = d.index_of(id) {
+                let end = outline::subtree_end(&d.rows, ix);
+                d.remove_units(std::slice::from_ref(&(ix..end)));
+            }
+        });
+    }
+
+    fn remove_units(&mut self, units: &[std::ops::Range<usize>]) {
+        let mut keep = vec![true; self.rows.len()];
+        for u in units {
+            keep[u.clone()].fill(false);
+        }
+        let mut i = 0;
+        self.rows.retain(|_| {
+            i += 1;
+            keep[i - 1]
+        });
+        self.anchor = None;
+        self.lead = None;
+        self.relayout();
+        self.scroll_y = self.scroll_y.min(self.max_scroll());
+    }
+
+    /// Moves the selected rows one place up or down. A place is a spot
+    /// between two shown rows at one depth, so at the edge of a group a row
+    /// first moves in or out of it. Rows in a folded group are passed over.
     pub fn move_selected(&mut self, up: bool) {
         self.undoable(|d| d.shift_selected(up));
     }
 
     fn shift_selected(&mut self, up: bool) {
-        let selected: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].selected).collect();
-        let (Some(&first), Some(&last)) = (selected.first(), selected.last()) else {
+        let units = outline::units(&self.rows, |i| self.rows[i].selected);
+        let Some(first) = units.first().map(|u| u.start) else {
             return;
         };
-        if up {
-            if first == 0 {
-                return;
-            }
-            for &i in &selected {
-                self.rows.swap(i - 1, i);
-            }
+        let depth = self.rows[first].depth;
+        // The places, as they are once the moving rows are out of the way.
+        let rest: Vec<Row> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !units.iter().any(|u| u.contains(i)))
+            .map(|(_, r)| r.clone())
+            .collect();
+        let folded = |i: usize| rest[i].is_group() && self.collapsed.contains(&rest[i].id);
+        let shown = outline::shown(&rest, folded);
+        let slots = outline::slots(&rest, &shown, |i| rest[i].is_group() && !folded(i));
+        let here = slots
+            .iter()
+            .position(|s| s.at == first && s.depth == depth)
+            .or_else(|| slots.iter().position(|s| s.at == first));
+        let Some(here) = here else {
+            return;
+        };
+        let target = if up {
+            here.checked_sub(1)
         } else {
-            if last + 1 >= self.rows.len() {
+            Some(here + 1).filter(|&t| t < slots.len())
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let slot = slots[target];
+        // Back to an index in the full list: after the rows of `rest`
+        // before it, plus the moving rows that sat before those.
+        let at = self.full_index(&units, slot.at);
+        let start = outline::move_units(&mut self.rows, &units, at, slot.depth);
+        self.relayout();
+        self.reveal_row(start);
+    }
+
+    /// The index in the current rows of the row that is `at` in the rows
+    /// left after taking out `units`.
+    fn full_index(&self, units: &[std::ops::Range<usize>], at: usize) -> usize {
+        let mut left = 0;
+        for i in 0..self.rows.len() {
+            if units.iter().any(|u| u.contains(&i)) {
+                continue;
+            }
+            if left == at {
+                return i;
+            }
+            left += 1;
+        }
+        self.rows.len()
+    }
+
+    /// Moves the rows with `ids`, and what is inside them, to `slot`. A
+    /// group dropped into itself stays where it is.
+    pub fn move_rows(&mut self, ids: &[RowId], slot: Slot) {
+        self.undoable(|d| {
+            let units = outline::units(&d.rows, |i| ids.contains(&d.rows[i].id));
+            if units.iter().any(|u| u.start < slot.at && slot.at < u.end) {
                 return;
             }
-            for &i in selected.iter().rev() {
-                self.rows.swap(i, i + 1);
+            let start = outline::move_units(&mut d.rows, &units, slot.at, slot.depth);
+            d.relayout();
+            d.reveal_row(start);
+        });
+    }
+
+    /// Where a drop at line boundary `b` lands, at `depth` or the nearest
+    /// depth allowed there. Without a depth, as deep as allowed.
+    pub fn slot_at(&self, b: usize, depth: Option<u8>) -> Slot {
+        let lines = self.layout.lines();
+        let above = b
+            .checked_sub(1)
+            .and_then(|a| lines.get(a))
+            .map(|l| (l.row, self.rows[l.row].is_group() && !self.is_folded(l.row)));
+        let at = lines.get(b).map_or(self.rows.len(), |l| l.row);
+        let range = outline::slot_depths(&self.rows, above, at);
+        let depth = depth.map_or(*range.end(), |d| d.clamp(*range.start(), *range.end()));
+        Slot { at, depth }
+    }
+
+    /// The rows an edit of `row` reaches: the selected rows when `row` is one
+    /// of them, else `row` alone. With `deep`, everything inside those
+    /// that are groups too.
+    fn targets(&self, row: RowId, deep: bool) -> Vec<bool> {
+        let row_selected = self.rows.iter().any(|r| r.id == row && r.selected);
+        let mut hit: Vec<bool> = self
+            .rows
+            .iter()
+            .map(|r| r.id == row || (row_selected && r.selected))
+            .collect();
+        if deep {
+            for u in outline::units(&self.rows, |i| hit[i]) {
+                hit[u].fill(true);
             }
         }
-        let shift = |i: usize| if up { i - 1 } else { i + 1 };
-        self.anchor = self.anchor.map(shift);
-        self.lead = self.lead.map(shift);
-        self.relayout();
-        self.reveal_row(if up { first - 1 } else { last + 1 });
-    }
-
-    pub fn remove_row(&mut self, id: RowId) {
-        self.undoable(|d| d.rows.retain(|r| r.id != id));
-    }
-
-    /// Moves the rows with `ids` so they start at index `to` of the current list.
-    pub fn move_rows(&mut self, ids: &[RowId], to: usize) {
-        self.undoable(|d| {
-            let to_id = d.rows.get(to).map(|r| r.id);
-            let (moving, mut rest): (Vec<Row>, Vec<Row>) = d.rows.drain(..).partition(|r| ids.contains(&r.id));
-            let at = to_id
-                .and_then(|id| rest.iter().position(|r| r.id == id))
-                .unwrap_or(rest.len());
-            rest.splice(at..at, moving);
-            d.rows = rest;
-        });
+        hit
     }
 
     /// Applies `f` to the selected rows, or to `row` when it is not selected.
     pub fn edit_rows(&mut self, row: RowId, mut f: impl FnMut(&mut Row)) {
         self.undoable(|d| {
-            let row_selected = d.rows.iter().any(|r| r.id == row && r.selected);
-            for r in d.rows.iter_mut() {
-                if r.id == row || (row_selected && r.selected) {
+            let hit = d.targets(row, false);
+            for (r, hit) in d.rows.iter_mut().zip(hit) {
+                if hit {
                     f(r);
                 }
             }
         });
+    }
+
+    /// Like `edit_rows`, and also reaches into selected groups.
+    pub fn edit_deep(&mut self, row: RowId, mut f: impl FnMut(&mut Row)) {
+        self.undoable(|d| {
+            let hit = d.targets(row, true);
+            for (r, hit) in d.rows.iter_mut().zip(hit) {
+                if hit {
+                    f(r);
+                }
+            }
+        });
+    }
+
+    /// Applies `f` to the signals `edit_deep` reaches.
+    pub fn edit_signals(&mut self, row: RowId, mut f: impl FnMut(&mut SignalRow)) {
+        self.edit_deep(row, |r| {
+            if let Some(s) = r.as_signal_mut() {
+                f(s);
+            }
+        });
+    }
+
+    // Groups ---------------------------------------------------------------
+
+    /// Puts the selected rows into a new group, where the first of them
+    /// was. Returns the group.
+    pub fn group_selected(&mut self) -> Option<RowId> {
+        self.undoable(|d| {
+            let units = outline::units(&d.rows, |i| d.rows[i].selected);
+            let first = units.first()?.start;
+            let depth = d.rows[first].depth;
+            let color = d.take_color();
+            let mut header = d.group_row(d.free_group_name(), color);
+            header.depth = depth;
+            header.selected = true;
+            let id = header.id;
+            let start = outline::move_units(&mut d.rows, &units, first, depth + 1);
+            d.rows.insert(start, header);
+            for r in d.rows.iter_mut() {
+                r.selected = r.id == id;
+            }
+            d.anchor = Some(id);
+            d.lead = Some(id);
+            d.relayout();
+            d.reveal_row(start);
+            Some(id)
+        })
+    }
+
+    /// "Group N" with the lowest N no group has yet.
+    fn free_group_name(&self) -> SharedString {
+        let taken: HashSet<&str> = self
+            .rows
+            .iter()
+            .filter(|r| r.is_group())
+            .map(|r| r.name.as_ref())
+            .collect();
+        (1..)
+            .map(|n| format!("Group {n}"))
+            .find(|n| !taken.contains(n.as_str()))
+            .expect("a free name")
+            .into()
+    }
+
+    /// Takes the selected groups apart. What they held moves up a level and
+    /// stays selected.
+    pub fn ungroup_selected(&mut self) {
+        self.undoable(|d| {
+            let groups: Vec<RowId> = d
+                .rows
+                .iter()
+                .filter(|r| r.selected && r.is_group())
+                .map(|r| r.id)
+                .collect();
+            for id in groups {
+                d.ungroup_one(id);
+            }
+        });
+    }
+
+    /// Takes one group apart.
+    pub fn ungroup(&mut self, id: RowId) {
+        self.undoable(|d| d.ungroup_one(id));
+    }
+
+    fn ungroup_one(&mut self, id: RowId) {
+        let Some(ix) = self.index_of(id).filter(|&ix| self.rows[ix].is_group()) else {
+            return;
+        };
+        let end = outline::subtree_end(&self.rows, ix);
+        let depth = self.rows[ix].depth;
+        for r in &mut self.rows[ix + 1..end] {
+            r.depth -= 1;
+            r.selected = r.depth == depth;
+        }
+        self.rows.remove(ix);
+        self.collapsed.remove(&id);
+        self.anchor = self.rows.get(ix).filter(|_| end > ix + 1).map(|r| r.id);
+        self.lead = None;
+    }
+
+    /// Renames a group.
+    pub fn rename_group(&mut self, id: RowId, name: SharedString) {
+        self.undoable(|d| {
+            if let Some(r) = d.rows.iter_mut().find(|r| r.id == id && r.is_group()) {
+                r.name = name;
+            }
+        });
+    }
+
+    pub fn is_collapsed(&self, id: RowId) -> bool {
+        self.collapsed.contains(&id)
+    }
+
+    /// Folds or unfolds a group. Not an undo step.
+    pub fn set_collapsed(&mut self, id: RowId, collapsed: bool) {
+        let Some(ix) = self.index_of(id).filter(|&ix| self.rows[ix].is_group()) else {
+            return;
+        };
+        if collapsed {
+            self.collapsed.insert(id);
+            self.lift_selection(ix);
+        } else {
+            self.collapsed.remove(&id);
+        }
+        self.relayout();
+        self.scroll_y = self.scroll_y.min(self.max_scroll());
+        self.reveal_row(ix);
+    }
+
+    pub fn toggle_collapsed(&mut self, id: RowId) {
+        self.set_collapsed(id, !self.is_collapsed(id));
+    }
+
+    /// Folds or unfolds every group.
+    pub fn set_all_collapsed(&mut self, collapsed: bool) {
+        let groups: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].is_group()).collect();
+        if collapsed {
+            // Inner groups first, so a selection lifts to the outermost.
+            for &ix in groups.iter().rev() {
+                self.collapsed.insert(self.rows[ix].id);
+                self.lift_selection(ix);
+            }
+        } else {
+            self.collapsed.clear();
+        }
+        self.relayout();
+        self.scroll_y = self.scroll_y.min(self.max_scroll());
+    }
+
+    /// The signal rows of the selection, with what selected groups hold.
+    /// All signal rows when nothing is selected.
+    pub fn selected_signals(&self) -> Vec<&Row> {
+        let any = self.rows.iter().any(|r| r.selected);
+        let mut hit = vec![!any; self.rows.len()];
+        if any {
+            for u in outline::units(&self.rows, |i| self.rows[i].selected) {
+                hit[u].fill(true);
+            }
+        }
+        self.rows
+            .iter()
+            .zip(hit)
+            .filter(|(r, hit)| *hit && !r.is_group())
+            .map(|(r, _)| r)
+            .collect()
     }
 
     // Time ---------------------------------------------------------------
@@ -555,11 +1010,9 @@ impl Document {
     /// Moves the cursor to the next or previous edge of the selected rows,
     /// or of all rows when none is selected.
     pub fn jump_edge(&mut self, forward: bool) {
-        let any_selected = self.rows.iter().any(|r| r.selected);
         let signals: Vec<Arc<dyn SignalData>> = self
-            .rows
-            .iter()
-            .filter(|r| r.selected || !any_selected)
+            .selected_signals()
+            .into_iter()
             .filter_map(|r| self.signal(r))
             .collect();
         let refs = signals.iter().map(|s| s.as_ref());
@@ -644,13 +1097,22 @@ impl Document {
             .iter()
             .map(|r| {
                 let mut entry = SignalEntry {
-                    path: r.path.clone(),
                     color: Some(r.color),
                     alias: r.alias.as_ref().map(|a| a.to_string()),
-                    height: (r.height > 1).then_some(r.height),
+                    depth: r.depth,
                     ..Default::default()
                 };
-                entry.set_format(&r.format);
+                match &r.kind {
+                    RowKind::Signal(s) => {
+                        entry.path = s.path.clone();
+                        entry.height = (s.height > 1).then_some(s.height);
+                        entry.set_format(&s.format);
+                    }
+                    RowKind::Group => {
+                        entry.group = Some(r.name.to_string());
+                        entry.collapsed = self.collapsed.contains(&r.id);
+                    }
+                }
                 entry
             })
             .collect();
@@ -667,17 +1129,33 @@ impl Document {
 
     pub fn apply_view(&mut self, view: &ViewFile, cx: &mut Context<Self>) {
         self.rows.clear();
+        self.collapsed.clear();
         for entry in &view.signals {
-            let format = entry.format(self.default_radix);
             let color = entry.color.unwrap_or(0);
             let alias = entry.alias.clone().map(SharedString::from);
-            let mut row = match self.wave.hierarchy.resolve_path(&entry.path) {
-                Some(var) => self.make_row(var, format, color, alias),
-                None => self.missing_row(entry.path.clone(), format, color, alias),
+            let mut row = if let Some(name) = &entry.group {
+                let row = self.group_row(name.clone().into(), color);
+                if entry.collapsed {
+                    self.collapsed.insert(row.id);
+                }
+                row
+            } else {
+                let format = entry.format(self.default_radix);
+                let mut row = match self.wave.hierarchy.resolve_path(&entry.path) {
+                    Some(var) => self.make_row(var, format, color, alias.clone()),
+                    None => self.missing_row(entry.path.clone(), format, color, alias.clone()),
+                };
+                if let Some(s) = row.as_signal_mut() {
+                    s.height = entry.height.unwrap_or(1).clamp(1, MAX_UNITS);
+                }
+                row
             };
-            row.height = entry.height.unwrap_or(1).clamp(1, MAX_UNITS);
+            row.alias = alias;
+            row.depth = entry.depth;
             self.rows.push(row);
         }
+        self.anchor = None;
+        self.lead = None;
         self.relayout();
         self.next_color = (self.rows.len() % 7) as u8;
         self.markers.clear();
@@ -702,21 +1180,23 @@ impl Document {
     }
 
     fn missing_row(&mut self, path: String, format: Format, color: u8, alias: Option<SharedString>) -> Row {
-        self.next_row += 1;
         let name = path.rsplit('.').next().unwrap_or(&path).to_string();
         Row {
-            id: RowId(self.next_row),
-            var: None,
-            signal: None,
-            path,
+            id: self.next_id(),
             name: name.into(),
-            encoding: Encoding::Bits(1),
-            enum_map: None,
-            format,
-            color,
             alias,
-            height: 1,
+            color,
+            depth: 0,
             selected: false,
+            kind: RowKind::Signal(SignalRow {
+                var: None,
+                signal: None,
+                path,
+                encoding: Encoding::Bits(1),
+                enum_map: None,
+                format,
+                height: 1,
+            }),
         }
     }
 
@@ -820,8 +1300,15 @@ impl Document {
         self.markers = s.markers;
         self.baseline = s.baseline;
         self.next_color = s.next_color;
+        // Nothing selected may hide in a folded group. Inner groups go
+        // first, so a selection lifts to the outermost one.
+        for ix in (0..self.rows.len()).rev() {
+            if self.is_folded(ix) {
+                self.lift_selection(ix);
+            }
+        }
         let first = self.rows.iter().position(|r| r.selected);
-        self.anchor = first;
+        self.anchor = first.map(|ix| self.rows[ix].id);
         self.lead = None;
         self.scroll_y = self.scroll_y.min(self.max_scroll());
         // Show what came back or changed: the edited rows are the selected ones.
@@ -836,12 +1323,18 @@ impl Document {
     fn resolve_rows(&mut self, rows: Vec<Row>) -> Vec<Row> {
         rows.into_iter()
             .map(|r| {
-                let mut row = match self.wave.hierarchy.resolve_path(&r.path) {
-                    Some(var) => self.make_row(var, r.format, r.color, r.alias.clone()),
-                    None => self.missing_row(r.path.clone(), r.format, r.color, r.alias.clone()),
+                let RowKind::Signal(s) = &r.kind else {
+                    return r;
                 };
+                let mut row = match self.wave.hierarchy.resolve_path(&s.path) {
+                    Some(var) => self.make_row(var, s.format, r.color, r.alias.clone()),
+                    None => self.missing_row(s.path.clone(), s.format, r.color, r.alias.clone()),
+                };
+                if let Some(new) = row.as_signal_mut() {
+                    new.height = s.height;
+                }
                 row.id = r.id;
-                row.height = r.height;
+                row.depth = r.depth;
                 row.selected = r.selected;
                 row
             })
@@ -859,7 +1352,7 @@ fn span_of(wave: &Waveform) -> Span {
 #[cfg(test)]
 mod tests {
     // Not `super::*` together with a gpui glob: that would shadow `#[test]`.
-    use super::{Document, SelectMode};
+    use super::{Document, SelectMode, Slot};
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use std::path::Path;
     use std::sync::Arc;
@@ -945,7 +1438,7 @@ mod tests {
             d.add_vars(&vars[..3], None, cx);
             d.select_row(1, SelectMode::Replace);
             let id = d.rows[1].id;
-            d.edit_rows(id, |r| r.height = 4);
+            d.edit_signals(id, |s| s.height = 4);
             assert_eq!(d.layout().total(), 6);
             assert_eq!(d.layout().lines()[2].top, 5);
             assert!(d.undo(cx));
@@ -956,8 +1449,186 @@ mod tests {
             assert_eq!(view.signals[1].height, Some(4));
             assert_eq!(view.signals[0].height, None);
             d.apply_view(&view, cx);
-            assert_eq!(d.rows[1].height, 4);
+            assert_eq!(d.rows[1].units(), 4);
             assert_eq!(d.layout().total(), 6);
+        });
+    }
+
+    /// The rows as names indented by depth, groups in brackets.
+    fn outline(d: &Document) -> Vec<String> {
+        d.rows
+            .iter()
+            .map(|r| {
+                let name = if r.is_group() {
+                    format!("[{}]", r.name)
+                } else {
+                    r.name.to_string()
+                };
+                format!("{}{name}", "  ".repeat(r.depth as usize))
+            })
+            .collect()
+    }
+
+    fn select(d: &mut Document, rows: &[usize]) {
+        d.select_row(rows[0], SelectMode::Replace);
+        for &ix in &rows[1..] {
+            d.select_row(ix, SelectMode::Toggle);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn group_and_ungroup(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..4], None, cx);
+            let flat = outline(d);
+            let (b, c) = (flat[1].clone(), flat[2].clone());
+            select(d, &[1, 2]);
+            let id = d.group_selected().unwrap();
+            assert_eq!(
+                outline(d)[1..4],
+                ["[Group 1]".to_string(), format!("  {b}"), format!("  {c}")]
+            );
+            assert_eq!(d.signal_count(1), 2);
+            // Only the new group is selected, ready to rename.
+            assert!(d.rows[1].selected && !d.rows[2].selected);
+            d.rename_group(id, "bus".into());
+            assert_eq!(d.rows[1].name.as_ref(), "bus");
+
+            assert!(d.undo(cx));
+            assert!(d.undo(cx));
+            assert_eq!(outline(d), flat);
+            assert!(d.redo(cx));
+            d.ungroup_selected();
+            assert_eq!(outline(d), flat);
+            assert!(d.rows[1].selected && d.rows[2].selected);
+            assert!(d.undo(cx));
+            assert_eq!(d.rows.len(), 5);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn removing_a_group_takes_its_rows(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..4], None, cx);
+            select(d, &[1, 2]);
+            d.group_selected();
+            d.remove_selected();
+            assert_eq!(d.rows.len(), 2);
+            assert!(d.rows.iter().all(|r| !r.is_group()));
+            // The selection stays where the group was.
+            assert!(d.rows[1].selected);
+            assert!(d.undo(cx));
+            let group = d.rows[1].id;
+            d.remove_row(group);
+            assert_eq!(d.rows.len(), 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn moving_steps_in_and_out_of_groups(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..3], None, cx);
+            let names = outline(d);
+            let (a, b, x) = (&names[0], &names[1], &names[2]);
+            select(d, &[0, 1]);
+            d.group_selected();
+            select(d, &[3]);
+            let steps = [
+                vec!["[Group 1]".into(), format!("  {a}"), format!("  {b}"), format!("  {x}")],
+                vec!["[Group 1]".into(), format!("  {a}"), format!("  {x}"), format!("  {b}")],
+                vec!["[Group 1]".into(), format!("  {x}"), format!("  {a}"), format!("  {b}")],
+                vec![x.clone(), "[Group 1]".into(), format!("  {a}"), format!("  {b}")],
+            ];
+            for step in &steps {
+                d.move_selected(true);
+                assert_eq!(&outline(d), step);
+            }
+            // At the top it stays.
+            d.move_selected(true);
+            assert_eq!(outline(d), steps[3]);
+            for step in steps[..3].iter().rev() {
+                d.move_selected(false);
+                assert_eq!(&outline(d), step);
+            }
+            // A folded group is passed over in one step.
+            let group = d.rows[0].id;
+            select(d, &[3]);
+            d.move_selected(false);
+            d.set_collapsed(group, true);
+            select(d, &[4]);
+            d.move_selected(true);
+            assert_eq!(outline(d)[0], x.clone());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_group_does_not_drop_into_itself(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..3], None, cx);
+            select(d, &[0, 1]);
+            let group = d.group_selected().unwrap();
+            let before = outline(d);
+            d.move_rows(&[group], Slot { at: 2, depth: 1 });
+            assert_eq!(outline(d), before);
+            // Dropping its last row below the group takes it out.
+            let last = d.rows[2].id;
+            d.move_rows(&[last], Slot { at: 4, depth: 0 });
+            assert_eq!(d.rows[3].id, last);
+            assert_eq!(d.rows[3].depth, 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn folding_hides_rows_but_is_not_undone(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..3], None, cx);
+            select(d, &[1, 2]);
+            let group = d.group_selected().unwrap();
+            d.select_row(2, SelectMode::Replace);
+            d.set_collapsed(group, true);
+            assert_eq!(d.layout().lines().len(), 2);
+            // The hidden selection moved to the group.
+            assert!(d.rows[1].selected && !d.rows[2].selected);
+            // Undo skips the fold and takes back the grouping.
+            assert!(d.undo(cx));
+            assert!(d.rows.iter().all(|r| !r.is_group()));
+            assert!(d.redo(cx));
+            assert!(d.is_collapsed(group));
+            assert_eq!(d.layout().lines().len(), 2);
+            d.set_all_collapsed(false);
+            assert_eq!(d.layout().lines().len(), 4);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn groups_survive_views_and_reloads(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..4], None, cx);
+            select(d, &[1, 2]);
+            let group = d.group_selected().unwrap();
+            d.set_collapsed(group, true);
+            let before = outline(d);
+
+            let view = d.to_view_file();
+            assert_eq!(view.signals[1].group.as_deref(), Some("Group 1"));
+            assert!(view.signals[1].collapsed);
+            assert_eq!(view.signals[2].depth, 1);
+            let text = view.to_toml().unwrap();
+            let view = weft_core::view_file::ViewFile::from_toml(&text).unwrap();
+            d.apply_view(&view, cx);
+            assert_eq!(outline(d), before);
+            assert!(d.is_folded(1));
+
+            d.replace_wave(load(), cx);
+            assert_eq!(outline(d), before);
+            assert!(d.is_folded(1));
+            assert_eq!(d.layout().lines().len(), 3);
         });
     }
 
@@ -975,9 +1646,10 @@ mod tests {
             // Rows from before the reload point into the new load.
             let wave = d.wave.clone();
             for r in &d.rows {
-                let var = r.var.expect("resolved");
-                assert_eq!(wave.hierarchy.var_path(var), r.path);
-                assert_eq!(r.signal, Some(wave.hierarchy.var(var).signal));
+                let s = r.as_signal().unwrap();
+                let var = s.var.expect("resolved");
+                assert_eq!(wave.hierarchy.var_path(var), s.path);
+                assert_eq!(s.signal, Some(wave.hierarchy.var(var).signal));
             }
         });
     }
