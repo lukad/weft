@@ -118,7 +118,7 @@ impl Paths {
     /// Where the automatic view for a waveform file is kept.
     pub fn auto_view(&self, waveform: &Path) -> PathBuf {
         use std::hash::{Hash, Hasher};
-        let canonical = waveform.canonicalize().unwrap_or_else(|_| waveform.to_path_buf());
+        let canonical = dunce::canonicalize(waveform).unwrap_or_else(|_| waveform.to_path_buf());
         let mut h = std::collections::hash_map::DefaultHasher::new();
         canonical.hash(&mut h);
         let stem = canonical.file_stem().and_then(|s| s.to_str()).unwrap_or("wave");
@@ -212,7 +212,7 @@ impl Store {
     /// Moves `path` to the front of the recent list.
     pub fn add_recent(cx: &mut App, path: &Path) {
         let limit = Self::settings(cx).recent_limit.max(1);
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         Self::update_state(cx, |s| {
             s.recent.retain(|p| p != &path);
             s.recent.insert(0, path.clone());
@@ -293,7 +293,8 @@ mod tests {
         };
         let a = p.auto_view(Path::new("/nonexistent/sim/out.vcd"));
         assert_eq!(a, p.auto_view(Path::new("/nonexistent/sim/out.vcd")));
-        assert!(a.to_string_lossy().starts_with("/v/out-"));
+        assert_eq!(a.parent(), Some(Path::new("/v")));
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("out-"));
         assert_ne!(a, p.auto_view(Path::new("/nonexistent/other/out.vcd")));
     }
 }

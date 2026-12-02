@@ -122,7 +122,7 @@ impl ViewFile {
     /// Stores `waveform` relative to `view_path`'s directory when it is below it.
     pub fn set_waveform(&mut self, waveform: &Path, view_path: &Path) {
         // Compare real paths, so `/tmp` and `/private/tmp` count as one place.
-        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let real = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let wave = real(waveform);
         let rel = view_path.parent().and_then(|dir| relative_path(&wave, &real(dir)));
         self.waveform = Some(rel.unwrap_or(wave));
@@ -135,14 +135,15 @@ impl ViewFile {
             Some(wf.clone())
         } else {
             let joined = view_path.parent().unwrap_or(Path::new(".")).join(wf);
-            Some(joined.canonicalize().unwrap_or(joined))
+            Some(dunce::canonicalize(&joined).unwrap_or(joined))
         }
     }
 }
 
 /// `target` relative to the directory `base`, when it is at most two levels
 /// up. Further away, a view is more likely to move without its waveform, so
-/// the absolute path is kept.
+/// the absolute path is kept. The result always uses `/`, which Windows reads
+/// too, so a view saved on one system opens on the others.
 fn relative_path(target: &Path, base: &Path) -> Option<PathBuf> {
     use std::path::Component;
     if !target.is_absolute() || !base.is_absolute() {
@@ -152,15 +153,16 @@ fn relative_path(target: &Path, base: &Path) -> Option<PathBuf> {
     let b: Vec<Component> = base.components().collect();
     let common = t.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let up = b.len() - common;
-    if up > 2 || common <= 1 {
+    // Sharing only the root (or the drive) is too far apart.
+    let shares_a_dir = t[..common].iter().any(|c| matches!(c, Component::Normal(_)));
+    if up > 2 || !shares_a_dir {
         return None;
     }
-    let mut rel = PathBuf::new();
-    for _ in 0..up {
-        rel.push("..");
+    let mut parts = vec![".."; up];
+    for c in &t[common..] {
+        parts.push(c.as_os_str().to_str()?);
     }
-    rel.extend(&t[common..]);
-    Some(rel)
+    Some(PathBuf::from(parts.join("/")))
 }
 
 /// Writes `bytes` to a temp file next to `path`, then renames it over `path`.
@@ -230,24 +232,34 @@ mod tests {
         assert!(ViewFile::from_toml("version = 99").is_err());
     }
 
+    /// An absolute path on every platform. Windows needs a drive for that.
+    fn abs(p: &str) -> PathBuf {
+        PathBuf::from(if cfg!(windows) { format!("C:{p}") } else { p.to_string() })
+    }
+
     #[test]
     fn relative_waveform_paths() {
         let mut v = ViewFile::new();
-        v.set_waveform(Path::new("/proj/sim/out.vcd"), Path::new("/proj/views/a.weft"));
+        v.set_waveform(&abs("/proj/sim/out.vcd"), &abs("/proj/views/a.weft"));
         assert_eq!(v.waveform, Some(PathBuf::from("../sim/out.vcd")));
         assert_eq!(
-            v.waveform_path(Path::new("/proj/views/a.weft")),
-            Some(PathBuf::from("/proj/views/../sim/out.vcd"))
+            v.waveform_path(&abs("/proj/views/a.weft")),
+            Some(abs("/proj/views/../sim/out.vcd"))
         );
-        v.set_waveform(Path::new("/a/b/c/d/out.vcd"), Path::new("/a/x/y/z/v.weft"));
-        assert_eq!(v.waveform, Some(PathBuf::from("/a/b/c/d/out.vcd")));
-        v.set_waveform(Path::new("/proj/out.vcd"), Path::new("/other/v.weft"));
-        assert_eq!(v.waveform, Some(PathBuf::from("/proj/out.vcd")));
-        v.set_waveform(Path::new("/proj/sim/out.vcd"), Path::new("/proj/a.weft"));
+        v.set_waveform(&abs("/a/b/c/d/out.vcd"), &abs("/a/x/y/z/v.weft"));
+        assert_eq!(v.waveform, Some(abs("/a/b/c/d/out.vcd")));
+        v.set_waveform(&abs("/proj/out.vcd"), &abs("/other/v.weft"));
+        assert_eq!(v.waveform, Some(abs("/proj/out.vcd")));
+        v.set_waveform(&abs("/proj/sim/out.vcd"), &abs("/proj/a.weft"));
         assert_eq!(v.waveform, Some(PathBuf::from("sim/out.vcd")));
-        assert_eq!(
-            v.waveform_path(Path::new("/proj/a.weft")),
-            Some(PathBuf::from("/proj/sim/out.vcd"))
-        );
+        assert_eq!(v.waveform_path(&abs("/proj/a.weft")), Some(abs("/proj/sim/out.vcd")));
+    }
+
+    #[test]
+    fn relative_paths_use_forward_slashes() {
+        let mut v = ViewFile::new();
+        v.set_waveform(&abs("/proj/sim/deep/out.vcd"), &abs("/proj/views/a.weft"));
+        let text = v.to_toml().unwrap();
+        assert!(text.contains("\"../sim/deep/out.vcd\""), "{text}");
     }
 }

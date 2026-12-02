@@ -8052,6 +8052,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs 7.0.0",
+ "dunce",
  "env_logger",
  "futures",
  "gpui-kit",
@@ -8069,6 +8070,7 @@ name = "weft-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dunce",
  "nucleo-matcher",
  "serde",
  "thiserror 2.0.21",
