@@ -57,6 +57,19 @@ pub struct OpenPath {
     pub path: PathBuf,
 }
 
+/// A shortcut on the main modifier: cmd on macOS, ctrl elsewhere. gpui's
+/// `secondary-` does the same but needs an OS that `KeyBinding::new` lacks.
+macro_rules! primary {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $keys)
+        } else {
+            concat!("ctrl-", $keys)
+        }
+    };
+}
+pub(crate) use primary;
+
 pub const WORKSPACE_CONTEXT: &str = "Workspace";
 pub const WAVES_CONTEXT: &str = "WaveView";
 pub const HIERARCHY_CONTEXT: &str = "Hierarchy";
@@ -67,23 +80,23 @@ pub fn bind_keys(cx: &mut App) {
     let tree = Some(HIERARCHY_CONTEXT);
     let workspace = Some(WORKSPACE_CONTEXT);
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-o", Open, None),
-        KeyBinding::new("cmd-r", Reload, None),
-        KeyBinding::new("cmd-s", SaveView, None),
-        KeyBinding::new("cmd-shift-s", SaveViewAs, None),
-        KeyBinding::new("cmd-w", CloseFile, None),
-        KeyBinding::new("cmd-w", CloseWindow, Some(PREFERENCES_CONTEXT)),
-        KeyBinding::new("cmd-,", OpenPreferences, None),
+        KeyBinding::new(primary!("q"), Quit, None),
+        KeyBinding::new(primary!("o"), Open, None),
+        KeyBinding::new(primary!("r"), Reload, None),
+        KeyBinding::new(primary!("s"), SaveView, None),
+        KeyBinding::new(primary!("shift-s"), SaveViewAs, None),
+        KeyBinding::new(primary!("w"), CloseFile, None),
+        KeyBinding::new(primary!("w"), CloseWindow, Some(PREFERENCES_CONTEXT)),
+        KeyBinding::new(primary!(","), OpenPreferences, None),
         // Bound in the main window's context, not globally: a binding with
         // no context counts as the deepest one and would win over a text
         // field's own undo.
-        KeyBinding::new("cmd-z", Undo, workspace),
-        KeyBinding::new("cmd-shift-z", Redo, workspace),
-        KeyBinding::new("cmd-f", FocusSearch, None),
-        KeyBinding::new("cmd-=", ZoomIn, None),
-        KeyBinding::new("cmd--", ZoomOut, None),
-        KeyBinding::new("cmd-0", ZoomFit, None),
+        KeyBinding::new(primary!("z"), Undo, workspace),
+        KeyBinding::new(primary!("shift-z"), Redo, workspace),
+        KeyBinding::new(primary!("f"), FocusSearch, None),
+        KeyBinding::new(primary!("="), ZoomIn, None),
+        KeyBinding::new(primary!("-"), ZoomOut, None),
+        KeyBinding::new(primary!("0"), ZoomFit, None),
         KeyBinding::new("=", ZoomIn, waves),
         KeyBinding::new("+", ZoomIn, waves),
         KeyBinding::new("-", ZoomOut, waves),
@@ -98,7 +111,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("]", NextMarker, waves),
         KeyBinding::new("backspace", RemoveSelected, waves),
         KeyBinding::new("delete", RemoveSelected, waves),
-        KeyBinding::new("cmd-a", SelectAllRows, waves),
+        KeyBinding::new(primary!("a"), SelectAllRows, waves),
         KeyBinding::new("up", SelectPrevRow, waves),
         KeyBinding::new("down", SelectNextRow, waves),
         KeyBinding::new("shift-up", ExtendPrevRow, waves),
@@ -114,4 +127,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", TreeCollapse, tree),
         KeyBinding::new("escape", FocusWaves, tree),
     ]);
+    if cfg!(not(target_os = "macos")) {
+        // The usual second redo key on Windows and Linux.
+        cx.bind_keys([KeyBinding::new("ctrl-y", Redo, workspace)]);
+    }
 }

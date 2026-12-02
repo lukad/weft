@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --package xtask --"
+
+# A static C runtime, so weft.exe needs no Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

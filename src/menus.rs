@@ -1,12 +1,46 @@
-//! The native menu bar.
+//! The menus: the system menu bar on macOS, and the same menus in the
+//! window's title bar on Windows and Linux, which have no global one.
 
-use gpui_kit::{App, Menu, MenuItem, SystemMenuType};
+use gpui_kit::component::GlobalState;
+use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::{App, Entity, Global, Menu, MenuItem, SystemMenuType, WeakEntity};
 
 use crate::actions::*;
 use crate::settings::Store;
 use crate::workspace::file_name;
 
+/// Whether the menus live in the window rather than the system menu bar.
+pub const IN_WINDOW: bool = cfg!(not(target_os = "macos"));
+
+/// The in-window menu bar, so `set` can refresh it.
+struct MenuBar(WeakEntity<AppMenuBar>);
+
+impl Global for MenuBar {}
+
+/// Creates the in-window menu bar on platforms that need one.
+pub fn menu_bar(cx: &mut App) -> Option<Entity<AppMenuBar>> {
+    if !IN_WINDOW {
+        return None;
+    }
+    let bar = AppMenuBar::new(cx);
+    cx.set_global(MenuBar(bar.downgrade()));
+    Some(bar)
+}
+
+/// Sets the menus, or refreshes them after the recent files changed.
 pub fn set(cx: &mut App) {
+    let menus = menus(cx);
+    if IN_WINDOW {
+        GlobalState::global_mut(cx).set_app_menus(menus.into_iter().map(Menu::owned).collect());
+        if let Some(bar) = cx.try_global::<MenuBar>().and_then(|b| b.0.upgrade()) {
+            bar.update(cx, |bar, cx| bar.reload(cx));
+        }
+    } else {
+        cx.set_menus(menus);
+    }
+}
+
+fn menus(cx: &App) -> Vec<Menu> {
     let recent: Vec<MenuItem> = Store::global(cx)
         .state
         .recent
@@ -19,25 +53,38 @@ pub fn set(cx: &mut App) {
     }
     recent_items.push(MenuItem::action("Clear Menu", ClearRecent));
 
-    cx.set_menus(vec![
-        Menu::new("Weft").items([
+    let mut file = vec![
+        MenuItem::action("Open...", Open),
+        MenuItem::submenu(Menu::new("Open Recent").items(recent_items)),
+        MenuItem::separator(),
+        MenuItem::action("Reload", Reload),
+        MenuItem::separator(),
+        MenuItem::action("Save View", SaveView),
+        MenuItem::action("Save View As...", SaveViewAs),
+        MenuItem::separator(),
+        MenuItem::action("Close", CloseFile),
+    ];
+    let mut menus = Vec::new();
+    if IN_WINDOW {
+        // Without an app menu, settings and quitting go to the end of File.
+        let quit = if cfg!(windows) { "Exit" } else { "Quit" };
+        file.extend([
+            MenuItem::separator(),
+            MenuItem::action("Settings...", OpenPreferences),
+            MenuItem::separator(),
+            MenuItem::action(quit, Quit),
+        ]);
+    } else {
+        menus.push(Menu::new("Weft").items([
             MenuItem::action("Settings...", OpenPreferences),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("Quit Weft", Quit),
-        ]),
-        Menu::new("File").items([
-            MenuItem::action("Open...", Open),
-            MenuItem::submenu(Menu::new("Open Recent").items(recent_items)),
-            MenuItem::separator(),
-            MenuItem::action("Reload", Reload),
-            MenuItem::separator(),
-            MenuItem::action("Save View", SaveView),
-            MenuItem::action("Save View As...", SaveViewAs),
-            MenuItem::separator(),
-            MenuItem::action("Close", CloseFile),
-        ]),
+        ]));
+    }
+    menus.extend([
+        Menu::new("File").items(file),
         Menu::new("Edit").items([MenuItem::action("Undo", Undo), MenuItem::action("Redo", Redo)]),
         Menu::new("View").items([
             MenuItem::action("Zoom In", ZoomIn),
@@ -71,6 +118,9 @@ pub fn set(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Remove Selected Rows", RemoveSelected),
         ]),
-        Menu::new("Window").items([]),
     ]);
+    if !IN_WINDOW {
+        menus.push(Menu::new("Window").items([]));
+    }
+    menus
 }

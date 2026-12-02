@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     ActiveTheme as _, IconName, ResizablePanelEvent, ResizableState, Sizable as _, StyledExt as _, TitleBar,
@@ -71,6 +72,8 @@ pub struct Workspace {
     split: Entity<ResizableState>,
     watcher: Option<FileWatcher>,
     markers_open: bool,
+    /// The menus on Windows and Linux, shown in the title bar.
+    menu_bar: Option<Entity<AppMenuBar>>,
     /// The settings last applied, to tell what a store change touched.
     applied: Settings,
     /// The open file as it was when its last load started.
@@ -113,6 +116,7 @@ impl Workspace {
             split,
             watcher: None,
             markers_open: false,
+            menu_bar: menus::menu_bar(cx),
             applied: Store::settings(cx).clone(),
             loaded_stamp: None,
             reload_pending: false,
@@ -543,6 +547,9 @@ impl Workspace {
                                 .text_color(theme.foreground)
                                 .child("Weft"),
                         )
+                        .when_some(self.menu_bar.clone(), |this, bar| {
+                            this.child(div().h_full().flex_shrink_0().child(bar))
+                        })
                         .when(!title.is_empty(), |this| {
                             this.child(div().text_sm().text_color(theme.muted_foreground).child(title))
                         }),
@@ -627,7 +634,7 @@ impl Workspace {
                             .label("Open Waveform...")
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(Open), cx)),
                     )
-                    .child(Kbd::new(Keystroke::parse("cmd-o").unwrap())),
+                    .child(Kbd::new(Keystroke::parse(primary!("o")).unwrap())),
             )
             .when(!recent.is_empty(), |this| {
                 this.child(

@@ -1,5 +1,8 @@
 //! Weft, a fast and friendly waveform viewer.
 
+// No console window next to the app in Windows release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 // The `Action` derive refers to `gpui::...` paths.
 extern crate gpui_kit as gpui;
 
