@@ -408,7 +408,7 @@ fn paint_group(c: &Ctx, row: &RowPaint, group: &GroupLane, y: f32, window: &mut 
     }
     let (top, bottom) = padded(c, y, row.height);
     let columns = c.width.ceil().max(0.0) as usize + 1;
-    let marks = activity(c, &group.members, columns);
+    let marks = activity(&c.f.viewport, c.f.span, visible_times(c), &group.members, columns);
     // Runs of three or more marked columns read as one dense band.
     let mut i = 0;
     while i < columns {
@@ -435,11 +435,15 @@ fn paint_group(c: &Ctx, row: &RowPaint, group: &GroupLane, y: f32, window: &mut 
 /// 0 quiet, 1 a change, 2 changes crowding together. Signals skip the
 /// columns whose look is already settled, so a lane full of activity costs
 /// about as much as one signal rather than all of them.
-fn activity(c: &Ctx, members: &[Arc<dyn SignalData>], columns: usize) -> Vec<u8> {
-    let vp = &c.f.viewport;
-    let (t0, t1) = visible_times(c);
+fn activity(
+    vp: &Viewport,
+    span: Span,
+    (t0, t1): (Time, Time),
+    members: &[Arc<dyn SignalData>],
+    columns: usize,
+) -> Vec<u8> {
     // The first value of a trace is where it starts, not a change.
-    let earliest = t0.max(c.f.span.start + 1);
+    let earliest = t0.max(span.start + 1);
     let crowd = vp.ticks_per_px * 1.5;
     let column_of = |t: Time| vp.x_of(t as f64).floor().max(0.0) as usize;
     let mut cols = Columns::new(columns);
@@ -458,7 +462,10 @@ fn activity(c: &Ctx, members: &[Arc<dyn SignalData>], columns: usize) -> Vec<u8>
             }
             k = i;
             let at = signal.time_at(i);
-            let ci = column_of(at);
+            // Rounding can put a change on a column's left edge into the
+            // column before. It was searched from `col`, so it belongs to
+            // `col` or later, and the walk has to move on from there.
+            let ci = column_of(at).max(col);
             if ci >= columns {
                 break;
             }
@@ -469,7 +476,7 @@ fn activity(c: &Ctx, members: &[Arc<dyn SignalData>], columns: usize) -> Vec<u8>
             let next = (i + 1 < n).then(|| signal.time_at(i + 1));
             match next.filter(|&t| ((t - at) as f64) < crowd) {
                 Some(t) => {
-                    let last = column_of(t).min(columns - 1);
+                    let last = column_of(t).clamp(ci, columns - 1);
                     for j in ci..=last {
                         cols.mark(j, 2);
                     }
@@ -1595,12 +1602,65 @@ fn paint_scrollbar(c: &Ctx, axis: ScrollAxis, bar: Bar, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     // Not `super::*` together with a gpui glob: that would shadow `#[test]`.
-    use super::{CHIP_GAP, Chip, Columns, Hang, place_flag};
+    use super::{CHIP_GAP, Chip, Columns, Hang, activity, place_flag};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use weft_core::model::Time;
+    use weft_core::{SignalData, Span, Value, Viewport};
 
     const LANE: (f32, f32) = (0.0, 500.0);
 
     fn chip(x: f32, w: f32) -> Chip {
         Chip { x, w, hang: Hang::Free }
+    }
+
+    /// Changes at the given times.
+    struct Changes(Vec<Time>);
+
+    impl SignalData for Changes {
+        fn change_count(&self) -> usize {
+            self.0.len()
+        }
+        fn time_at(&self, k: usize) -> Time {
+            self.0[k]
+        }
+        fn value(&self, _k: usize) -> Value<'_> {
+            Value::Event
+        }
+    }
+
+    #[test]
+    fn activity_moves_past_columns_that_round_down() {
+        // 30 * 153.3 rounds to 4599, and 4599 / 153.3 to just under 30, so
+        // a change at 4599 maps back into column 29. That once stalled the
+        // walk on column 30 for good.
+        let vp = Viewport {
+            start: 0.0,
+            ticks_per_px: 153.3,
+        };
+        let end = 20_000;
+        let span = Span { start: 0, end };
+        let columns = (end as f64 / vp.ticks_per_px).ceil() as usize + 1;
+        let every_tick: Arc<dyn SignalData> = Arc::new(Changes((0..=end).collect()));
+        let sparse: Arc<dyn SignalData> = Arc::new(Changes((0..=end).step_by(1000).collect()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let crowded = activity(&vp, span, (0, end), &[every_tick], columns);
+            let apart = activity(&vp, span, (0, end), &[sparse.clone(), sparse], columns);
+            tx.send((crowded, apart)).ok();
+        });
+        let (crowded, apart) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("activity never finished");
+        assert!(crowded[..columns - 1].iter().all(|&m| m == 2), "{crowded:?}");
+        // The first change is where the trace starts, not a change.
+        let expected: Vec<usize> = (1000..=end)
+            .step_by(1000)
+            .map(|t| (t as f64 / 153.3) as usize)
+            .collect();
+        let marked: Vec<usize> = (0..columns).filter(|&i| apart[i] != 0).collect();
+        assert_eq!(marked, expected);
+        assert!(expected.iter().all(|&i| apart[i] == 1));
     }
 
     #[test]
