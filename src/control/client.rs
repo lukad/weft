@@ -47,7 +47,12 @@ impl Connection {
         } else {
             COMMAND_TIMEOUT
         };
-        self.stream.set_recv_timeout(Some(timeout))?;
+        // Named pipes on Windows have no timeouts. There a window that stops
+        // answering keeps the command waiting.
+        match self.stream.set_recv_timeout(Some(timeout)) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+            other => other?,
+        }
         let id = self.next_id;
         self.next_id += 1;
         let request = Request { id: Some(id), command };
