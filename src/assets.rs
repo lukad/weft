@@ -29,7 +29,9 @@ gpui_kit::assets::icon_assets!(
         Clock,
         Crosshair,
         Ruler,
-        MoveHorizontal
+        MoveHorizontal,
+        Palette,
+        FolderOpen
     ]
 );
 

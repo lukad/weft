@@ -17,7 +17,32 @@ pub enum ThemePreference {
     Dark,
 }
 
-/// Settings the user can edit, by hand in `settings.toml` or in Preferences.
+impl ThemePreference {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Match System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    /// The name used in `settings.toml`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == key)
+    }
+}
+
+/// Settings the user can edit, by hand in `settings.toml` or in the Settings window.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -179,6 +204,11 @@ impl Store {
         });
     }
 
+    /// Remembers the sidebar width in memory, like the window frame.
+    pub fn remember_sidebar(cx: &mut App, width: f32) {
+        cx.global_mut::<Self>().state.sidebar_width = Some(width.round());
+    }
+
     /// Moves `path` to the front of the recent list.
     pub fn add_recent(cx: &mut App, path: &Path) {
         let limit = Self::settings(cx).recent_limit.max(1);
@@ -189,6 +219,11 @@ impl Store {
             s.recent.truncate(limit);
         });
         cx.add_recent_document(&path);
+    }
+
+    /// Drops a recent file that no longer exists.
+    pub fn forget_recent(cx: &mut App, path: &Path) {
+        Self::update_state(cx, |s| s.recent.retain(|p| p != path));
     }
 
     pub fn snapshot_dir(cx: &App) -> Option<PathBuf> {
@@ -224,6 +259,19 @@ mod tests {
         assert_eq!(s.row_height, 30.0);
         assert!(s.auto_reload);
         assert_eq!(s.default_radix, Radix::Hex);
+    }
+
+    #[test]
+    fn theme_keys_match_the_file_format() {
+        for t in ThemePreference::ALL {
+            let text = toml::to_string(&Settings {
+                theme: t,
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(text.contains(&format!("theme = \"{}\"", t.key())));
+            assert_eq!(ThemePreference::from_key(t.key()), Some(t));
+        }
     }
 
     #[test]

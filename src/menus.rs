@@ -21,7 +21,7 @@ pub fn set(cx: &mut App) {
 
     cx.set_menus(vec![
         Menu::new("Weft").items([
-            MenuItem::action("Preferences...", OpenPreferences),
+            MenuItem::action("Settings...", OpenPreferences),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),

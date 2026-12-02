@@ -43,6 +43,7 @@ actions!(
         MoveRowsUp,
         MoveRowsDown,
         ShowMarkers,
+        CloseWindow,
     ]
 );
 
@@ -55,6 +56,7 @@ pub struct OpenPath {
 
 pub const WAVES_CONTEXT: &str = "WaveView";
 pub const HIERARCHY_CONTEXT: &str = "Hierarchy";
+pub const PREFERENCES_CONTEXT: &str = "Preferences";
 
 pub fn bind_keys(cx: &mut App) {
     let waves = Some(WAVES_CONTEXT);
@@ -66,6 +68,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-s", SaveView, None),
         KeyBinding::new("cmd-shift-s", SaveViewAs, None),
         KeyBinding::new("cmd-w", CloseFile, None),
+        KeyBinding::new("cmd-w", CloseWindow, Some(PREFERENCES_CONTEXT)),
         KeyBinding::new("cmd-,", OpenPreferences, None),
         KeyBinding::new("cmd-f", FocusSearch, None),
         KeyBinding::new("cmd-=", ZoomIn, None),

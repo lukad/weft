@@ -9,8 +9,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, ResizableState, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex,
-    h_resizable, resizable_panel, v_flex,
+    ActiveTheme as _, IconName, ResizablePanelEvent, ResizableState, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _, h_flex, h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -19,12 +19,12 @@ use weft_core::{OpenOptions, Progress, Waveform};
 
 use crate::actions::*;
 use crate::document::{Document, DocumentEvent};
-use crate::settings::{Store, ThemePreference};
+use crate::settings::{Settings, Store, ThemePreference};
 use crate::ui::hierarchy::HierarchyPanel;
 use crate::ui::markers::markers_button;
 use crate::ui::wave_view::WaveView;
 use crate::watch::FileWatcher;
-use crate::{menus, preferences, theme};
+use crate::{menus, theme};
 
 type Icon = gpui_kit::assets::IconName;
 
@@ -51,6 +51,8 @@ pub struct Workspace {
     split: Entity<ResizableState>,
     watcher: Option<FileWatcher>,
     markers_open: bool,
+    /// The settings last applied, to tell what a store change touched.
+    applied: Settings,
     _doc_subscriptions: Vec<Subscription>,
     _ticker: Option<Task<()>>,
 }
@@ -69,18 +71,61 @@ impl Workspace {
             Store::remember_window(cx, window.window_bounds().get_bounds());
         })
         .detach();
+        cx.observe_global_in::<Store>(window, |this, window, cx| this.settings_changed(window, cx))
+            .detach();
+        let split = cx.new(|_| ResizableState::default());
+        cx.subscribe(&split, |_, split, _: &ResizablePanelEvent, cx| {
+            if let Some(width) = split.read(cx).sizes().first().copied() {
+                Store::remember_sidebar(cx, width.as_f32());
+            }
+        })
+        .detach();
         Self {
             focus: cx.focus_handle(),
             doc: None,
             hierarchy: None,
             waves: None,
             loading: None,
-            split: cx.new(|_| ResizableState::default()),
+            split,
             watcher: None,
             markers_open: false,
+            applied: Store::settings(cx).clone(),
             _doc_subscriptions: Vec::new(),
             _ticker: None,
         }
+    }
+
+    /// Applies whatever changed in the settings, from the Settings window or the
+    /// theme toggle.
+    fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Store::settings(cx).clone();
+        if now == self.applied {
+            return;
+        }
+        let old = std::mem::replace(&mut self.applied, now.clone());
+        if old.theme != now.theme {
+            theme::apply(now.theme, window, cx);
+            cx.refresh_windows();
+        }
+        if old.default_radix != now.default_radix {
+            self.with_doc(cx, |d| d.default_radix = now.default_radix);
+        }
+        if old.auto_reload != now.auto_reload {
+            let path = self.doc.as_ref().map(|d| d.read(cx).path.clone());
+            match path {
+                Some(path) if now.auto_reload => self.watch(&path, window, cx),
+                _ => self.watcher = None,
+            }
+        }
+        if old.recent_limit != now.recent_limit {
+            let limit = now.recent_limit.max(1);
+            Store::update_state(cx, |s| s.recent.truncate(limit));
+            menus::set(cx);
+        }
+        if let Some(waves) = &self.waves {
+            waves.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
     }
 
     /// Applies `f` to the open document, if any, and repaints.
@@ -156,7 +201,13 @@ impl Workspace {
                     this.loading = None;
                     match result {
                         Ok(wave) => this.finish_load(path, Arc::new(wave), intent, window, cx),
-                        Err(e) => this.error(format!("{e:#}"), window, cx),
+                        Err(e) => {
+                            if !path.exists() {
+                                Store::forget_recent(cx, &path);
+                                menus::set(cx);
+                            }
+                            this.error(format!("{e:#}"), window, cx);
+                        }
                     }
                     cx.notify();
                 })
@@ -464,7 +515,7 @@ impl Workspace {
                             "Toggle light and dark",
                             Box::new(ToggleTheme),
                         ))
-                        .child(tool("prefs", Icon::Settings, "Preferences", Box::new(OpenPreferences))),
+                        .child(tool("prefs", Icon::Settings, "Settings", Box::new(OpenPreferences))),
                 ),
         )
     }
@@ -712,16 +763,6 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SaveView, window, cx| this.save_view(false, window, cx)))
             .on_action(cx.listener(|this, _: &SaveViewAs, window, cx| this.save_view(true, window, cx)))
             .on_action(cx.listener(|this, _: &CloseFile, window, cx| this.close_file(window, cx)))
-            .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {
-                let next = if cx.theme().mode.is_dark() {
-                    ThemePreference::Light
-                } else {
-                    ThemePreference::Dark
-                };
-                Store::update_settings(cx, |s| s.theme = next);
-                theme::apply(next, window, cx);
-            }))
-            .on_action(cx.listener(|_, _: &OpenPreferences, window, cx| preferences::open(window, cx)))
             .on_action(cx.listener(|_, _: &ClearRecent, _, cx| {
                 Store::update_state(cx, |s| s.recent.clear());
                 menus::set(cx);

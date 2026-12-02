@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use futures::StreamExt as _;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{TitleBar, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
 use gpui_kit::*;
 
 use crate::settings::Store;
@@ -83,8 +83,21 @@ fn main() {
                 })
                 .ok();
         }
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        cx.on_action(|_: &actions::OpenPreferences, cx| preferences::open(cx));
+        // The workspace observes the store and applies the new theme.
+        cx.on_action(|_: &actions::ToggleTheme, cx| {
+            let next = if cx.theme().mode.is_dark() {
+                settings::ThemePreference::Light
+            } else {
+                settings::ThemePreference::Dark
+            };
+            Store::update_settings(cx, |s| s.theme = next);
+        });
+        // Weft has one main window. Closing it ends the app, even while
+        // the Settings window is still open.
+        let main_window = window.window_id();
+        cx.on_window_closed(move |cx, closed| {
+            if closed == main_window || cx.windows().is_empty() {
                 cx.quit();
             }
         })
