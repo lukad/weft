@@ -70,7 +70,7 @@ impl Render for PreferencesView {
             .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .child(
-                TitleBar::new().child(
+                TitleBar::new().bg(theme.title_bar).child(
                     div()
                         .flex_1()
                         .text_sm()

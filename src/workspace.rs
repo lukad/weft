@@ -592,7 +592,8 @@ impl Workspace {
                     window.dispatch_action(action.boxed_clone(), cx);
                 })
         };
-        TitleBar::new().child(
+        // A flat fill like the status bar, in place of the kit's gradient.
+        TitleBar::new().bg(theme.title_bar).child(
             h_flex()
                 .w_full()
                 .pr_2()
@@ -601,14 +602,6 @@ impl Workspace {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .when(has_doc, |this| {
-                            let (icon, tip) = if self.sidebar_open {
-                                (Icon::PanelLeftClose, "Hide signal browser")
-                            } else {
-                                (Icon::PanelLeftOpen, "Show signal browser")
-                            };
-                            this.child(tool("sidebar", icon, tip, Box::new(ToggleSidebar)))
-                        })
                         .child(
                             div()
                                 .text_sm()
@@ -788,9 +781,24 @@ impl Workspace {
 
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let mut left = h_flex().gap_4();
+        let mut left = h_flex().gap_4().items_center();
         let mut right = h_flex().gap_4();
         if let Some(doc) = &self.doc {
+            // The browser toggle sits under the browser, the same on every
+            // platform, clear of the traffic lights and the in-window menus.
+            let (icon, tip) = if self.sidebar_open {
+                (Icon::PanelLeftClose, "Hide signal browser")
+            } else {
+                (Icon::PanelLeftOpen, "Show signal browser")
+            };
+            left = left.child(
+                Button::new("sidebar")
+                    .ghost()
+                    .xsmall()
+                    .icon(icon)
+                    .tooltip_with_action(tip, &ToggleSidebar, None)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
+            );
             let doc = doc.read(cx);
             let tf = doc.time_format();
             let label = |name: &'static str, value: String| {
@@ -835,7 +843,8 @@ impl Workspace {
         }
         h_flex()
             .h(px(26.))
-            .px_3()
+            .pl(px(if self.doc.is_some() { 4. } else { 12. }))
+            .pr_3()
             .justify_between()
             .items_center()
             .text_xs()
