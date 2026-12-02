@@ -149,6 +149,18 @@ impl Ctx<'_> {
             .ok();
     }
 
+    /// A small label in the ruler on a rounded backing, so the tick labels
+    /// under it do not show through. `x` is the left edge of the text.
+    fn ruler_label(&self, window: &mut Window, cx: &mut App, text: String, x: f32, color: Hsla, tint: Hsla) {
+        let size = self.f.font_size * 0.9;
+        let w = self.text_width(text.chars().count()) * 0.9;
+        let top = self.bounds.top().as_f32();
+        let backing = rect(self.px.snap(x - 5.0), top + 3.0, w + 10.0, 16.0);
+        window.paint_quad(fill(backing, self.f.colors.ruler_bg).corner_radii(px(4.)));
+        window.paint_quad(fill(backing, tint).corner_radii(px(4.)));
+        self.text(window, cx, text, (self.px.snap(x), top + 3.5), color, size);
+    }
+
     /// Width of `n` monospace chars at the frame font size.
     fn text_width(&self, n: usize) -> f32 {
         n as f32 * self.f.char_width
@@ -567,9 +579,9 @@ fn paint_overlay(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
         c.vline(window, b, top, bottom, 1.0, colors.muted);
         let dt = (b - a) as f64 * c.f.viewport.ticks_per_px;
         let label = c.f.time_format.format_delta(dt.round() as i128);
-        let w = c.text_width(label.chars().count());
-        if w + 8.0 < b - a {
-            c.text(window, cx, label, ((a + b - w) / 2.0, top + 6.0), colors.text, small);
+        let w = c.text_width(label.chars().count()) * 0.9;
+        if w + 14.0 < b - a {
+            c.ruler_label(window, cx, label, (a + b - w) / 2.0, colors.text, colors.zoom_region);
         }
     }
 
@@ -582,15 +594,15 @@ fn paint_overlay(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
             c.quad(window, a, top, b - a, RULER_HEIGHT, colors.baseline.opacity(0.14));
             // The delta, centered, when it clears the cursor pill at one end.
             let label = c.f.time_format.format_delta(cur as i128 - base as i128);
-            let w = c.text_width(label.chars().count());
+            let w = c.text_width(label.chars().count()) * 0.9;
             let pill = c.text_width(c.f.time_format.format(cur).chars().count()) + 10.0;
-            if b - a > w + pill + 16.0 {
+            if b - a > w + pill + 26.0 {
                 let x = if xb > xa {
                     a + (b - a - pill / 2.0 - w) / 2.0
                 } else {
                     a + pill / 2.0 + (b - a - pill / 2.0 - w) / 2.0
                 };
-                c.text(window, cx, label, (c.px.snap(x), top + 3.5), colors.baseline, small);
+                c.ruler_label(window, cx, label, x, colors.baseline, colors.baseline.opacity(0.22));
             }
         }
     }

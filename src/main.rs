@@ -65,23 +65,16 @@ fn main() {
                 }
             };
 
+        cx.on_action(|_: &actions::Quit, cx| cx.quit());
+        // Every way out ends here: the menu, the Dock, logging out and
+        // closing the main window. So the session is saved in one place.
         {
             let workspace = workspace.clone();
-            cx.on_action(move |_: &actions::Quit, cx| {
+            cx.on_app_quit(move |cx| {
                 save_session(&workspace, cx);
-                cx.quit();
-            });
-        }
-        {
-            let workspace = workspace.clone();
-            window
-                .update(cx, |_, window, cx| {
-                    window.on_window_should_close(cx, move |_, cx| {
-                        save_session(&workspace, cx);
-                        true
-                    });
-                })
-                .ok();
+                async {}
+            })
+            .detach();
         }
         cx.on_action(|_: &actions::OpenPreferences, cx| preferences::open(cx));
         // The workspace observes the store and applies the new theme.

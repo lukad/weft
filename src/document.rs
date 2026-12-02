@@ -467,7 +467,12 @@ impl Document {
 
     // Markers ------------------------------------------------------------
 
+    /// Drops a marker at `t`. A marker already there is reused, since a
+    /// second one on the same time would only hide the first.
     pub fn add_marker(&mut self, t: Time) -> u32 {
+        if let Some(m) = self.markers.iter().find(|m| m.time == t) {
+            return m.id;
+        }
         let id = self.next_marker;
         self.next_marker += 1;
         self.markers.push(Marker {

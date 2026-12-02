@@ -725,8 +725,18 @@ fn row_menu(
             for (i, name) in SIGNAL_COLOR_NAMES.iter().enumerate() {
                 let doc = doc_entity.clone();
                 let i = i as u8;
+                let name: &'static str = name;
+                // Rendered when the menu draws, so the swatch follows the theme.
+                let swatch = move |_: &mut Window, cx: &mut App| {
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().size(px(10.)).rounded_full().bg(WaveColors::new(cx).signal(i)))
+                        .child(name)
+                };
                 menu = menu.item(
-                    PopupMenuItem::new(*name)
+                    PopupMenuItem::element(swatch)
+                        .accessibility_label(name)
                         .checked(i == current)
                         .on_click(move |_, _, cx| {
                             doc.update(cx, |d, cx| {
