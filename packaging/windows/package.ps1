@@ -10,6 +10,8 @@ $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Join-Path $PSScriptRoot "../..")
 
 $version = (cargo pkgid -p weft) -replace '.*[#@]', ''
+# File versions must be plain numbers, so 0.2.0-rc.1 becomes 0.2.0 there.
+$numericVersion = $version -replace '[-+].*', ''
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 
@@ -31,7 +33,7 @@ if (-not $iscc) {
 if (-not $iscc) {
     throw "ISCC.exe not found. Install Inno Setup (choco install innosetup)."
 }
-& $iscc /Q "/DVersion=$version" "/DOutputDir=$OutDir" packaging/windows/weft.iss
+& $iscc /Q "/DVersion=$version" "/DNumericVersion=$numericVersion" "/DOutputDir=$OutDir" packaging/windows/weft.iss
 
 Write-Host "==> Building the portable zip"
 $stage = Join-Path ([System.IO.Path]::GetTempPath()) "weft-portable-$version"

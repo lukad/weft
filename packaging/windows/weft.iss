@@ -1,10 +1,14 @@
 ; Inno Setup script for the Weft installer. packaging/windows/package.ps1 runs it:
 ;   iscc /DVersion=0.1.0 /DOutputDir=<dir> packaging\windows\weft.iss
+; NumericVersion is the x.y.z part for the file version and defaults to Version.
 ; Paths are relative to this file. It expects target\release\weft.exe and
 ; target\icon\weft.ico (from `cargo xtask icons`).
 
 #ifndef Version
   #error Pass the version with /DVersion=x.y.z
+#endif
+#ifndef NumericVersion
+  #define NumericVersion Version
 #endif
 #ifndef OutputDir
   #define OutputDir "..\..\target\dist"
@@ -21,7 +25,7 @@ AppPublisher=The Weft contributors
 AppPublisherURL=https://github.com/lukad/weft
 AppSupportURL=https://github.com/lukad/weft/issues
 AppUpdatesURL=https://github.com/lukad/weft/releases
-VersionInfoVersion={#Version}
+VersionInfoVersion={#NumericVersion}
 DefaultDirName={autopf}\Weft
 DefaultGroupName=Weft
 DisableProgramGroupPage=yes

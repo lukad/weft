@@ -20,6 +20,8 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 
 pkgid="$(cargo pkgid -p weft)"
 version="${pkgid##*[#@]}"
+# Bundle versions must be plain numbers, so 0.2.0-rc.1 becomes 0.2.0 there.
+bundle_version="${version%%[-+]*}"
 app="$out/Weft.app"
 dmg="$out/Weft-$version-macos-arm64.dmg"
 
@@ -42,7 +44,7 @@ rm -rf "$app" "$dmg"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/weft "$app/Contents/MacOS/weft"
 cp "$tmp/icon/weft.icns" "$app/Contents/Resources/weft.icns"
-sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+sed "s/@VERSION@/$bundle_version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" > /dev/null
 
 identity="${MACOS_SIGNING_IDENTITY:-}"
