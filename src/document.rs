@@ -12,10 +12,18 @@ use weft_core::timefmt::TimeFormat;
 use weft_core::view_file::{MarkerEntry, SignalEntry, ViewFile};
 use weft_core::{Format, FormatContext, Radix, SignalData, SignalId, Span, Viewport, Waveform};
 
+use crate::history::{History, Weight};
+
+/// Undo keeps at most this many steps.
+const UNDO_STEPS: usize = 200;
+/// And at most this many rows and markers across all of its states, about
+/// 30 MB, so a long session with thousands of rows stays bounded.
+const UNDO_BUDGET: usize = 200_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RowId(pub u64);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub id: RowId,
     /// The variable, or `None` when it vanished after a reload.
@@ -59,6 +67,28 @@ pub enum SelectMode {
     Extend,
 }
 
+/// What undo brings back: the rows and how they look, the markers and the
+/// baseline. Cursor, zoom and scrolling are navigation and stay as they are.
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    rows: Vec<Row>,
+    markers: Vec<Marker>,
+    baseline: Option<Time>,
+    next_color: u8,
+    /// Which load of the file the rows were resolved against.
+    wave_gen: u64,
+}
+
+impl Weight for Snapshot {
+    fn weight(&self) -> usize {
+        self.rows.len() + self.markers.len() + 1
+    }
+}
+
+/// The state before an edit that spans many events, such as a marker drag.
+/// Hand it to `Document::finish_edit` when the edit is over.
+pub struct EditStart(Snapshot);
+
 pub enum DocumentEvent {
     /// The waveform was replaced by a fresh load of the same file.
     Reloaded,
@@ -91,6 +121,12 @@ pub struct Document {
     next_row: u64,
     next_marker: u32,
     next_color: u8,
+    history: History<Snapshot>,
+    /// Nesting of undoable edits. Only the outermost one records a step.
+    edit_depth: u32,
+    edit_start: Option<Snapshot>,
+    /// Counts reloads, so undo knows when rows need resolving again.
+    wave_gen: u64,
     loading: Option<Task<()>>,
     _search_task: Option<Task<()>>,
 }
@@ -120,6 +156,10 @@ impl Document {
             next_row: 0,
             next_marker: 1,
             next_color: 0,
+            history: History::new(UNDO_STEPS, UNDO_BUDGET),
+            edit_depth: 0,
+            edit_start: None,
+            wave_gen: 0,
             loading: None,
             _search_task: None,
         };
@@ -217,6 +257,10 @@ impl Document {
 
     /// Adds variables as rows at `at` (or the end), skipping ones already shown.
     pub fn add_vars(&mut self, vars: &[VarId], at: Option<usize>, cx: &mut Context<Self>) {
+        self.undoable(|d| d.insert_vars(vars, at, cx));
+    }
+
+    fn insert_vars(&mut self, vars: &[VarId], at: Option<usize>, cx: &mut Context<Self>) {
         let shown: HashSet<VarId> = self.rows.iter().filter_map(|r| r.var).collect();
         let mut new_rows = Vec::new();
         for &var in vars {
@@ -325,15 +369,17 @@ impl Document {
     }
 
     pub fn remove_selected(&mut self) {
-        let first = self.rows.iter().position(|r| r.selected);
-        self.rows.retain(|r| !r.selected);
-        self.anchor = None;
-        self.lead = None;
-        // Keep a selection where the removed rows were, so Backspace can repeat.
-        if let Some(ix) = first.filter(|_| !self.rows.is_empty()) {
-            self.select_row(ix.min(self.rows.len() - 1), SelectMode::Replace);
-        }
-        self.scroll_y = self.scroll_y.min(self.max_scroll());
+        self.undoable(|d| {
+            let first = d.rows.iter().position(|r| r.selected);
+            d.rows.retain(|r| !r.selected);
+            d.anchor = None;
+            d.lead = None;
+            // Keep a selection where the removed rows were, so Backspace can repeat.
+            if let Some(ix) = first.filter(|_| !d.rows.is_empty()) {
+                d.select_row(ix.min(d.rows.len() - 1), SelectMode::Replace);
+            }
+            d.scroll_y = d.scroll_y.min(d.max_scroll());
+        });
     }
 
     /// Moves the selection one row, or grows it from the anchor with `extend`.
@@ -358,6 +404,10 @@ impl Document {
 
     /// Moves the selected rows one place up or down as a block.
     pub fn move_selected(&mut self, up: bool) {
+        self.undoable(|d| d.shift_selected(up));
+    }
+
+    fn shift_selected(&mut self, up: bool) {
         let selected: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].selected).collect();
         let (Some(&first), Some(&last)) = (selected.first(), selected.last()) else {
             return;
@@ -384,28 +434,32 @@ impl Document {
     }
 
     pub fn remove_row(&mut self, id: RowId) {
-        self.rows.retain(|r| r.id != id);
+        self.undoable(|d| d.rows.retain(|r| r.id != id));
     }
 
     /// Moves the rows with `ids` so they start at index `to` of the current list.
     pub fn move_rows(&mut self, ids: &[RowId], to: usize) {
-        let to_id = self.rows.get(to).map(|r| r.id);
-        let (moving, mut rest): (Vec<Row>, Vec<Row>) = self.rows.drain(..).partition(|r| ids.contains(&r.id));
-        let at = to_id
-            .and_then(|id| rest.iter().position(|r| r.id == id))
-            .unwrap_or(rest.len());
-        rest.splice(at..at, moving);
-        self.rows = rest;
+        self.undoable(|d| {
+            let to_id = d.rows.get(to).map(|r| r.id);
+            let (moving, mut rest): (Vec<Row>, Vec<Row>) = d.rows.drain(..).partition(|r| ids.contains(&r.id));
+            let at = to_id
+                .and_then(|id| rest.iter().position(|r| r.id == id))
+                .unwrap_or(rest.len());
+            rest.splice(at..at, moving);
+            d.rows = rest;
+        });
     }
 
     /// Applies `f` to the selected rows, or to `row` when it is not selected.
     pub fn edit_rows(&mut self, row: RowId, mut f: impl FnMut(&mut Row)) {
-        let row_selected = self.rows.iter().any(|r| r.id == row && r.selected);
-        for r in self.rows.iter_mut() {
-            if r.id == row || (row_selected && r.selected) {
-                f(r);
+        self.undoable(|d| {
+            let row_selected = d.rows.iter().any(|r| r.id == row && r.selected);
+            for r in d.rows.iter_mut() {
+                if r.id == row || (row_selected && r.selected) {
+                    f(r);
+                }
             }
-        }
+        });
     }
 
     // Time ---------------------------------------------------------------
@@ -451,7 +505,7 @@ impl Document {
     }
 
     pub fn set_baseline(&mut self, t: Option<Time>) {
-        self.baseline = t;
+        self.undoable(|d| d.baseline = t);
     }
 
     pub fn move_cursor_to(&mut self, t: Time) {
@@ -489,17 +543,21 @@ impl Document {
         if let Some(m) = self.markers.iter().find(|m| m.time == t) {
             return m.id;
         }
-        let id = self.next_marker;
-        self.next_marker += 1;
-        self.markers.push(Marker {
-            id,
-            name: format!("M{id}").into(),
-            time: t,
-        });
-        self.markers.sort_by_key(|m| m.time);
-        id
+        self.undoable(|d| {
+            let id = d.next_marker;
+            d.next_marker += 1;
+            d.markers.push(Marker {
+                id,
+                name: format!("M{id}").into(),
+                time: t,
+            });
+            d.markers.sort_by_key(|m| m.time);
+            id
+        })
     }
 
+    /// Moves a marker without recording an undo step. A drag calls this
+    /// for every mouse move between `start_edit` and `finish_edit`.
     pub fn move_marker(&mut self, id: u32, t: Time) {
         if let Some(m) = self.markers.iter_mut().find(|m| m.id == id) {
             m.time = t;
@@ -508,13 +566,19 @@ impl Document {
     }
 
     pub fn rename_marker(&mut self, id: u32, name: SharedString) {
-        if let Some(m) = self.markers.iter_mut().find(|m| m.id == id) {
-            m.name = name;
-        }
+        self.undoable(|d| {
+            if let Some(m) = d.markers.iter_mut().find(|m| m.id == id) {
+                m.name = name;
+            }
+        });
     }
 
     pub fn remove_marker(&mut self, id: u32) {
-        self.markers.retain(|m| m.id != id);
+        self.undoable(|d| d.markers.retain(|m| m.id != id));
+    }
+
+    pub fn clear_markers(&mut self) {
+        self.undoable(|d| d.markers.clear());
     }
 
     pub fn jump_marker(&mut self, forward: bool) {
@@ -594,6 +658,8 @@ impl Document {
                 self.viewport.clamp(self.wave_width, span);
             }
         }
+        // A view opened with the file is where editing starts, not a step.
+        self.history.clear();
         self.load_signals(cx);
         cx.notify();
     }
@@ -619,23 +685,9 @@ impl Document {
     /// Swaps in a fresh load of the file, keeping rows, markers and zoom.
     pub fn replace_wave(&mut self, wave: Arc<Waveform>, cx: &mut Context<Self>) {
         self.wave = wave;
+        self.wave_gen += 1;
         let old = std::mem::take(&mut self.rows);
-        for r in old {
-            let row = match self.wave.hierarchy.resolve_path(&r.path) {
-                Some(var) => {
-                    let mut row = self.make_row(var, r.format, r.color, r.alias.clone());
-                    row.id = r.id;
-                    row.selected = r.selected;
-                    row
-                }
-                None => {
-                    let mut row = self.missing_row(r.path.clone(), r.format, r.color, r.alias.clone());
-                    row.id = r.id;
-                    row
-                }
-            };
-            self.rows.push(row);
-        }
+        self.rows = self.resolve_rows(old);
         if self.wave_width > 0.0 {
             let span = self.span();
             self.viewport.clamp(self.wave_width, span);
@@ -648,9 +700,220 @@ impl Document {
     }
 }
 
+impl Document {
+    // Undo ---------------------------------------------------------------
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            rows: self.rows.clone(),
+            markers: self.markers.clone(),
+            baseline: self.baseline,
+            next_color: self.next_color,
+            wave_gen: self.wave_gen,
+        }
+    }
+
+    /// Runs an edit and records the state before it as one undo step, if
+    /// anything changed. Edits nested inside it fold into the same step.
+    fn undoable<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.edit_depth == 0 {
+            self.edit_start = Some(self.snapshot());
+        }
+        self.edit_depth += 1;
+        let result = f(self);
+        self.edit_depth -= 1;
+        if self.edit_depth == 0
+            && let Some(before) = self.edit_start.take()
+        {
+            self.record(before);
+        }
+        result
+    }
+
+    fn record(&mut self, before: Snapshot) {
+        if before != self.snapshot() {
+            self.history.push(before);
+        }
+    }
+
+    /// Starts an edit that spans many events. Edits made until the matching
+    /// `finish_edit` become one undo step.
+    pub fn start_edit(&self) -> EditStart {
+        EditStart(self.snapshot())
+    }
+
+    pub fn finish_edit(&mut self, start: EditStart) {
+        self.record(start.0);
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.history.can_undo() {
+            return false;
+        }
+        let current = self.snapshot();
+        let Some(before) = self.history.undo(current) else {
+            return false;
+        };
+        self.restore(before, cx);
+        true
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.history.can_redo() {
+            return false;
+        }
+        let current = self.snapshot();
+        let Some(after) = self.history.redo(current) else {
+            return false;
+        };
+        self.restore(after, cx);
+        true
+    }
+
+    fn restore(&mut self, s: Snapshot, cx: &mut Context<Self>) {
+        self.rows = if s.wave_gen == self.wave_gen {
+            s.rows
+        } else {
+            self.resolve_rows(s.rows)
+        };
+        self.markers = s.markers;
+        self.baseline = s.baseline;
+        self.next_color = s.next_color;
+        let first = self.rows.iter().position(|r| r.selected);
+        self.anchor = first;
+        self.lead = None;
+        self.scroll_y = self.scroll_y.min(self.max_scroll());
+        // Show what came back or changed: the edited rows are the selected ones.
+        if let Some(ix) = first {
+            self.reveal_row(ix);
+        }
+        self.load_signals(cx);
+        cx.notify();
+    }
+
+    /// Rows from an earlier load of the file, matched again by path.
+    fn resolve_rows(&mut self, rows: Vec<Row>) -> Vec<Row> {
+        rows.into_iter()
+            .map(|r| {
+                let mut row = match self.wave.hierarchy.resolve_path(&r.path) {
+                    Some(var) => self.make_row(var, r.format, r.color, r.alias.clone()),
+                    None => self.missing_row(r.path.clone(), r.format, r.color, r.alias.clone()),
+                };
+                row.id = r.id;
+                row.selected = r.selected;
+                row
+            })
+            .collect()
+    }
+}
+
 fn span_of(wave: &Waveform) -> Span {
     Span {
         start: wave.start_time(),
         end: wave.end_time().max(wave.start_time() + 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*` together with a gpui glob: that would shadow `#[test]`.
+    use super::{Document, SelectMode};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use std::path::Path;
+    use std::sync::Arc;
+    use weft_core::{OpenOptions, Progress, Radix, VarId, Waveform};
+
+    fn load() -> Arc<Waveform> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/weft-core/tests/data/basic.vcd");
+        Arc::new(Waveform::open(&path, &OpenOptions::default(), &Progress::new()).unwrap())
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Document>, Vec<VarId>) {
+        let wave = load();
+        let vars = wave.hierarchy.var_ids().collect();
+        let doc = cx.new(|cx| Document::new("basic.vcd".into(), wave, Radix::Hex, cx));
+        (doc, vars)
+    }
+
+    #[gpui_kit::test]
+    fn undo_and_redo_walk_the_edits(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..3], None, cx);
+            // Selecting is not an edit, the removal after it is.
+            d.select_row(0, SelectMode::Replace);
+            d.remove_selected();
+            assert_eq!(d.rows.len(), 2);
+            let id = d.rows[0].id;
+            d.edit_rows(id, |r| r.color = 5);
+            d.add_marker(10);
+
+            assert!(d.undo(cx));
+            assert!(d.markers.is_empty());
+            assert!(d.undo(cx));
+            assert_ne!(d.rows[0].color, 5);
+            // The removed row comes back selected, as it was.
+            assert!(d.undo(cx));
+            assert_eq!(d.rows.len(), 3);
+            assert!(d.rows[0].selected && !d.rows[1].selected);
+            assert!(d.undo(cx));
+            assert!(d.rows.is_empty());
+            assert!(!d.undo(cx));
+
+            assert!(d.redo(cx));
+            assert_eq!(d.rows.len(), 3);
+            // A new edit ends the redo trail.
+            let last = d.rows[2].id;
+            d.remove_row(last);
+            assert!(!d.redo(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn no_op_edits_and_drags(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..2], None, cx);
+            // Already shown, and already at the top: nothing to undo.
+            d.add_vars(&vars[..2], None, cx);
+            d.select_row(0, SelectMode::Replace);
+            d.move_selected(true);
+            assert!(d.undo(cx));
+            assert!(d.rows.is_empty());
+            assert!(d.redo(cx));
+
+            // A drag of many moves is one step.
+            let id = d.add_marker(10);
+            let start = d.start_edit();
+            d.move_marker(id, 20);
+            d.move_marker(id, 30);
+            d.finish_edit(start);
+            assert_eq!(d.markers[0].time, 30);
+            assert!(d.undo(cx));
+            assert_eq!(d.markers[0].time, 10);
+            assert!(d.undo(cx));
+            assert!(d.markers.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn undo_reaches_back_across_a_reload(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..3], None, cx);
+            let first = d.rows[0].id;
+            d.remove_row(first);
+            d.replace_wave(load(), cx);
+            assert!(d.undo(cx));
+            assert_eq!(d.rows.len(), 3);
+            assert_eq!(d.rows[0].id, first);
+            // Rows from before the reload point into the new load.
+            let wave = d.wave.clone();
+            for r in &d.rows {
+                let var = r.var.expect("resolved");
+                assert_eq!(wave.hierarchy.var_path(var), r.path);
+                assert_eq!(r.signal, Some(wave.hierarchy.var(var).signal));
+            }
+        });
     }
 }

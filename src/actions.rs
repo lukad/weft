@@ -45,6 +45,8 @@ actions!(
         MoveRowsDown,
         ShowMarkers,
         CloseWindow,
+        Undo,
+        Redo,
     ]
 );
 
@@ -55,6 +57,7 @@ pub struct OpenPath {
     pub path: PathBuf,
 }
 
+pub const WORKSPACE_CONTEXT: &str = "Workspace";
 pub const WAVES_CONTEXT: &str = "WaveView";
 pub const HIERARCHY_CONTEXT: &str = "Hierarchy";
 pub const PREFERENCES_CONTEXT: &str = "Preferences";
@@ -62,6 +65,7 @@ pub const PREFERENCES_CONTEXT: &str = "Preferences";
 pub fn bind_keys(cx: &mut App) {
     let waves = Some(WAVES_CONTEXT);
     let tree = Some(HIERARCHY_CONTEXT);
+    let workspace = Some(WORKSPACE_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-o", Open, None),
@@ -71,6 +75,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseFile, None),
         KeyBinding::new("cmd-w", CloseWindow, Some(PREFERENCES_CONTEXT)),
         KeyBinding::new("cmd-,", OpenPreferences, None),
+        // Bound in the main window's context, not globally: a binding with
+        // no context counts as the deepest one and would win over a text
+        // field's own undo.
+        KeyBinding::new("cmd-z", Undo, workspace),
+        KeyBinding::new("cmd-shift-z", Redo, workspace),
         KeyBinding::new("cmd-f", FocusSearch, None),
         KeyBinding::new("cmd-=", ZoomIn, None),
         KeyBinding::new("cmd--", ZoomOut, None),

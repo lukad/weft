@@ -151,7 +151,7 @@ fn markers_list(doc: &Entity<Document>, cx: &App) -> impl IntoElement {
                         .label("Remove All")
                         .on_click(move |_, _, cx| {
                             clear_doc.update(cx, |d, cx| {
-                                d.markers.clear();
+                                d.clear_markers();
                                 cx.notify();
                             });
                         }),

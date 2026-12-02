@@ -826,7 +826,7 @@ impl Render for Workspace {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .key_context("Workspace")
+            .key_context(WORKSPACE_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Open, window, cx| this.prompt_open(window, cx)))
             .on_action(cx.listener(|this, a: &OpenPath, window, cx| this.open_path(a.path.clone(), window, cx)))
@@ -876,7 +876,21 @@ impl Render for Workspace {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &ClearMarkers, _, cx| this.with_doc(cx, |d| d.markers.clear())))
+            .on_action(cx.listener(|this, _: &ClearMarkers, _, cx| this.with_doc(cx, |d| d.clear_markers())))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                if let Some(doc) = &this.doc {
+                    doc.update(cx, |d, cx| {
+                        d.undo(cx);
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| {
+                if let Some(doc) = &this.doc {
+                    doc.update(cx, |d, cx| {
+                        d.redo(cx);
+                    });
+                }
+            }))
             .on_action(cx.listener(|this, _: &RemoveSelected, _, cx| this.with_doc(cx, |d| d.remove_selected())))
             .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| this.with_doc(cx, |d| d.select_all())))
             .on_action(

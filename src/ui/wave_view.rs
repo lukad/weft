@@ -19,7 +19,7 @@ use weft_core::value::Unknown;
 use weft_core::{Format, Radix};
 
 use crate::actions::*;
-use crate::document::{Document, RowId, SelectMode};
+use crate::document::{Document, EditStart, RowId, SelectMode};
 use crate::settings::Store;
 use crate::theme::{SIGNAL_COLOR_NAMES, WaveColors};
 use crate::ui::hierarchy::VarDrag;
@@ -90,6 +90,8 @@ pub struct WaveView {
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     scroll_gesture: ScrollGesture,
     drag: Option<CanvasDrag>,
+    /// The state before a marker drag, so the whole drag is one undo step.
+    marker_edit: Option<EditStart>,
     hover_x: Option<f32>,
     drop_index: Option<usize>,
     menu_row: Option<RowId>,
@@ -107,6 +109,7 @@ impl WaveView {
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
             scroll_gesture: ScrollGesture::default(),
             drag: None,
+            marker_edit: None,
             hover_x: None,
             drop_index: None,
             menu_row: None,
@@ -165,7 +168,10 @@ impl WaveView {
             MouseButton::Left => {
                 if y < RULER_HEIGHT {
                     self.drag = Some(match self.marker_at(x, cx) {
-                        Some(id) => CanvasDrag::Marker { id },
+                        Some(id) => {
+                            self.marker_edit = Some(self.doc.read(cx).start_edit());
+                            CanvasDrag::Marker { id }
+                        }
                         None => CanvasDrag::Zoom { start_x: x, x },
                     });
                 } else if e.modifiers.shift {
@@ -220,6 +226,9 @@ impl WaveView {
         let Some(drag) = self.drag.take() else {
             return;
         };
+        if let Some(start) = self.marker_edit.take() {
+            self.update_doc(cx, |d| d.finish_edit(start));
+        }
         if let CanvasDrag::Zoom { start_x, x } = drag {
             if (x - start_x).abs() > 4.0 {
                 let (a, b) = (start_x.min(x), start_x.max(x));

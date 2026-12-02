@@ -38,6 +38,7 @@ pub fn set(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Close", CloseFile),
         ]),
+        Menu::new("Edit").items([MenuItem::action("Undo", Undo), MenuItem::action("Redo", Redo)]),
         Menu::new("View").items([
             MenuItem::action("Zoom In", ZoomIn),
             MenuItem::action("Zoom Out", ZoomOut),
