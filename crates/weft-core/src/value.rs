@@ -209,11 +209,7 @@ fn classify_unknown(bits: impl Iterator<Item = Logic>) -> Option<Unknown> {
             return Some(Unknown::X);
         }
     }
-    if all_z {
-        Some(Unknown::HighZ)
-    } else {
-        None
-    }
+    if all_z { Some(Unknown::HighZ) } else { None }
 }
 
 /// A value of a signal at one point in time.
@@ -506,7 +502,10 @@ mod tests {
 
     #[test]
     fn hex_and_octal() {
-        assert_eq!(format_bits(&b("11011110101011011011111011101111"), Radix::Hex), "deadbeef");
+        assert_eq!(
+            format_bits(&b("11011110101011011011111011101111"), Radix::Hex),
+            "deadbeef"
+        );
         assert_eq!(format_bits(&b("101"), Radix::Hex), "5");
         assert_eq!(format_bits(&b("111000"), Radix::Oct), "70");
         assert_eq!(format_bits(&b("1x010000"), Radix::Hex), "x0");
@@ -539,10 +538,7 @@ mod tests {
 
     #[test]
     fn ascii_trims_leading_nul() {
-        let s: String = [0u8, b'H', b'i']
-            .iter()
-            .map(|c| format!("{c:08b}"))
-            .collect();
+        let s: String = [0u8, b'H', b'i'].iter().map(|c| format!("{c:08b}")).collect();
         assert_eq!(format_bits(&b(&s), Radix::Ascii), "Hi");
     }
 

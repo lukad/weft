@@ -61,8 +61,8 @@ impl Viewport {
             return;
         }
         let anchor = self.time_at(anchor_x);
-        self.ticks_per_px = (self.ticks_per_px / factor)
-            .clamp(Self::MIN_TICKS_PER_PX, Self::max_ticks_per_px(span, width));
+        self.ticks_per_px =
+            (self.ticks_per_px / factor).clamp(Self::MIN_TICKS_PER_PX, Self::max_ticks_per_px(span, width));
         self.start = anchor - anchor_x * self.ticks_per_px;
         self.clamp(width, span);
     }
@@ -76,8 +76,8 @@ impl Viewport {
     /// Shows `[a, b]` across the full width.
     pub fn show_range(&mut self, a: f64, b: f64, width: f64, span: Span) {
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        self.ticks_per_px = ((b - a) / width.max(1.0))
-            .clamp(Self::MIN_TICKS_PER_PX, Self::max_ticks_per_px(span, width));
+        self.ticks_per_px =
+            ((b - a) / width.max(1.0)).clamp(Self::MIN_TICKS_PER_PX, Self::max_ticks_per_px(span, width));
         self.start = (a + b) / 2.0 - width / 2.0 * self.ticks_per_px;
         self.clamp(width, span);
     }

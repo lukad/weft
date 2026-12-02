@@ -89,9 +89,7 @@ impl TimeFormat {
     /// Parses `12.5ns`, `12.5 ns` or a bare tick count.
     pub fn parse(&self, s: &str) -> Option<Time> {
         let s = s.trim();
-        let split = s
-            .find(|c: char| c.is_ascii_alphabetic())
-            .unwrap_or(s.len());
+        let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
         let (num, unit) = s.split_at(split);
         let num: f64 = num.trim().parse().ok()?;
         if num < 0.0 {
@@ -121,7 +119,10 @@ mod tests {
     use super::*;
 
     fn ps() -> TimeFormat {
-        TimeFormat::new(Some(Timescale { factor: 1, unit: TimeUnit::Ps }))
+        TimeFormat::new(Some(Timescale {
+            factor: 1,
+            unit: TimeUnit::Ps,
+        }))
     }
 
     #[test]
@@ -131,7 +132,10 @@ mod tests {
         assert_eq!(ps().format(123_456), "123.456 ns");
         assert_eq!(ps().format(123_000), "123 ns");
         assert_eq!(ps().format(5_000_000_000_000), "5 s");
-        let ten_ns = TimeFormat::new(Some(Timescale { factor: 10, unit: TimeUnit::Ns }));
+        let ten_ns = TimeFormat::new(Some(Timescale {
+            factor: 10,
+            unit: TimeUnit::Ns,
+        }));
         assert_eq!(ten_ns.format(15), "150 ns");
         assert_eq!(ten_ns.format(250), "2.5 us");
     }

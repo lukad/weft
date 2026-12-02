@@ -12,8 +12,8 @@ use anyhow::Result;
 use wellen::viewers;
 
 use crate::model::{
-    Direction, Encoding, EnumMap, Hierarchy, HierarchyBuilder, ScopeKind, SignalId, Time,
-    TimeUnit, Timescale, Var, VarKind,
+    Direction, Encoding, EnumMap, Hierarchy, HierarchyBuilder, ScopeKind, SignalId, Time, TimeUnit, Timescale, Var,
+    VarKind,
 };
 use crate::source::{Loaded, Progress, SignalBackend, SignalData, WaveFormat};
 use crate::value::{Bits, Logic, Value};
@@ -111,9 +111,7 @@ impl SignalData for WellenSignal {
             wellen::SignalValueRef::BitVec(bv) => match bv.be_bytes() {
                 Some(bytes) => Value::Bits(Bits::from_be_bytes(bv.width(), bytes)),
                 None => Value::Bits(Bits::Logic(Cow::Owned(
-                    bv.iter_msb_to_lsb()
-                        .map(|b| Logic::from_char(b.as_ascii()))
-                        .collect(),
+                    bv.iter_msb_to_lsb().map(|b| Logic::from_char(b.as_ascii())).collect(),
                 ))),
             },
         }
@@ -206,9 +204,7 @@ fn scope_kind(t: wellen::ScopeType) -> ScopeKind {
         S::Function | S::VhdlFunction => ScopeKind::Function,
         S::Begin | S::VhdlBlock | S::VhdlProcess => ScopeKind::Begin,
         S::Fork => ScopeKind::Fork,
-        S::Generate | S::VhdlForGenerate | S::VhdlIfGenerate | S::VhdlGenerate => {
-            ScopeKind::Generate
-        }
+        S::Generate | S::VhdlForGenerate | S::VhdlIfGenerate | S::VhdlGenerate => ScopeKind::Generate,
         S::Struct | S::VhdlRecord => ScopeKind::Struct,
         S::Union => ScopeKind::Union,
         S::Class => ScopeKind::Class,
@@ -223,12 +219,20 @@ fn scope_kind(t: wellen::ScopeType) -> ScopeKind {
 fn var_kind(t: wellen::VarType) -> VarKind {
     use wellen::VarType as V;
     match t {
-        V::Wire | V::Tri | V::TriAnd | V::TriOr | V::TriReg | V::Tri0 | V::Tri1 | V::WAnd
-        | V::WOr | V::Supply0 | V::Supply1 | V::Port => VarKind::Wire,
+        V::Wire
+        | V::Tri
+        | V::TriAnd
+        | V::TriOr
+        | V::TriReg
+        | V::Tri0
+        | V::Tri1
+        | V::WAnd
+        | V::WOr
+        | V::Supply0
+        | V::Supply1
+        | V::Port => VarKind::Wire,
         V::Reg => VarKind::Reg,
-        V::Logic | V::StdLogic | V::StdLogicVector | V::StdULogic | V::StdULogicVector => {
-            VarKind::Logic
-        }
+        V::Logic | V::StdLogic | V::StdLogicVector | V::StdULogic | V::StdULogicVector => VarKind::Logic,
         V::Bit | V::BitVector | V::Boolean => VarKind::Bit,
         V::Integer | V::Int | V::ShortInt | V::LongInt | V::Byte => VarKind::Integer,
         V::Real | V::RealTime | V::ShortReal => VarKind::Real,

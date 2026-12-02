@@ -51,11 +51,7 @@ impl SearchIndex {
             .entries
             .iter()
             .enumerate()
-            .filter_map(|(i, (_, hay))| {
-                pattern
-                    .score(hay.slice(..), &mut matcher)
-                    .map(|score| (score, i))
-            })
+            .filter_map(|(i, (_, hay))| pattern.score(hay.slice(..), &mut matcher).map(|score| (score, i)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         scored.truncate(limit);

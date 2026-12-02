@@ -224,8 +224,7 @@ struct Snapshot {
 impl Snapshot {
     fn create(source: &Path, dir: &Path) -> Result<Snapshot> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("cannot create {}", dir.display()))?;
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         let name = format!(
             "{}-{}-{}",
             std::process::id(),
@@ -233,8 +232,7 @@ impl Snapshot {
             source.file_name().and_then(|n| n.to_str()).unwrap_or("wave")
         );
         let path = dir.join(name);
-        std::fs::copy(source, &path)
-            .with_context(|| format!("cannot snapshot {}", source.display()))?;
+        std::fs::copy(source, &path).with_context(|| format!("cannot snapshot {}", source.display()))?;
         Ok(Snapshot { path })
     }
 }

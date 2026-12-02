@@ -25,7 +25,13 @@ fn sample(w: &Waveform, path: &str, t: u64, radix: Radix) -> Option<String> {
 fn hierarchy_and_metadata() {
     let w = open("basic.vcd");
     assert_eq!(w.meta.format, "VCD");
-    assert_eq!(w.timescale(), Timescale { factor: 1, unit: TimeUnit::Ns });
+    assert_eq!(
+        w.timescale(),
+        Timescale {
+            factor: 1,
+            unit: TimeUnit::Ns
+        }
+    );
     assert_eq!(&*w.time_table, &[0, 5, 10, 15, 20]);
     assert_eq!(w.end_time(), 20);
     assert!(w.meta.version.contains("handwritten"));
@@ -51,14 +57,21 @@ fn values_over_time() {
     assert_eq!(sample(&w, "top.clk", 0, Radix::Bin).as_deref(), Some("0"));
     assert_eq!(sample(&w, "top.clk", 7, Radix::Bin).as_deref(), Some("1"));
     assert_eq!(sample(&w, "top.count[7:0]", 9, Radix::Hex).as_deref(), Some("00"));
-    assert_eq!(sample(&w, "top.count[7:0]", 10, Radix::Hex).as_deref(), Some("a5"), "last delta wins");
+    assert_eq!(
+        sample(&w, "top.count[7:0]", 10, Radix::Hex).as_deref(),
+        Some("a5"),
+        "last delta wins"
+    );
     assert_eq!(sample(&w, "top.count[7:0]", 20, Radix::Signed).as_deref(), Some("-1"));
     assert_eq!(sample(&w, "top.bus[3:0]", 0, Radix::Hex).as_deref(), Some("x"));
     assert_eq!(sample(&w, "top.bus[3:0]", 12, Radix::Bin).as_deref(), Some("zzzz"));
     assert_eq!(sample(&w, "top.bus[3:0]", 15, Radix::Bin).as_deref(), Some("1x01"));
     assert_eq!(sample(&w, "top.temp", 3, Radix::Hex).as_deref(), Some("1.5"));
     assert_eq!(sample(&w, "top.temp", 10, Radix::Hex).as_deref(), Some("-2.25"));
-    assert_eq!(sample(&w, "top.cpu.pc[31:0]", 20, Radix::Hex).as_deref(), Some("deadbeef"));
+    assert_eq!(
+        sample(&w, "top.cpu.pc[31:0]", 20, Radix::Hex).as_deref(),
+        Some("deadbeef")
+    );
     assert_eq!(
         sample(&w, "top.cpu.wide[159:0]", 20, Radix::Hex).as_deref(),
         Some("8000000000000000000000000000000000000001")
@@ -98,7 +111,13 @@ fn timescale_factor_and_snapshot() {
     };
     let progress = Progress::new();
     let w = Waveform::open(&data("ten_ps.vcd"), &options, &progress).unwrap();
-    assert_eq!(w.timescale(), Timescale { factor: 10, unit: TimeUnit::Ps });
+    assert_eq!(
+        w.timescale(),
+        Timescale {
+            factor: 10,
+            unit: TimeUnit::Ps
+        }
+    );
     assert_eq!(progress.fraction(), Some(1.0));
     assert_eq!(w.meta.path, data("ten_ps.vcd"), "meta keeps the real path");
     let leftovers = std::fs::read_dir(&dir).unwrap().count();

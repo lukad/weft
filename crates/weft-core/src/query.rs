@@ -31,13 +31,7 @@ impl Segment {
 
 /// Segments covering `[t0, t1]`. `end_time` closes the last value.
 /// `min_dt` is the time of one pixel (or whatever resolution the caller wants).
-pub fn segments(
-    signal: &dyn SignalData,
-    t0: Time,
-    t1: Time,
-    end_time: Time,
-    min_dt: f64,
-) -> Segments<'_> {
+pub fn segments(signal: &dyn SignalData, t0: Time, t1: Time, end_time: Time, min_dt: f64) -> Segments<'_> {
     let k = signal.change_at(t0).unwrap_or(0);
     Segments {
         signal,
@@ -128,10 +122,7 @@ impl Iterator for Segments<'_> {
                 change: k,
             });
         }
-        Some(Segment::Dense {
-            start,
-            end: dense_end,
-        })
+        Some(Segment::Dense { start, end: dense_end })
     }
 }
 
@@ -170,7 +161,7 @@ pub(crate) mod tests {
             self.0[k]
         }
         fn value(&self, k: usize) -> Value<'_> {
-            Value::Bits(Bits::from_str_msb(if k % 2 == 0 { "0" } else { "1" }))
+            Value::Bits(Bits::from_str_msb(if k.is_multiple_of(2) { "0" } else { "1" }))
         }
     }
 
@@ -185,10 +176,26 @@ pub(crate) mod tests {
         assert_eq!(
             segs,
             vec![
-                Segment::Stable { start: 0, end: 10, change: 0 },
-                Segment::Stable { start: 10, end: 20, change: 1 },
-                Segment::Stable { start: 20, end: 30, change: 2 },
-                Segment::Stable { start: 30, end: 100, change: 3 },
+                Segment::Stable {
+                    start: 0,
+                    end: 10,
+                    change: 0
+                },
+                Segment::Stable {
+                    start: 10,
+                    end: 20,
+                    change: 1
+                },
+                Segment::Stable {
+                    start: 20,
+                    end: 30,
+                    change: 2
+                },
+                Segment::Stable {
+                    start: 30,
+                    end: 100,
+                    change: 3
+                },
             ]
         );
     }
@@ -197,7 +204,14 @@ pub(crate) mod tests {
     fn starts_at_value_in_effect() {
         let s = Toggles(vec![0, 10, 20, 30]);
         let segs = collect(&s, 15, 25, 100, 1.0);
-        assert_eq!(segs[0], Segment::Stable { start: 10, end: 20, change: 1 });
+        assert_eq!(
+            segs[0],
+            Segment::Stable {
+                start: 10,
+                end: 20,
+                change: 1
+            }
+        );
         assert_eq!(segs.len(), 2);
     }
 
@@ -212,10 +226,22 @@ pub(crate) mod tests {
         assert_eq!(
             segs,
             vec![
-                Segment::Stable { start: 0, end: 100, change: 0 },
+                Segment::Stable {
+                    start: 0,
+                    end: 100,
+                    change: 0
+                },
                 Segment::Dense { start: 100, end: 200 },
-                Segment::Stable { start: 200, end: 500, change: 101 },
-                Segment::Stable { start: 500, end: 1000, change: 102 },
+                Segment::Stable {
+                    start: 200,
+                    end: 500,
+                    change: 101
+                },
+                Segment::Stable {
+                    start: 500,
+                    end: 1000,
+                    change: 102
+                },
             ]
         );
     }
@@ -227,9 +253,21 @@ pub(crate) mod tests {
         assert_eq!(
             segs,
             vec![
-                Segment::Stable { start: 0, end: 5, change: 0 },
-                Segment::Stable { start: 5, end: 100, change: 2 },
-                Segment::Stable { start: 100, end: 200, change: 3 },
+                Segment::Stable {
+                    start: 0,
+                    end: 5,
+                    change: 0
+                },
+                Segment::Stable {
+                    start: 5,
+                    end: 100,
+                    change: 2
+                },
+                Segment::Stable {
+                    start: 100,
+                    end: 200,
+                    change: 3
+                },
             ]
         );
     }

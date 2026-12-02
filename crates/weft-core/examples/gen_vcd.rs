@@ -51,14 +51,22 @@ fn main() -> std::io::Result<()> {
     let mut w = BufWriter::with_capacity(1 << 20, File::create(&out)?);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
 
-    writeln!(w, "$date generated $end\n$version weft gen_vcd $end\n$timescale 1ps $end")?;
+    writeln!(
+        w,
+        "$date generated $end\n$version weft gen_vcd $end\n$timescale 1ps $end"
+    )?;
     let periods = [1u64, 2, 4, 8, 16, 64, 256, 4096];
     let widths = [1u32, 1, 1, 1, 4, 8, 16, 32, 64];
     let mut sigs = Vec::with_capacity(vars);
     let per_block = 64;
     writeln!(w, "$scope module top $end")?;
     writeln!(w, "$var wire 1 {} clk $end", ident(0))?;
-    sigs.push(Sig { id: ident(0), width: 1, period: 1, state: 0 });
+    sigs.push(Sig {
+        id: ident(0),
+        width: 1,
+        period: 1,
+        state: 0,
+    });
     for i in 1..vars {
         if (i - 1) % per_block == 0 {
             if i > 1 {
@@ -80,7 +88,12 @@ fn main() -> std::io::Result<()> {
         } else {
             writeln!(w, "$var reg {width} {id} r{i} [{}:0] $end", width - 1)?;
         }
-        sigs.push(Sig { id, width, period, state: 0 });
+        sigs.push(Sig {
+            id,
+            width,
+            period,
+            state: 0,
+        });
     }
     if vars > 1 {
         writeln!(w, "$upscope $end\n$upscope $end")?;
@@ -106,11 +119,15 @@ fn main() -> std::io::Result<()> {
                 if s.width == 1 {
                     s.state ^= 1;
                     writeln!(w, "{}{}", s.state, s.id)?;
-                } else if rng.next() % 1000 == 0 {
+                } else if rng.next().is_multiple_of(1000) {
                     writeln!(w, "bx {}", s.id)?;
                 } else {
                     let mask = if s.width == 64 { u64::MAX } else { (1 << s.width) - 1 };
-                    s.state = if i % 2 == 0 { s.state.wrapping_add(1) } else { rng.next() } & mask;
+                    s.state = if i % 2 == 0 {
+                        s.state.wrapping_add(1)
+                    } else {
+                        rng.next()
+                    } & mask;
                     writeln!(w, "b{:b} {}", s.state, s.id)?;
                 }
                 written += 1;
@@ -118,6 +135,9 @@ fn main() -> std::io::Result<()> {
         }
     }
     w.flush()?;
-    eprintln!("wrote {out}: {} vars, {written} changes, {steps} time steps", sigs.len());
+    eprintln!(
+        "wrote {out}: {} vars, {written} changes, {steps} time steps",
+        sigs.len()
+    );
     Ok(())
 }
