@@ -25,6 +25,7 @@ use crate::theme::{SIGNAL_COLOR_NAMES, WaveColors};
 use crate::ui::hierarchy::VarDrag;
 use crate::ui::paint::{self, Frame, RULER_HEIGHT, RowPaint};
 use crate::ui::scroll_gesture::{ScrollGesture, ScrollMode};
+use crate::ui::scrollbar::{Extent, ScrollAxis, Scrollbars};
 
 const MIN_NAMES: f32 = 90.0;
 const MIN_VALUES: f32 = 60.0;
@@ -33,9 +34,21 @@ const CANVAS_FONT_SIZE: f32 = 12.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CanvasDrag {
     Cursor,
-    Zoom { start_x: f32, x: f32 },
-    Marker { id: u32 },
-    Pan { last_x: f32 },
+    Zoom {
+        start_x: f32,
+        x: f32,
+    },
+    Marker {
+        id: u32,
+    },
+    Pan {
+        last_x: f32,
+    },
+    /// A scrollbar thumb held `grab` pixels from its start.
+    Scroll {
+        axis: ScrollAxis,
+        grab: f32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +106,8 @@ pub struct WaveView {
     /// The state before a marker drag, so the whole drag is one undo step.
     marker_edit: Option<EditStart>,
     hover_x: Option<f32>,
+    /// The scrollbar under the mouse, drawn wider.
+    hover_bar: Option<ScrollAxis>,
     drop_index: Option<usize>,
     menu_row: Option<RowId>,
     _subscriptions: Vec<Subscription>,
@@ -111,6 +126,7 @@ impl WaveView {
             drag: None,
             marker_edit: None,
             hover_x: None,
+            hover_bar: None,
             drop_index: None,
             menu_row: None,
             _subscriptions: subscriptions,
@@ -154,6 +170,48 @@ impl WaveView {
             .map(|(id, _)| id)
     }
 
+    /// The scrollbars for a canvas of `size`, from the document's scroll
+    /// state.
+    fn scrollbars(&self, size: Size<Pixels>, cx: &App) -> Scrollbars {
+        let doc = self.doc.read(cx);
+        let (width, height) = (size.width.as_f32(), size.height.as_f32());
+        let view_h = (height - RULER_HEIGHT).max(0.0);
+        let rows_h = doc.rows.len() as f32 * Self::row_height(cx);
+        let rows = Extent {
+            // Rows that fit show no bar, even with the spare row below them.
+            content: if rows_h > view_h {
+                (doc.max_scroll() + view_h) as f64
+            } else {
+                0.0
+            },
+            visible: view_h as f64,
+            offset: doc.scroll_y as f64,
+        };
+        let span = doc.span();
+        let time = Extent {
+            content: span.len(),
+            visible: width as f64 * doc.viewport.ticks_per_px,
+            offset: doc.viewport.start - span.start as f64,
+        };
+        Scrollbars::new(width, height, RULER_HEIGHT, rows, time)
+    }
+
+    /// Moves the scrolled content so the `axis` thumb starts at `thumb_start`.
+    fn drag_scrollbar(&mut self, axis: ScrollAxis, thumb_start: f32, cx: &mut Context<Self>) {
+        let size = self.canvas_bounds.get().size;
+        let Some(bar) = self.scrollbars(size, cx).get(axis) else {
+            return;
+        };
+        let offset = bar.offset_at(thumb_start);
+        match axis {
+            ScrollAxis::Rows => self.update_doc(cx, |d| d.scroll_to(offset as f32)),
+            ScrollAxis::Time => self.update_doc(cx, |d| {
+                let start = d.span().start as f64;
+                d.pan_to(start + offset);
+            }),
+        }
+    }
+
     fn canvas_mouse_down(
         &mut self,
         e: &MouseDownEvent,
@@ -164,8 +222,21 @@ impl WaveView {
         let x = (e.position.x - bounds.left()).as_f32();
         let y = (e.position.y - bounds.top()).as_f32();
         self.focus.focus(window, cx);
-        match e.button {
-            MouseButton::Left => {
+        let bar = self
+            .scrollbars(bounds.size, cx)
+            .hit(x, y, bounds.size.width.as_f32(), bounds.size.height.as_f32());
+        match (e.button, bar) {
+            (MouseButton::Left, Some((axis, bar))) => {
+                let pos = match axis {
+                    ScrollAxis::Rows => y,
+                    ScrollAxis::Time => x,
+                };
+                let grab = bar.grab(pos);
+                self.drag = Some(CanvasDrag::Scroll { axis, grab });
+                self.hover_x = None;
+                self.drag_scrollbar(axis, pos - grab, cx);
+            }
+            (MouseButton::Left, None) => {
                 if y < RULER_HEIGHT {
                     self.drag = Some(match self.marker_at(x, cx) {
                         Some(id) => {
@@ -183,7 +254,7 @@ impl WaveView {
                     self.drag = Some(CanvasDrag::Cursor);
                 }
             }
-            MouseButton::Middle => self.drag = Some(CanvasDrag::Pan { last_x: x }),
+            (MouseButton::Middle, _) => self.drag = Some(CanvasDrag::Pan { last_x: x }),
             _ => {}
         }
         cx.notify();
@@ -191,8 +262,16 @@ impl WaveView {
 
     fn canvas_mouse_move(&mut self, e: &MouseMoveEvent, bounds: Bounds<Pixels>, hovered: bool, cx: &mut Context<Self>) {
         let x = (e.position.x - bounds.left()).as_f32();
+        let y = (e.position.y - bounds.top()).as_f32();
         let width = bounds.size.width.as_f32();
         match self.drag {
+            Some(CanvasDrag::Scroll { axis, grab }) => {
+                let pos = match axis {
+                    ScrollAxis::Rows => y,
+                    ScrollAxis::Time => x,
+                };
+                self.drag_scrollbar(axis, pos - grab, cx);
+            }
             Some(CanvasDrag::Cursor) => {
                 let t = self.time_at(x.clamp(0.0, width), cx);
                 self.update_doc(cx, |d| d.set_cursor(t));
@@ -213,9 +292,17 @@ impl WaveView {
                 self.update_doc(cx, |d| d.pan((last_x - x) as f64));
             }
             None => {
-                let hover = hovered.then_some(x);
-                if hover != self.hover_x {
+                let bar = hovered
+                    .then(|| {
+                        let height = bounds.size.height.as_f32();
+                        self.scrollbars(bounds.size, cx).hit(x, y, width, height)
+                    })
+                    .flatten()
+                    .map(|(axis, _)| axis);
+                let hover = (hovered && bar.is_none()).then_some(x);
+                if hover != self.hover_x || bar != self.hover_bar {
                     self.hover_x = hover;
+                    self.hover_bar = bar;
                     cx.notify();
                 }
             }
@@ -485,7 +572,12 @@ impl WaveView {
             },
             drop_index: self.drop_index,
             scroll_y: doc.scroll_y,
-            row_count: doc.rows.len(),
+            scrollbars: self.scrollbars(bounds.size, cx),
+            active_bar: match self.drag {
+                Some(CanvasDrag::Scroll { axis, .. }) => Some(axis),
+                Some(_) => None,
+                None => self.hover_bar,
+            },
             hover_x: if self.drag.is_none() { self.hover_x } else { None },
         }
     }
@@ -515,9 +607,13 @@ impl WaveView {
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                 let started = Instant::now();
                 let frame = prepaint_view.read(cx).build_frame(bounds, window, cx);
-                (hitbox, frame, started.elapsed())
+                let bar_hitboxes = paint::scrollbar_strips(&frame.scrollbars, bounds)
+                    .into_iter()
+                    .map(|strip| window.insert_hitbox(strip, HitboxBehavior::Normal))
+                    .collect::<Vec<_>>();
+                (hitbox, bar_hitboxes, frame, started.elapsed())
             },
-            move |bounds, (hitbox, frame, build_time), window, cx| {
+            move |bounds, (hitbox, bar_hitboxes, frame, build_time), window, cx| {
                 let started = Instant::now();
                 paint::paint(&frame, bounds, window, cx);
                 let paint_time = started.elapsed();
@@ -535,9 +631,15 @@ impl WaveView {
                     Some(CanvasDrag::Zoom { .. }) | Some(CanvasDrag::Marker { .. }) | Some(CanvasDrag::Pan { .. }) => {
                         CursorStyle::ResizeLeftRight
                     }
+                    Some(CanvasDrag::Scroll { .. }) => CursorStyle::Arrow,
                     _ => CursorStyle::Crosshair,
                 };
                 window.set_cursor_style(style, &hitbox);
+                if dragging.is_none() {
+                    for bar in &bar_hitboxes {
+                        window.set_cursor_style(CursorStyle::Arrow, bar);
+                    }
+                }
                 register_canvas_mouse(view, hitbox, bounds, window);
             },
         )
@@ -984,7 +1086,7 @@ fn register_canvas_mouse(view: Entity<WaveView>, hitbox: Hitbox, bounds: Bounds<
             }
             let hovered = hitbox.is_hovered(window);
             let dragging = view.read(cx).drag.is_some();
-            let had_hover = view.read(cx).hover_x.is_some();
+            let had_hover = view.read(cx).hover_x.is_some() || view.read(cx).hover_bar.is_some();
             if dragging || hovered || had_hover {
                 view.update(cx, |this, cx| this.canvas_mouse_move(e, bounds, hovered, cx));
             }

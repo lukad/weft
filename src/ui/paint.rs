@@ -16,6 +16,7 @@ use weft_core::{Format, FormatContext, SignalData, Span, Viewport};
 
 use crate::document::Marker;
 use crate::theme::WaveColors;
+use crate::ui::scrollbar::{BAR_SIZE, Bar, ScrollAxis, Scrollbars};
 
 pub const RULER_HEIGHT: f32 = 28.0;
 /// Most ruler ticks drawn in one frame, a guard against bad zoom states.
@@ -50,8 +51,9 @@ pub struct Frame {
     /// Where dragged rows would land, as a row boundary index.
     pub drop_index: Option<usize>,
     pub scroll_y: f32,
-    /// Number of rows in the document, for the scroll indicator.
-    pub row_count: usize,
+    pub scrollbars: Scrollbars,
+    /// The scrollbar under the mouse or being dragged, drawn wider.
+    pub active_bar: Option<ScrollAxis>,
     pub hover_x: Option<f32>,
 }
 
@@ -668,18 +670,6 @@ fn paint_overlay(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
         }
     }
 
-    // Scroll indicator when rows overflow.
-    let view_h = bottom - rows_top;
-    let content_h = c.f.row_count as f32 * c.f.row_height;
-    if content_h > view_h && view_h > 0.0 {
-        let max_scroll = (content_h - view_h + c.f.row_height).max(1.0);
-        let thumb_h = (view_h * view_h / content_h).max(24.0).min(view_h);
-        let thumb_y = rows_top + (view_h - thumb_h) * (c.f.scroll_y / max_scroll).clamp(0.0, 1.0);
-        window.paint_quad(
-            fill(rect(c.right - 7.0, thumb_y, 4.0, thumb_h), colors.muted.opacity(0.4)).corner_radii(px(2.)),
-        );
-    }
-
     // Cursor and its time pill.
     if let Some(cur) = c.f.cursor {
         let x = c.x(cur as f64);
@@ -699,4 +689,51 @@ fn paint_overlay(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
             );
         }
     }
+
+    // Scrollbars last, so nothing covers the thumbs.
+    if let Some(bar) = c.f.scrollbars.rows {
+        paint_scrollbar(c, ScrollAxis::Rows, bar, window);
+    }
+    if let Some(bar) = c.f.scrollbars.time {
+        paint_scrollbar(c, ScrollAxis::Time, bar, window);
+    }
+}
+
+/// The strips that take scrollbar clicks, in window coordinates.
+pub fn scrollbar_strips(bars: &Scrollbars, bounds: Bounds<Pixels>) -> Vec<Bounds<Pixels>> {
+    let (left, top) = (bounds.left().as_f32(), bounds.top().as_f32());
+    let (right, bottom) = (bounds.right().as_f32(), bounds.bottom().as_f32());
+    let rows = bars
+        .rows
+        .map(|b| rect(right - BAR_SIZE, top + b.track_start, BAR_SIZE, b.track_len));
+    let time = bars
+        .time
+        .map(|b| rect(left + b.track_start, bottom - BAR_SIZE, b.track_len, BAR_SIZE));
+    rows.into_iter().chain(time).collect()
+}
+
+/// A thin thumb along the edge, wider over a faint track while hovered or
+/// dragged.
+fn paint_scrollbar(c: &Ctx, axis: ScrollAxis, bar: Bar, window: &mut Window) {
+    let colors = c.f.colors;
+    let active = c.f.active_bar == Some(axis);
+    let (thickness, inset, alpha) = if active { (8.0, 2.0, 0.65) } else { (4.0, 3.0, 0.4) };
+    let (start, len) = bar.thumb();
+    // Keep the thumb's rounded ends off the track's ends.
+    let (start, len) = (start + 2.0, (len - 4.0).max(thickness));
+    let (top, bottom) = (c.bounds.top().as_f32(), c.bounds.bottom().as_f32());
+    let (track, thumb) = match axis {
+        ScrollAxis::Rows => (
+            rect(c.right - BAR_SIZE, top + bar.track_start, BAR_SIZE, bar.track_len),
+            rect(c.right - inset - thickness, top + start, thickness, len),
+        ),
+        ScrollAxis::Time => (
+            rect(c.left + bar.track_start, bottom - BAR_SIZE, bar.track_len, BAR_SIZE),
+            rect(c.left + start, bottom - inset - thickness, len, thickness),
+        ),
+    };
+    if active {
+        window.paint_quad(fill(track, colors.muted.opacity(0.1)));
+    }
+    window.paint_quad(fill(thumb, colors.muted.opacity(alpha)).corner_radii(px(thickness / 2.0)));
 }

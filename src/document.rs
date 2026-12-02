@@ -233,13 +233,19 @@ impl Document {
         self.row_height = row_height;
     }
 
-    fn max_scroll(&self) -> f32 {
+    /// How far the rows scroll. One spare row past the last keeps it clear
+    /// of the bottom edge.
+    pub fn max_scroll(&self) -> f32 {
         let content = self.rows.len() as f32 * self.row_height;
         (content - self.view_height + self.row_height).max(0.0)
     }
 
     pub fn scroll_by(&mut self, dy: f32) {
-        self.scroll_y = (self.scroll_y - dy).clamp(0.0, self.max_scroll());
+        self.scroll_to(self.scroll_y - dy);
+    }
+
+    pub fn scroll_to(&mut self, y: f32) {
+        self.scroll_y = y.clamp(0.0, self.max_scroll());
     }
 
     /// Scrolls the least amount that shows row `ix` in full.
@@ -479,6 +485,13 @@ impl Document {
     pub fn pan(&mut self, dx: f64) {
         let span = self.span();
         self.viewport.pan(dx, self.wave_width.max(1.0), span);
+    }
+
+    /// Moves the view so it starts at time `t`, zoom unchanged.
+    pub fn pan_to(&mut self, t: f64) {
+        let span = self.span();
+        self.viewport.start = t;
+        self.viewport.clamp(self.wave_width.max(1.0), span);
     }
 
     pub fn zoom_fit(&mut self) {
