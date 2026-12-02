@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.weft.Weft</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>Weft</name>
+  <summary>A fast, friendly waveform viewer</summary>
+  <description>
+    <p>
+      Weft shows digital waveforms from simulations: it opens VCD files, scrolls through
+      thousands of signals smoothly and remembers the signals, formats and markers you chose
+      for every file.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.weft.Weft.desktop</launchable>
+  <provides>
+    <binary>weft</binary>
+  </provides>
+  <url type="homepage">https://github.com/lukad/weft</url>
+  <url type="bugtracker">https://github.com/lukad/weft/issues</url>
+  <developer id="io.github.lukad">
+    <name>The Weft contributors</name>
+  </developer>
+  <categories>
+    <category>Science</category>
+    <category>Electronics</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>

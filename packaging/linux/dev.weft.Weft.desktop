@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Weft
+GenericName=Waveform Viewer
+Comment=A fast, friendly waveform viewer
+Exec=weft %f
+Icon=dev.weft.Weft
+Terminal=false
+Categories=Science;Electronics;
+Keywords=vcd;waveform;wave;verilog;vhdl;fpga;simulation;
+StartupWMClass=dev.weft.Weft
