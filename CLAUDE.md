@@ -11,6 +11,9 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 - `src/`: the GPUI app. Entry point, actions/keymap, menus, settings, theme, document state and the UI views.
 - `assets/icon/weft.svg`: the app icon, the single source for every icon format. Edit the SVG, never the renders.
 - `xtask/`: build tasks run with `cargo xtask` (alias in `.cargo/config.toml`).
+- `packaging/`: per-platform packaging scripts and metadata, the Homebrew cask template, and the Windows
+  manifest that `build.rs` embeds with the icon and version info.
+- `.github/workflows/`: `ci.yml` (fmt, clippy, tests on macOS, Windows, Linux) and `release.yml`.
 
 ## Commands
 
@@ -23,6 +26,21 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 - Frame timing: run with `RUST_LOG=weft=debug` to log wave canvas frames slower than 8 ms.
 - App icon: `cargo xtask icons [OUT_DIR]` renders the SVG to PNGs (16 to 1024), `weft.icns` and `weft.ico` in
   `target/icon` by default.
+
+## Packaging and releases
+
+- `packaging/macos/package.sh` builds `Weft.app` and the DMG. Without signing secrets it signs ad-hoc and skips
+  notarization, so it runs locally as is.
+- `packaging/windows/package.ps1` (Inno Setup installer and portable zip) and `packaging/linux/package.sh`
+  (AppImage in a `debian:bookworm` container for glibc 2.36, plus a tarball) only run in `release.yml`.
+- Releasing: bump `version` in `[workspace.package]`, commit, tag `vX.Y.Z` and push the tag. The tag must match
+  the Cargo version. Tags with a `-` (`v0.2.0-rc.1`) become prereleases and leave the Homebrew cask alone.
+  Running `release.yml` by hand is a dry run that only uploads artifacts.
+- Repo secrets: `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` (Developer ID Application certificate),
+  `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` (App Store Connect key for notarization) and
+  `HOMEBREW_TAP_TOKEN` (push access to `lukad/homebrew-tap`). Each step skips itself when its secrets are missing.
+- Key bindings use `primary!("k")` (cmd on macOS, ctrl elsewhere). Off macOS the menus render in the title bar
+  through `AppMenuBar`, so new menu items show up on every platform.
 
 ## Architecture rules
 
