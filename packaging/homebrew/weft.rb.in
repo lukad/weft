@@ -1,0 +1,28 @@
+# Template for Casks/weft.rb in lukad/homebrew-tap. The release workflow
+# fills in @VERSION@ and @SHA256@ and pushes the result for stable tags.
+cask "weft" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/lukad/weft/releases/download/v#{version}/Weft-#{version}-macos-arm64.dmg"
+  name "Weft"
+  desc "Fast, friendly waveform viewer"
+  homepage "https://github.com/lukad/weft"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on arch: :arm64
+
+  app "Weft.app"
+  binary "#{appdir}/Weft.app/Contents/MacOS/weft"
+
+  zap trash: [
+    "~/Library/Application Support/weft",
+    "~/Library/Caches/weft",
+    "~/Library/Preferences/dev.weft.Weft.plist",
+    "~/Library/Saved Application State/dev.weft.Weft.savedState",
+  ]
+end
