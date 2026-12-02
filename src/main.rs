@@ -32,7 +32,7 @@ use crate::workspace::Workspace;
 #[derive(Parser)]
 #[command(name = "weft", version, about = "A fast, friendly waveform viewer")]
 struct Args {
-    /// A waveform (.vcd) or a saved view (.weft) to open.
+    /// A waveform (.vcd, .fst, .ghw) or a saved view (.weft) to open.
     file: Option<PathBuf>,
 }
 

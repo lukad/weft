@@ -620,7 +620,7 @@ impl Workspace {
                         div()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("Open a VCD file, or drop one anywhere in this window."),
+                            .child("Open a VCD, FST or GHW file, or drop one anywhere in this window."),
                     ),
             )
             .child(

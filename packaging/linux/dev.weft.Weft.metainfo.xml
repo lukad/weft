@@ -7,7 +7,7 @@
   <summary>A fast, friendly waveform viewer</summary>
   <description>
     <p>
-      Weft shows digital waveforms from simulations: it opens VCD files, scrolls through
+      Weft shows digital waveforms from simulations: it opens VCD, FST and GHW files, scrolls through
       thousands of signals smoothly and remembers the signals, formats and markers you chose
       for every file.
     </p>

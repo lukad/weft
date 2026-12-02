@@ -49,6 +49,8 @@ CloseApplications=yes
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "assocvcd"; Description: "Open .vcd waveforms with Weft"; GroupDescription: "File associations:"
+Name: "assocfst"; Description: "Open .fst waveforms with Weft"; GroupDescription: "File associations:"
+Name: "assocghw"; Description: "Open .ghw waveforms with Weft"; GroupDescription: "File associations:"
 Name: "assocweft"; Description: "Open .weft views with Weft"; GroupDescription: "File associations:"
 
 [Files]
@@ -63,9 +65,11 @@ Name: "{autodesktop}\Weft"; Filename: "{app}\weft.exe"; Tasks: desktopicon
 
 [Registry]
 ; HKA is HKCU for a per-user install and HKLM for an all-users one.
-; Weft shows up under "Open with" for both types in any case.
+; Weft shows up under "Open with" for every type in any case.
 Root: HKA; Subkey: "Software\Classes\Applications\weft.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Weft"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Applications\weft.exe\SupportedTypes"; ValueType: string; ValueName: ".vcd"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\Applications\weft.exe\SupportedTypes"; ValueType: string; ValueName: ".fst"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\Applications\weft.exe\SupportedTypes"; ValueType: string; ValueName: ".ghw"; ValueData: ""
 Root: HKA; Subkey: "Software\Classes\Applications\weft.exe\SupportedTypes"; ValueType: string; ValueName: ".weft"; ValueData: ""
 Root: HKA; Subkey: "Software\Classes\Applications\weft.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\weft.exe"" ""%1"""
 
@@ -74,6 +78,18 @@ Root: HKA; Subkey: "Software\Classes\Weft.vcd\DefaultIcon"; ValueType: string; V
 Root: HKA; Subkey: "Software\Classes\Weft.vcd\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\weft.exe"" ""%1"""
 Root: HKA; Subkey: "Software\Classes\.vcd\OpenWithProgids"; ValueType: string; ValueName: "Weft.vcd"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.vcd"; ValueType: string; ValueName: ""; ValueData: "Weft.vcd"; Flags: uninsdeletevalue; Tasks: assocvcd
+
+Root: HKA; Subkey: "Software\Classes\Weft.fst"; ValueType: string; ValueName: ""; ValueData: "Fast Signal Trace"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Weft.fst\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\weft.exe,0"
+Root: HKA; Subkey: "Software\Classes\Weft.fst\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\weft.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.fst\OpenWithProgids"; ValueType: string; ValueName: "Weft.fst"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.fst"; ValueType: string; ValueName: ""; ValueData: "Weft.fst"; Flags: uninsdeletevalue; Tasks: assocfst
+
+Root: HKA; Subkey: "Software\Classes\Weft.ghw"; ValueType: string; ValueName: ""; ValueData: "GHDL Waveform"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Weft.ghw\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\weft.exe,0"
+Root: HKA; Subkey: "Software\Classes\Weft.ghw\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\weft.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.ghw\OpenWithProgids"; ValueType: string; ValueName: "Weft.ghw"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.ghw"; ValueType: string; ValueName: ""; ValueData: "Weft.ghw"; Flags: uninsdeletevalue; Tasks: assocghw
 
 Root: HKA; Subkey: "Software\Classes\Weft.view"; ValueType: string; ValueName: ""; ValueData: "Weft View"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Weft.view\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\weft.exe,0"

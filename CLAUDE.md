@@ -1,6 +1,6 @@
 # Weft
 
-A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Reads VCD today. More formats later.
+A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Reads VCD, FST and GHW through wellen.
 
 ## Layout
 

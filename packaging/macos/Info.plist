@@ -48,6 +48,30 @@
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
+			<string>Fast Signal Trace</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>dev.weft.fst</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>GHDL Waveform</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>dev.weft.ghw</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
 			<string>Weft View</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
@@ -97,6 +121,40 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>vcd</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>dev.weft.fst</string>
+			<key>UTTypeDescription</key>
+			<string>Fast Signal Trace</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>fst</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>dev.weft.ghw</string>
+			<key>UTTypeDescription</key>
+			<string>GHDL Waveform</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>ghw</string>
 				</array>
 			</dict>
 		</dict>

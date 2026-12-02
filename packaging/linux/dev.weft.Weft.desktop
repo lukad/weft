@@ -7,5 +7,5 @@ Exec=weft %f
 Icon=dev.weft.Weft
 Terminal=false
 Categories=Science;Electronics;
-Keywords=vcd;waveform;wave;verilog;vhdl;fpga;simulation;
+Keywords=vcd;fst;ghw;waveform;wave;verilog;vhdl;fpga;simulation;
 StartupWMClass=dev.weft.Weft

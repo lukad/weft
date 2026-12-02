@@ -1,8 +1,8 @@
 # Weft
 
-A fast, friendly waveform viewer. Weft opens VCD files, scrolls through thousands of signals smoothly
-and remembers your view (signals, formats, markers) for every file. A view can also be saved as a
-`.weft` file to keep or share. More formats are planned.
+A fast, friendly waveform viewer. Weft opens VCD, FST and GHW files, scrolls through thousands of
+signals smoothly and remembers your view (signals, formats, markers) for every file. A view can also
+be saved as a `.weft` file to keep or share.
 
 ## Install
 
@@ -22,7 +22,7 @@ signed and notarized.
 ### Windows (x64)
 
 - `Weft-<version>-windows-x64-setup.exe` installs Weft for your user (no admin rights needed) and can
-  associate `.vcd` and `.weft` files with it.
+  associate `.vcd`, `.fst`, `.ghw` and `.weft` files with it.
 - `Weft-<version>-windows-x64-portable.zip` holds a single `weft.exe` that runs without installing.
 
 The builds are not code signed yet, so SmartScreen may warn on first launch. Choose "More info" and
