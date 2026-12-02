@@ -8,6 +8,7 @@ extern crate gpui_kit as gpui;
 
 mod actions;
 mod assets;
+mod control;
 mod document;
 mod history;
 mod layout;
@@ -50,6 +51,7 @@ fn main() {
     // Finder hands files over before the app context exists, so they travel
     // through a channel.
     let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let (control_tx, mut control_rx) = control::channel();
     let app = gpui_kit::application().with_assets(assets::Assets);
     app.on_open_urls(move |urls| {
         url_tx.unbounded_send(urls).ok();
@@ -75,6 +77,8 @@ fn main() {
                 }
             };
 
+        let mut server = start_control(workspace.read(cx).instance(), control_tx);
+
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
         // Every way out ends here: the menu, the Dock, logging out and
         // closing the main window. So the session is saved in one place.
@@ -82,6 +86,8 @@ fn main() {
             let workspace = workspace.clone();
             cx.on_app_quit(move |cx| {
                 save_session(&workspace, cx);
+                // Unregisters, so no one sends commands to a closed window.
+                server.take();
                 async {}
             })
             .detach();
@@ -120,6 +126,21 @@ fn main() {
             })
             .ok();
 
+        {
+            let workspace = workspace.clone();
+            cx.spawn(async move |cx| {
+                while let Some(request) = control_rx.next().await {
+                    let workspace = workspace.clone();
+                    window
+                        .update(cx, |_, window, cx| {
+                            workspace.update(cx, |w, cx| w.handle_control(request, window, cx));
+                        })
+                        .ok();
+                }
+            })
+            .detach();
+        }
+
         cx.spawn(async move |cx| {
             while let Some(urls) = url_rx.next().await {
                 for path in urls.iter().filter_map(|u| file_url_to_path(u)) {
@@ -149,6 +170,22 @@ fn initial_bounds(cx: &App) -> Bounds<Pixels> {
         }
     }
     Bounds::centered(None, size(px(1320.), px(820.)), cx)
+}
+
+/// Registers this window so other programs can find and control it.
+fn start_control(
+    instance: control::server::SharedInstance,
+    tx: control::ControlSender,
+) -> Option<control::server::Server> {
+    let dir = control::instance_dir()?;
+    let key = std::process::id().to_string();
+    match control::server::Server::start(&dir, &key, instance, tx) {
+        Ok(server) => Some(server),
+        Err(e) => {
+            log::warn!("remote control is off: {e}");
+            None
+        }
+    }
 }
 
 fn save_session(workspace: &Entity<Workspace>, cx: &mut App) {

@@ -234,6 +234,10 @@ pub struct Document {
     /// Saved view file, if the view came from or was saved to one.
     pub view_path: Option<PathBuf>,
     fit_pending: bool,
+    /// A range to show and a time to reveal, asked for before the waveform
+    /// area had a width. The first width applies them.
+    pending_range: Option<(f64, f64)>,
+    pending_reveal: Option<Time>,
     anchor: Option<RowId>,
     /// The moving end of a keyboard selection.
     lead: Option<RowId>,
@@ -276,6 +280,8 @@ impl Document {
             default_radix,
             view_path: None,
             fit_pending: true,
+            pending_range: None,
+            pending_reveal: None,
             anchor: None,
             lead: None,
             view_height: 0.0,
@@ -342,18 +348,31 @@ impl Document {
     // Layout -------------------------------------------------------------
 
     /// Called with the laid out width of the waveform area. Fits the view
-    /// the first time a width is known.
+    /// the first time a width is known, then applies what was asked for
+    /// before that.
     pub fn set_wave_width(&mut self, width: f64) {
-        if width <= 0.0 || (width - self.wave_width).abs() < 0.5 && !self.fit_pending {
+        let pending = self.fit_pending || self.pending_range.is_some() || self.pending_reveal.is_some();
+        if width <= 0.0 || (width - self.wave_width).abs() < 0.5 && !pending {
             return;
         }
         self.wave_width = width;
-        if self.fit_pending {
-            self.viewport = Viewport::fit(self.span(), width);
-            self.fit_pending = false;
+        let span = self.span();
+        if std::mem::take(&mut self.fit_pending) {
+            self.viewport = Viewport::fit(span, width);
         } else {
-            self.viewport.clamp(width, self.span());
+            self.viewport.clamp(width, span);
         }
+        if let Some((a, b)) = self.pending_range.take() {
+            self.viewport.show_range(a, b, width, span);
+        }
+        if let Some(t) = self.pending_reveal.take() {
+            self.viewport.reveal(t as f64, 40.0, width, span);
+        }
+    }
+
+    /// No width is known yet, so viewport changes have to wait for one.
+    fn unlaid(&self) -> bool {
+        self.wave_width <= 0.0
     }
 
     /// Called with the laid out height of the rows area and the row height.
@@ -741,6 +760,15 @@ impl Document {
         });
     }
 
+    /// Removes rows in one undo step, and everything inside the groups
+    /// among them.
+    pub fn remove_rows(&mut self, ids: &HashSet<RowId>) {
+        self.undoable(|d| {
+            let units = outline::units(&d.rows, |i| ids.contains(&d.rows[i].id));
+            d.remove_units(&units);
+        });
+    }
+
     fn remove_units(&mut self, units: &[std::ops::Range<usize>]) {
         let mut keep = vec![true; self.rows.len()];
         for u in units {
@@ -1073,17 +1101,30 @@ impl Document {
     }
 
     pub fn zoom_fit(&mut self) {
-        self.viewport = Viewport::fit(self.span(), self.wave_width.max(1.0));
+        if self.unlaid() {
+            self.fit_pending = true;
+            self.pending_range = None;
+            return;
+        }
+        self.viewport = Viewport::fit(self.span(), self.wave_width);
     }
 
     pub fn show_range(&mut self, a: f64, b: f64) {
+        if self.unlaid() {
+            self.pending_range = Some((a, b));
+            return;
+        }
         let span = self.span();
-        self.viewport.show_range(a, b, self.wave_width.max(1.0), span);
+        self.viewport.show_range(a, b, self.wave_width, span);
     }
 
     fn reveal(&mut self, t: Time) {
+        if self.unlaid() {
+            self.pending_reveal = Some(t);
+            return;
+        }
         let span = self.span();
-        self.viewport.reveal(t as f64, 40.0, self.wave_width.max(1.0), span);
+        self.viewport.reveal(t as f64, 40.0, self.wave_width, span);
     }
 
     pub fn clamp_time(&self, t: f64) -> Time {
@@ -1186,7 +1227,8 @@ impl Document {
 
     pub fn to_view_file(&self) -> ViewFile {
         let mut v = ViewFile::new();
-        v.viewport = (!self.fit_pending).then_some(self.viewport);
+        let settled = !self.fit_pending && self.pending_range.is_none();
+        v.viewport = settled.then_some(self.viewport);
         v.cursor = self.cursor;
         v.baseline = self.baseline;
         v.signals = self
@@ -1267,6 +1309,8 @@ impl Document {
         if let Some(vp) = view.viewport {
             self.viewport = vp;
             self.fit_pending = false;
+            self.pending_range = None;
+            self.pending_reveal = None;
             if self.wave_width > 0.0 {
                 let span = self.span();
                 self.viewport.clamp(self.wave_width, span);
@@ -1505,6 +1549,45 @@ mod tests {
             let last = d.rows[2].id;
             d.remove_row(last);
             assert!(!d.redo(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn view_changes_before_layout_wait_for_a_width(cx: &mut TestAppContext) {
+        let (early, _) = open(cx);
+        let (late, _) = open(cx);
+        let range = |d: &Document| {
+            let span = d.span();
+            let quarter = span.len() / 4.0;
+            (span.start as f64 + quarter, span.start as f64 + 2.0 * quarter)
+        };
+        let asked_early = early.update(cx, |d, _| {
+            let (a, b) = range(d);
+            d.show_range(a, b);
+            d.set_wave_width(400.0);
+            d.viewport
+        });
+        let asked_late = late.update(cx, |d, _| {
+            d.set_wave_width(400.0);
+            let fitted = d.viewport;
+            let (a, b) = range(d);
+            d.show_range(a, b);
+            assert_ne!(d.viewport, fitted);
+            d.viewport
+        });
+        assert_eq!(asked_early, asked_late);
+    }
+
+    #[gpui_kit::test]
+    fn removing_rows_is_one_step(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..3], None, cx);
+            let ids = [d.rows[0].id, d.rows[2].id].into_iter().collect();
+            d.remove_rows(&ids);
+            assert_eq!(d.rows.len(), 1);
+            assert!(d.undo(cx));
+            assert_eq!(d.rows.len(), 3);
         });
     }
 

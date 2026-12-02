@@ -1,8 +1,10 @@
 //! The root view: title bar, sidebar, waveform area, status bar and the
 //! open / reload / save flows.
 
+mod remote;
+
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,10 +17,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use weft_core::control::{Instance, PROTOCOL};
 use weft_core::view_file::{self, ViewFile};
 use weft_core::{OpenOptions, Progress, Waveform};
 
 use crate::actions::*;
+use crate::control::server::{SharedInstance, lock};
+use crate::control::{ControlRequest, now_ms};
 use crate::document::{Document, DocumentEvent};
 use crate::settings::{Settings, Store, ThemePreference};
 use crate::ui::hierarchy::HierarchyPanel;
@@ -80,6 +85,12 @@ pub struct Workspace {
     loaded_stamp: Option<FileStamp>,
     /// A change arrived while a load was running.
     reload_pending: bool,
+    /// What this window tells other programs about itself.
+    instance: SharedInstance,
+    /// Remote `open` and `reload` commands, answered when the load ends.
+    load_waiters: Vec<ControlRequest>,
+    /// Remote commands that arrived during a load, run after it.
+    queued: Vec<ControlRequest>,
     _doc_subscriptions: Vec<Subscription>,
     _ticker: Option<Task<()>>,
 }
@@ -100,6 +111,13 @@ impl Workspace {
         .detach();
         cx.observe_global_in::<Store>(window, |this, window, cx| this.settings_changed(window, cx))
             .detach();
+        // Commands without a target go to the window used last.
+        cx.observe_window_activation(window, |this, window, _| {
+            if window.is_window_active() {
+                lock(&this.instance).last_active = now_ms();
+            }
+        })
+        .detach();
         let split = cx.new(|_| ResizableState::default());
         cx.subscribe(&split, |_, split, _: &ResizablePanelEvent, cx| {
             if let Some(width) = split.read(cx).sizes().first().copied() {
@@ -120,6 +138,16 @@ impl Workspace {
             applied: Store::settings(cx).clone(),
             loaded_stamp: None,
             reload_pending: false,
+            instance: Arc::new(Mutex::new(Instance {
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                protocol: PROTOCOL,
+                file: None,
+                loading: false,
+                last_active: now_ms(),
+            })),
+            load_waiters: Vec::new(),
+            queued: Vec::new(),
             _doc_subscriptions: Vec::new(),
             _ticker: None,
         }
@@ -158,6 +186,10 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn instance(&self) -> SharedInstance {
+        self.instance.clone()
+    }
+
     /// Applies `f` to the open document, if any, and repaints.
     fn with_doc(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Document)) {
         if let Some(doc) = &self.doc {
@@ -171,27 +203,29 @@ impl Workspace {
     // Opening ------------------------------------------------------------
 
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = self.try_open_path(path, window, cx) {
+            self.error(e, window, cx);
+        }
+    }
+
+    /// Starts loading a waveform, or a view and its waveform.
+    fn try_open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let is_view = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case(view_file::EXTENSION));
-        if is_view {
-            match ViewFile::load(&path) {
-                Ok(view) => match view.waveform_path(&path) {
-                    Some(wave_path) => self.start_load(
-                        wave_path,
-                        OpenIntent::Fresh {
-                            view: Some((view, path)),
-                        },
-                        window,
-                        cx,
-                    ),
-                    None => self.error("This view file does not name a waveform.", window, cx),
-                },
-                Err(e) => self.error(format!("{e:#}"), window, cx),
-            }
-        } else {
+        if !is_view {
             self.start_load(path, OpenIntent::Fresh { view: None }, window, cx);
+            return Ok(());
         }
+        let view = ViewFile::load(&path).map_err(|e| format!("{e:#}"))?;
+        let wave_path = view
+            .waveform_path(&path)
+            .ok_or("This view file does not name a waveform.")?;
+        let intent = OpenIntent::Fresh {
+            view: Some((view, path)),
+        };
+        self.start_load(wave_path, intent, window, cx);
+        Ok(())
     }
 
     fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -215,6 +249,9 @@ impl Workspace {
     }
 
     fn start_load(&mut self, path: PathBuf, intent: OpenIntent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading.is_some() {
+            self.control_superseded(&path);
+        }
         // Taken before reading, so a write that lands during the load still
         // counts as a change afterwards.
         self.loaded_stamp = FileStamp::of(&path);
@@ -233,6 +270,7 @@ impl Workspace {
                 this.update_in(cx, |this, window, cx| {
                     this.loading = None;
                     let reloading = matches!(intent, OpenIntent::Reload);
+                    let outcome = result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
                     match result {
                         Ok(wave) => this.finish_load(path, Arc::new(wave), intent, window, cx),
                         // A file caught halfway through a rewrite fails to
@@ -257,6 +295,7 @@ impl Workspace {
                     if std::mem::take(&mut this.reload_pending) {
                         this.reload_if_changed(window, cx);
                     }
+                    this.control_loaded(outcome, window, cx);
                     cx.notify();
                 })
                 .ok();
@@ -267,6 +306,7 @@ impl Workspace {
             progress,
             _task: task,
         });
+        self.publish_instance(cx);
         self.ensure_ticker(cx);
         cx.notify();
     }
@@ -434,6 +474,7 @@ impl Workspace {
         self.waves = None;
         self.watcher = None;
         self._doc_subscriptions.clear();
+        self.publish_instance(cx);
         window.set_window_title("Weft");
         cx.notify();
     }

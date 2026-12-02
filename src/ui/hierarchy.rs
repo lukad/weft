@@ -21,7 +21,7 @@ const ROW_HEIGHT: f32 = 24.0;
 const INDENT: f32 = 14.0;
 const MAX_RESULTS: usize = 5000;
 /// Imports of more signals than this ask first, since every one is loaded.
-const LARGE_IMPORT: usize = 2000;
+pub const LARGE_IMPORT: usize = 2000;
 
 #[derive(Clone)]
 enum Item {

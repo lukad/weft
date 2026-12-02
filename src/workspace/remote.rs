@@ -1,0 +1,291 @@
+//! Commands from other programs, applied to the open file. The transport is
+//! in `crate::control`, the protocol in `weft_core::control`.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::*;
+use weft_core::Time;
+use weft_core::control::{self, Command, Match, Reply, TimeArg};
+use weft_core::model::Hierarchy;
+use weft_core::view_file::{self, ViewFile};
+
+use super::{Workspace, group_thousands};
+use crate::control::ControlRequest;
+use crate::control::server::lock;
+use crate::document::{Document, OutlineItem, Row};
+use crate::ui::hierarchy::{LARGE_IMPORT, scope_outline};
+
+impl Workspace {
+    /// Applies a command. Ones that need the file wait while it loads, and
+    /// `open` answers once its load is over.
+    pub fn handle_control(&mut self, request: ControlRequest, window: &mut Window, cx: &mut Context<Self>) {
+        match &request.command {
+            Command::Hello => {
+                let mut reply = Reply::ok();
+                reply.instance = Some(lock(&self.instance).clone());
+                request.answer(reply);
+            }
+            Command::Open { path } => {
+                let path = path.clone();
+                self.control_open(path, request, window, cx);
+            }
+            _ if self.loading.is_some() => self.queued.push(request),
+            _ => self.control_file(request, window, cx),
+        }
+    }
+
+    fn control_open(&mut self, path: PathBuf, request: ControlRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if !path.is_file() {
+            request.answer(Reply::error(format!("{} is not a file", path.display())));
+            return;
+        }
+        window.activate_window();
+        let is_view = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(view_file::EXTENSION));
+        let loading_it = self.loading.as_ref().is_some_and(|l| same_file(&l.path, &path));
+        let showing_it = self.doc.as_ref().is_some_and(|d| same_file(&d.read(cx).path, &path));
+        if is_view || !(loading_it || showing_it) {
+            if let Err(e) = self.try_open_path(path, window, cx) {
+                self.error(e.clone(), window, cx);
+                request.answer(Reply::error(e));
+                return;
+            }
+        } else if showing_it {
+            self.reload_if_changed(window, cx);
+        }
+        if self.loading.is_some() {
+            self.load_waiters.push(request);
+        } else {
+            request.answer(Reply::ok());
+        }
+    }
+
+    /// Commands on the open file.
+    fn control_file(&mut self, request: ControlRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.clone() else {
+            request.answer(Reply::error("no file is open"));
+            return;
+        };
+        match &request.command {
+            Command::Add { paths, recursive, all } => {
+                let (paths, recursive, all) = (paths.clone(), *recursive, *all);
+                add(doc, paths, recursive, all, request, cx);
+            }
+            Command::Reload => {
+                self.reload(window, cx);
+                self.load_waiters.push(request);
+            }
+            command => {
+                let reply = doc.update(cx, |d, cx| {
+                    let reply = apply(d, command, cx);
+                    cx.notify();
+                    reply
+                });
+                request.answer(reply.unwrap_or_else(Reply::error));
+            }
+        }
+    }
+
+    /// Called when a load ends, with its error if it failed.
+    pub(super) fn control_loaded(&mut self, outcome: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.publish_instance(cx);
+        for waiter in std::mem::take(&mut self.load_waiters) {
+            waiter.answer(match &outcome {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::error(e.clone()),
+            });
+        }
+        // Ones that find a new load running wait for that one.
+        for request in std::mem::take(&mut self.queued) {
+            self.handle_control(request, window, cx);
+        }
+    }
+
+    /// A newer open replaced a load that someone was waiting for.
+    pub(super) fn control_superseded(&mut self, by: &Path) {
+        for waiter in std::mem::take(&mut self.load_waiters) {
+            waiter.answer(Reply::error(format!(
+                "{} was opened before this file finished loading",
+                by.display()
+            )));
+        }
+    }
+
+    /// Keeps what `hello` reports in step with the window.
+    pub(super) fn publish_instance(&self, cx: &App) {
+        let file = self.doc.as_ref().map(|d| {
+            let path = d.read(cx).path.clone();
+            dunce::canonicalize(&path).unwrap_or(path)
+        });
+        let mut instance = lock(&self.instance);
+        instance.file = file;
+        instance.loading = self.loading.is_some();
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// The commands that finish right away.
+fn apply(d: &mut Document, command: &Command, cx: &mut Context<Document>) -> Result<Reply, String> {
+    match command {
+        Command::Goto { time } => {
+            let t = resolve(d, time)?;
+            d.move_cursor_to(t);
+        }
+        Command::Zoom { start, end } => {
+            let (a, b) = (resolve(d, start)?, resolve(d, end)?);
+            if b <= a {
+                return Err("the end of the range has to come after its start".into());
+            }
+            d.show_range(a as f64, b as f64);
+        }
+        Command::ZoomFit => d.zoom_fit(),
+        Command::Marker { time, name } => {
+            let t = resolve(d, time)?;
+            let id = d.add_marker(t);
+            if let Some(name) = name {
+                d.rename_marker(id, name.clone().into());
+            }
+        }
+        Command::Remove { paths } => return Ok(remove(d, paths)),
+        Command::View { path } => {
+            let view = ViewFile::load(path).map_err(|e| format!("{e:#}"))?;
+            d.apply_view(&view, cx);
+            d.view_path = Some(path.clone());
+        }
+        Command::Hello | Command::Open { .. } | Command::Add { .. } | Command::Reload => {
+            return Err("this command is handled elsewhere".into());
+        }
+    }
+    Ok(Reply::ok())
+}
+
+/// A time in the file's timescale, kept inside the file's span.
+fn resolve(d: &Document, time: &TimeArg) -> Result<Time, String> {
+    let t = time.resolve(&d.time_format())?;
+    Ok(d.clamp_time(t as f64))
+}
+
+fn remove(d: &mut Document, paths: &[String]) -> Reply {
+    let mut used = vec![false; paths.len()];
+    let mut ids = HashSet::new();
+    for row in &d.rows {
+        let Some(signal) = row.as_signal() else {
+            continue;
+        };
+        for (i, pattern) in paths.iter().enumerate() {
+            if control::path_matches(pattern, &signal.path) {
+                used[i] = true;
+                ids.insert(row.id);
+            }
+        }
+    }
+    let warnings: Vec<String> = paths
+        .iter()
+        .zip(&used)
+        .filter(|(_, used)| !**used)
+        .map(|(p, _)| format!("no row matches \"{p}\""))
+        .collect();
+    if ids.is_empty() {
+        return Reply {
+            warnings,
+            ..Reply::error("nothing to remove")
+        };
+    }
+    d.remove_rows(&ids);
+    Reply {
+        count: Some(ids.len()),
+        warnings,
+        ..Reply::ok()
+    }
+}
+
+/// Matches the patterns off the UI thread, then adds what they found.
+fn add(doc: Entity<Document>, paths: Vec<String>, recursive: bool, all: bool, request: ControlRequest, cx: &mut App) {
+    let wave = doc.read(cx).wave.clone();
+    let doc = doc.downgrade();
+    cx.spawn(async move |cx| {
+        let found = cx
+            .background_spawn(async move { find(&wave.hierarchy, &paths, recursive) })
+            .await;
+        let reply = doc
+            .update(cx, |d, cx| {
+                let reply = insert(d, found, all, cx);
+                cx.notify();
+                reply
+            })
+            .unwrap_or_else(|_| Reply::error("the file was closed"));
+        request.answer(reply);
+    })
+    .detach();
+}
+
+struct Found {
+    items: Vec<(u8, OutlineItem)>,
+    warnings: Vec<String>,
+}
+
+/// Signals come in as they are, scopes as groups like the signal browser
+/// adds them.
+fn find(h: &Hierarchy, paths: &[String], recursive: bool) -> Found {
+    let matched = control::match_paths(h, paths);
+    let mut warnings: Vec<String> = matched
+        .unmatched
+        .iter()
+        .map(|p| format!("nothing matches \"{p}\""))
+        .collect();
+    let mut items = Vec::new();
+    for m in matched.items {
+        match m {
+            Match::Var(v) => items.push((0, OutlineItem::Var(v))),
+            Match::Scope(s) => {
+                let outline = scope_outline(h, s, recursive);
+                if outline.is_empty() {
+                    warnings.push(format!(
+                        "{} has no signals of its own, add it recursively to get its submodules",
+                        h.scope_path(s)
+                    ));
+                }
+                items.extend(outline);
+            }
+        }
+    }
+    Found { items, warnings }
+}
+
+fn insert(d: &mut Document, found: Found, all: bool, cx: &mut Context<Document>) -> Reply {
+    let Found { items, warnings } = found;
+    if items.is_empty() {
+        return Reply {
+            warnings,
+            ..Reply::error("nothing to add")
+        };
+    }
+    // Plain signals already on screen stay where they are. Groups bring
+    // all of theirs.
+    let shown: HashSet<_> = d.rows.iter().filter_map(Row::var).collect();
+    let items: Vec<_> = items
+        .into_iter()
+        .filter(|(depth, item)| !matches!(item, OutlineItem::Var(v) if *depth == 0 && shown.contains(v)))
+        .collect();
+    let count = items.iter().filter(|(_, i)| matches!(i, OutlineItem::Var(_))).count();
+    if count > LARGE_IMPORT && !all {
+        return Reply::error(format!(
+            "that adds {} signals and loads every one of them, pass --all to go ahead",
+            group_thousands(count)
+        ));
+    }
+    if !items.is_empty() {
+        d.add_outline(&items, None, cx);
+    }
+    Reply {
+        count: Some(count),
+        warnings,
+        ..Reply::ok()
+    }
+}
