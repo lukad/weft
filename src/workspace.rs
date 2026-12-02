@@ -77,6 +77,8 @@ pub struct Workspace {
     split: Entity<ResizableState>,
     watcher: Option<FileWatcher>,
     markers_open: bool,
+    /// Whether the signal browser is shown beside the waves.
+    sidebar_open: bool,
     /// The menus on Windows and Linux, shown in the title bar.
     menu_bar: Option<Entity<AppMenuBar>>,
     /// The settings last applied, to tell what a store change touched.
@@ -134,6 +136,7 @@ impl Workspace {
             split,
             watcher: None,
             markers_open: false,
+            sidebar_open: !Store::global(cx).state.sidebar_hidden,
             menu_bar: menus::menu_bar(cx),
             applied: Store::settings(cx).clone(),
             loaded_stamp: None,
@@ -543,6 +546,23 @@ impl Workspace {
         }
     }
 
+    fn set_sidebar_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open == self.sidebar_open {
+            return;
+        }
+        // Focus inside a hidden browser would leave the keys going nowhere.
+        if !open
+            && let (Some(hierarchy), Some(waves)) = (&self.hierarchy, &self.waves)
+            && hierarchy.focus_handle(cx).contains_focused(window, cx)
+        {
+            let focus = waves.read(cx).focus_handle().clone();
+            focus.focus(window, cx);
+        }
+        self.sidebar_open = open;
+        Store::remember_sidebar_hidden(cx, !open);
+        cx.notify();
+    }
+
     fn error(&mut self, message: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
         window.push_notification(Notification::error(message.into()).autohide(false), cx);
         cx.notify();
@@ -581,6 +601,14 @@ impl Workspace {
                     h_flex()
                         .gap_2()
                         .items_center()
+                        .when(has_doc, |this| {
+                            let (icon, tip) = if self.sidebar_open {
+                                (Icon::PanelLeftClose, "Hide signal browser")
+                            } else {
+                                (Icon::PanelLeftOpen, "Show signal browser")
+                            };
+                            this.child(tool("sidebar", icon, tip, Box::new(ToggleSidebar)))
+                        })
                         .child(
                             div()
                                 .text_sm()
@@ -860,6 +888,7 @@ impl Render for Workspace {
                         resizable_panel()
                             .size(px(sidebar_width))
                             .size_range(px(180.)..px(640.))
+                            .visible(self.sidebar_open)
                             .child(hierarchy.clone()),
                     )
                     .child(resizable_panel().child(waves.clone()))
@@ -888,8 +917,14 @@ impl Render for Workspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                if let Some(h) = &this.hierarchy {
+                if let Some(h) = this.hierarchy.clone() {
+                    this.set_sidebar_open(true, window, cx);
                     h.update(cx, |h, cx| h.focus_search(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                if this.doc.is_some() {
+                    this.set_sidebar_open(!this.sidebar_open, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusWaves, window, cx| {

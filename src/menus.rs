@@ -92,6 +92,7 @@ fn menus(cx: &App) -> Vec<Menu> {
             MenuItem::action("Zoom to Fit", ZoomFit),
             MenuItem::separator(),
             MenuItem::action("Find Signal", FocusSearch),
+            MenuItem::action("Toggle Signal Browser", ToggleSidebar),
             MenuItem::separator(),
             MenuItem::action("Toggle Light and Dark", ToggleTheme),
         ]),

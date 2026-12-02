@@ -92,6 +92,7 @@ pub struct AppState {
     pub recent: Vec<PathBuf>,
     pub window: Option<WindowGeometry>,
     pub sidebar_width: Option<f32>,
+    pub sidebar_hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -207,6 +208,12 @@ impl Store {
     /// Remembers the sidebar width in memory, like the window frame.
     pub fn remember_sidebar(cx: &mut App, width: f32) {
         cx.global_mut::<Self>().state.sidebar_width = Some(width.round());
+    }
+
+    /// Remembers whether the signal browser is hidden, for new windows and
+    /// the next run.
+    pub fn remember_sidebar_hidden(cx: &mut App, hidden: bool) {
+        cx.global_mut::<Self>().state.sidebar_hidden = hidden;
     }
 
     /// Moves `path` to the front of the recent list.
