@@ -42,6 +42,7 @@ actions!(
         ExtendNextRow,
         MoveRowsUp,
         MoveRowsDown,
+        ShowMarkers,
     ]
 );
 
@@ -79,6 +80,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", CursorStart, waves),
         KeyBinding::new("end", CursorEnd, waves),
         KeyBinding::new("m", AddMarker, waves),
+        KeyBinding::new("shift-m", ShowMarkers, waves),
         KeyBinding::new("[", PrevMarker, waves),
         KeyBinding::new("]", NextMarker, waves),
         KeyBinding::new("backspace", RemoveSelected, waves),

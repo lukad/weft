@@ -492,6 +492,10 @@ impl Document {
         }
     }
 
+    pub fn remove_marker(&mut self, id: u32) {
+        self.markers.retain(|m| m.id != id);
+    }
+
     pub fn jump_marker(&mut self, forward: bool) {
         let from = self.cursor.unwrap_or(self.span().start);
         let target = if forward {

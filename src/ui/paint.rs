@@ -580,6 +580,18 @@ fn paint_overlay(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
         let (a, b) = (xa.min(xb).max(c.left), xa.max(xb).min(c.right));
         if b > a {
             c.quad(window, a, top, b - a, RULER_HEIGHT, colors.baseline.opacity(0.14));
+            // The delta, centered, when it clears the cursor pill at one end.
+            let label = c.f.time_format.format_delta(cur as i128 - base as i128);
+            let w = c.text_width(label.chars().count());
+            let pill = c.text_width(c.f.time_format.format(cur).chars().count()) + 10.0;
+            if b - a > w + pill + 16.0 {
+                let x = if xb > xa {
+                    a + (b - a - pill / 2.0 - w) / 2.0
+                } else {
+                    a + pill / 2.0 + (b - a - pill / 2.0 - w) / 2.0
+                };
+                c.text(window, cx, label, (c.px.snap(x), top + 3.5), colors.baseline, small);
+            }
         }
     }
 

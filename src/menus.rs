@@ -57,6 +57,7 @@ pub fn set(cx: &mut App) {
             MenuItem::action("Add Marker at Cursor", AddMarker),
             MenuItem::action("Previous Marker", PrevMarker),
             MenuItem::action("Next Marker", NextMarker),
+            MenuItem::action("Show Markers", ShowMarkers),
             MenuItem::action("Remove All Markers", ClearMarkers),
         ]),
         Menu::new("Signal").items([

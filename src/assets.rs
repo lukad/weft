@@ -18,6 +18,7 @@ gpui_kit::assets::icon_assets!(
         StepForward,
         Flag,
         MapPin,
+        Pencil,
         AudioWaveform,
         Activity,
         ListTree,

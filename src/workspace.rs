@@ -21,6 +21,7 @@ use crate::actions::*;
 use crate::document::{Document, DocumentEvent};
 use crate::settings::{Store, ThemePreference};
 use crate::ui::hierarchy::HierarchyPanel;
+use crate::ui::markers::markers_button;
 use crate::ui::wave_view::WaveView;
 use crate::watch::FileWatcher;
 use crate::{menus, preferences, theme};
@@ -49,6 +50,7 @@ pub struct Workspace {
     loading: Option<Loading>,
     split: Entity<ResizableState>,
     watcher: Option<FileWatcher>,
+    markers_open: bool,
     _doc_subscriptions: Vec<Subscription>,
     _ticker: Option<Task<()>>,
 }
@@ -75,6 +77,7 @@ impl Workspace {
             loading: None,
             split: cx.new(|_| ResizableState::default()),
             watcher: None,
+            markers_open: false,
             _doc_subscriptions: Vec::new(),
             _ticker: None,
         }
@@ -438,6 +441,22 @@ impl Workspace {
                                 .child(tool("next-edge", Icon::StepForward, "Next edge", Box::new(NextEdge)))
                                 .child(tool("marker", Icon::Flag, "Add marker", Box::new(AddMarker)))
                         })
+                        .when_some(self.doc.clone(), |this, doc| {
+                            let view = cx.entity().downgrade();
+                            this.child(markers_button(
+                                doc,
+                                self.markers_open,
+                                move |open, _, cx| {
+                                    let open = *open;
+                                    view.update(cx, |this, cx| {
+                                        this.markers_open = open;
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                },
+                                cx,
+                            ))
+                        })
                         .child(divider(cx))
                         .child(tool(
                             "theme",
@@ -739,6 +758,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &PrevMarker, _, cx| this.with_doc(cx, |d| d.jump_marker(false))))
             .on_action(cx.listener(|this, _: &NextMarker, _, cx| this.with_doc(cx, |d| d.jump_marker(true))))
+            .on_action(cx.listener(|this, _: &ShowMarkers, _, cx| {
+                if this.doc.is_some() {
+                    this.markers_open = !this.markers_open;
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ClearMarkers, _, cx| this.with_doc(cx, |d| d.markers.clear())))
             .on_action(cx.listener(|this, _: &RemoveSelected, _, cx| this.with_doc(cx, |d| d.remove_selected())))
             .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| this.with_doc(cx, |d| d.select_all())))

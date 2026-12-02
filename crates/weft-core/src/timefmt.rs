@@ -53,7 +53,11 @@ impl TimeFormat {
 
     /// A signed difference, like `+12 ns`.
     pub fn format_delta(&self, d: i128) -> String {
-        let sign = if d < 0 { "-" } else { "+" };
+        let sign = match d.signum() {
+            -1 => "-",
+            0 => "",
+            _ => "+",
+        };
         format!("{sign}{}", self.format_f(d.unsigned_abs() as f64))
     }
 
@@ -144,6 +148,7 @@ mod tests {
     fn deltas() {
         assert_eq!(ps().format_delta(-1500), "-1.5 ns");
         assert_eq!(ps().format_delta(20), "+20 ps");
+        assert_eq!(ps().format_delta(0), "0 ps");
     }
 
     #[test]
