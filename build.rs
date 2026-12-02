@@ -1,10 +1,10 @@
-//! Embeds the Windows resources into `weft.exe`: the app icon, the manifest
-//! (per-monitor DPI awareness, common controls 6) and version info. Other
-//! platforms get these from their packages instead.
+//! Embeds the Windows resources into `weft.exe`: the app icon and version info.
+//! The manifest (per-monitor DPI awareness, common controls 6) comes from
+//! gpui, whose resource library lands in every binary that links it. Other
+//! platforms get the icon and version from their packages instead.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=packaging/windows/weft.manifest");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         windows::embed();
     }
@@ -24,7 +24,6 @@ mod windows {
         println!("cargo:rerun-if-changed={}", icon.display());
 
         let mut res = winresource::WindowsResource::new();
-        res.set_manifest_file("packaging/windows/weft.manifest");
         res.set("FileDescription", "Weft");
         res.set("ProductName", "Weft");
         res.set("OriginalFilename", "weft.exe");

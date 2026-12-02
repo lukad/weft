@@ -11,8 +11,8 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 - `src/`: the GPUI app. Entry point, actions/keymap, menus, settings, theme, document state and the UI views.
 - `assets/icon/weft.svg`: the app icon, the single source for every icon format. Edit the SVG, never the renders.
 - `xtask/`: build tasks run with `cargo xtask` (alias in `.cargo/config.toml`).
-- `packaging/`: per-platform packaging scripts and metadata, the Homebrew cask template, and the Windows
-  manifest that `build.rs` embeds with the icon and version info.
+- `packaging/`: per-platform packaging scripts and metadata, and the Homebrew cask template. `build.rs` embeds
+  the icon and version info into `weft.exe`. gpui brings the Windows manifest, so never add a second one.
 - `.github/workflows/`: `ci.yml` (fmt, clippy, tests on macOS, Windows, Linux) and `release.yml`.
 
 ## Commands
