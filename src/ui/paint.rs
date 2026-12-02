@@ -377,7 +377,7 @@ fn paint_row(c: &Ctx, row: &RowPaint, y: f32, window: &mut Window, cx: &mut App)
         return;
     }
     if let Some(lane) = &row.analog {
-        paint_analog(c, row, lane, signal.as_ref(), y, window);
+        paint_analog(c, row, lane, signal.as_ref(), y, window, cx);
         return;
     }
     let (top, bottom) = padded(c, y, row.height);
@@ -765,24 +765,12 @@ fn paint_bus<'a>(
                 // Center the label in the visible part of the value.
                 let vx0 = (x0 + slant).max(c.left) + 3.0;
                 let vx1 = (x1 - slant).min(c.right) - 3.0;
-                let avail = vx1 - vx0;
-                let fits = (avail / c.f.char_width).floor() as usize;
-                if fits < 1 {
+                if vx1 - vx0 < c.f.char_width {
                     continue;
                 }
-                let text = format_value(&value, &row.format, &ctx);
-                let count = text.chars().count();
-                let text = if count <= fits {
-                    text
-                } else if fits >= 3 {
-                    let mut t: String = text.chars().take(fits - 1).collect();
-                    t.push('\u{2026}');
-                    t
-                } else {
-                    continue;
-                };
-                let w = c.text_width(text.chars().count());
-                labels.push((text, vx0 + (avail - w) / 2.0, color));
+                if let Some((text, x)) = fit_label(c, format_value(&value, &row.format, &ctx), vx0, vx1) {
+                    labels.push((text, x, color));
+                }
             }
         }
     }
@@ -794,6 +782,25 @@ fn paint_bus<'a>(
     for (text, x, color) in labels {
         c.text(window, cx, text, (c.px.snap(x), ty), color, text_size);
     }
+}
+
+/// `text` centered between `x0` and `x1`, cut short with an ellipsis when it
+/// is too long, or `None` when there is no room for that either.
+fn fit_label(c: &Ctx, text: String, x0: f32, x1: f32) -> Option<(String, f32)> {
+    let avail = x1 - x0;
+    let fits = (avail / c.f.char_width).floor().max(0.0) as usize;
+    let count = text.chars().count();
+    let text = if count <= fits {
+        text
+    } else if fits >= 3 {
+        let mut t: String = text.chars().take(fits - 1).collect();
+        t.push('\u{2026}');
+        t
+    } else {
+        return None;
+    };
+    let w = c.text_width(text.chars().count());
+    Some((text, x0 + (avail - w) / 2.0))
 }
 
 // Analog -----------------------------------------------------------------------
@@ -863,7 +870,15 @@ fn analog_plot(
 /// column spans the smallest to the largest value under it, read from the
 /// envelope. Columns are logical pixels: device pixel columns cost twice the
 /// quads on a Retina screen for little to see.
-fn paint_analog(c: &Ctx, row: &RowPaint, lane: &AnalogLane, signal: &dyn SignalData, y: f32, window: &mut Window) {
+fn paint_analog(
+    c: &Ctx,
+    row: &RowPaint,
+    lane: &AnalogLane,
+    signal: &dyn SignalData,
+    y: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let (top, bottom) = padded(c, y, row.height);
     let (Some(envelope), Some(plot)) = (&lane.envelope, analog_plot(c, row, lane, signal, top, bottom)) else {
         // Still building: show where the signal has values, as a dense run.
@@ -900,6 +915,16 @@ fn paint_analog(c: &Ctx, row: &RowPaint, lane: &AnalogLane, signal: &dyn SignalD
     // The changes are walked here rather than through `segments`, which
     // would search the dense runs once more only to find where they end.
     let column_dt = c.f.viewport.ticks_per_px;
+    let ctx = FormatContext {
+        enum_map: row.enum_map.as_deref(),
+        time: Some(c.f.time_format),
+    };
+    // An x label is centered on its band. A z is a line through the
+    // middle, so its label sits above it.
+    let size = c.f.font_size;
+    let text_h = size.as_f32() * 1.25;
+    let mid = (plot.top + plot.bottom) / 2.0;
+    let mut labels: Vec<(String, (f32, f32), Hsla)> = Vec::new();
     let mut k = signal.change_at(t0).unwrap_or(0);
     while k < n {
         let start = signal.time_at(k);
@@ -917,7 +942,25 @@ fn paint_analog(c: &Ctx, row: &RowPaint, lane: &AnalogLane, signal: &dyn SignalD
         }
         let value = signal.value(k);
         match to_f64(&value, &row.format) {
-            None => trace.unknown(window, c.x(start as f64), c.x(end as f64), value.unknown()),
+            None => {
+                let kind = value.unknown();
+                if let Some((a, b)) = trace.unknown(window, c.x(start as f64), c.x(end as f64), kind) {
+                    // Named like the bus rows name it, so it reads as a value
+                    // and not as a smudge. Just the letter when that is too long.
+                    let (letter, color, y) = match kind {
+                        Some(Unknown::HighZ) => ("z", colors.z, mid - text_h - 1.0),
+                        _ => ("x", colors.x, mid - text_h / 2.0),
+                    };
+                    let (a, b) = (a + 1.5, b - 1.5);
+                    let label = (b - a >= c.f.char_width)
+                        .then(|| fit_label(c, format_value(&value, &row.format, &ctx), a, b))
+                        .flatten()
+                        .or_else(|| fit_label(c, letter.to_string(), a, b));
+                    if let Some((text, x)) = label {
+                        labels.push((text, (c.px.snap(x), y), color));
+                    }
+                }
+            }
             Some(v) if linear => {
                 // Toward the next value. An unknown one holds this value
                 // until it starts.
@@ -932,6 +975,9 @@ fn paint_analog(c: &Ctx, row: &RowPaint, lane: &AnalogLane, signal: &dyn SignalD
         k += 1;
     }
     trace.finish(window);
+    for (text, at, color) in labels {
+        c.text(window, cx, text, at, color, size);
+    }
 }
 
 /// The top and bottom of the scale of each analog row tall enough to spare
@@ -1068,12 +1114,18 @@ impl Trace<'_> {
         self.last = Some((yb, yb));
     }
 
-    /// An x or z value from `x0` to `x1`. The trace breaks there.
-    fn unknown(&mut self, window: &mut Window, x0: f32, x1: f32, kind: Option<Unknown>) {
+    /// An x or z value from `x0` to `x1`. The trace breaks there. Returns
+    /// the part that is drawn, if any.
+    fn unknown(&mut self, window: &mut Window, x0: f32, x1: f32, kind: Option<Unknown>) -> Option<(f32, f32)> {
         self.flush(window);
+        self.last = None;
+        self.pen = None;
         let c = self.c;
         let colors = c.f.colors;
         let (a, b) = (x0.max(self.drawn_to()), x1.min(c.right));
+        if b <= a {
+            return None;
+        }
         let (top, bottom) = (self.plot.top, self.plot.bottom);
         if matches!(kind, Some(Unknown::HighZ)) {
             c.hline(window, a, b, (top + bottom) / 2.0, TRACE_WIDTH, colors.z);
@@ -1082,8 +1134,7 @@ impl Trace<'_> {
             c.hline(window, a, b, top, 1.0, colors.x);
             c.hline(window, a, b, bottom, 1.0, colors.x);
         }
-        self.last = None;
-        self.pen = None;
+        Some((a, b))
     }
 
     /// Changes too close to draw one by one, from change `k` on: a column
