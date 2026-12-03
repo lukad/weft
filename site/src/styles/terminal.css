@@ -18,7 +18,7 @@
 .term__cmd { display: flex; gap: 10px; color: #ededef; }
 /* the prompt is generated content, so a selected or copied command comes without it */
 .term__cmd::before { content: "$"; content: "$" / ""; flex: none; color: #4fd387; }
-.term__note { color: #6b6b74; margin-left: auto; padding-left: 16px; }
+.term__note { color: #7e7e87; margin-left: auto; padding-left: 16px; }
 .term__note, .term__out { min-width: 0; }
 .term__out { color: #a1a1aa; }
 .term__err { color: #f47174; }

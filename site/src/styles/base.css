@@ -471,15 +471,30 @@ p a:not([class]) { --m-rest: color-mix(in oklab, currentColor 45%, transparent);
     transform: translateY(var(--m-lift)); box-shadow: 0 14px 32px -18px oklch(from var(--bg, #fff) 0 0 0 / calc(0.75 - l * 0.55)); transition-duration: 180ms;
   }
 }
+/* The hero enters once, by CSS from the first paint, so nothing in it waits for a script: the h1 fades
+   up, then the lead, each button and the proof line follow 60 ms apart while the window settles. The
+   head line's html.m-enter leaves a page without script still. The lines move by translate, which adds
+   to the buttons' hover and press transforms instead of replacing them. */
 @media screen and (prefers-reduced-motion: no-preference) {
-  html.m-enter:not(.m-enter-done) .hero[data-enter]:not(.is-entering, .is-entered)
-    :is(h1, h1 ~ *, :has(> h1) ~ *, :has(~ h1)):not(.hero__window, :has(.hero__window)) { opacity: 0; }
-  html.m-enter.m-enter-done .hero[data-enter]:not(.is-entering, .is-entered)
-    :is(h1, h1 ~ *, :has(> h1) ~ *, :has(~ h1)):not(.hero__window) { transition: opacity 400ms var(--m-ease); }
-  html.m-enter .hero[data-enter]:not(.is-still) .hero__window { transition: scale 900ms var(--m-ease-enter); }
-  html.m-enter:not(.m-enter-done) .hero[data-enter]:not(.is-entering, .is-entered) .hero__window { scale: .98; }
-  html.m-enter .hero[data-enter]:not(.is-entered) { overflow: clip; }
+  html.m-enter .hero[data-enter] { animation: hero-clip 1150ms; }
+  html.m-enter .hero[data-enter] h1 { animation: hero-h1 700ms var(--m-ease-enter) 80ms backwards; }
+  html.m-enter .hero[data-enter] :is(.hero__lead, .hero__side .btn, .hero__proof) {
+    animation: hero-line 520ms var(--m-ease-enter) 300ms backwards;
+  }
+  html.m-enter .hero[data-enter] .hero__side .btn:nth-child(1) { animation-delay: 360ms; }
+  html.m-enter .hero[data-enter] .hero__side .btn:nth-child(2) { animation-delay: 420ms; }
+  html.m-enter .hero[data-enter] .hero__side .hero__proof { animation-delay: 480ms; }
+  html.m-enter .hero[data-enter] .hero__side .hero__lead { animation-name: hero-lead; }
+  html.m-enter .hero[data-enter] .hero__window { animation: hero-window 900ms var(--m-ease-enter) backwards; }
 }
+/* the h1 and the lead, the largest paint at one width or another, start at .01 rather than 0: it looks
+   the same, and Chrome counts them as painted from the first frame instead of when the fade ends */
+@keyframes hero-h1 { from { opacity: .01; translate: 0 .35em; } }
+@keyframes hero-lead { from { opacity: .01; translate: 0 12px; } }
+@keyframes hero-line { from { opacity: 0; translate: 0 12px; } }
+@keyframes hero-window { from { scale: .98; } }
+/* the hero clips the rising lines until the entrance is through */
+@keyframes hero-clip { from, to { overflow: clip; } }
 @media (prefers-reduced-motion: reduce) {
   .card:hover, .card--open:hover > .panel, :is(a, .card:has(a)):hover img, :is(.btn--arrow, .link):hover::after, :is(a, button):hover > .m-arrow :is(.m-arrow__head, .m-arrow__stem) { transform: none !important; }
   .m-arrow__stem { opacity: 1; transform: none; }

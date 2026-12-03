@@ -40,7 +40,7 @@ const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site).href;
 <link rel="preload" href={geist} as="font" type="font/woff2" crossorigin>
 <link rel="preload" href={geistMono} as="font" type="font/woff2" crossorigin>
 <Fragment set:html={`<style>${themeCss()}</style>`} />
-<script is:inline>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
+<script is:inline>document.documentElement.classList.add('m-enter')</script>
 </head>
 <body>
 <slot />

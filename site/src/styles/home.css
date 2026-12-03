@@ -121,3 +121,4 @@
 .roll__strip { display: block; will-change: transform; }
 .roll__strip span { display: block; height: 1em; line-height: 1; }
 .roll__ch { display: inline-block; line-height: 1; white-space: pre; font-variant-numeric: normal; }
+.roll__text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

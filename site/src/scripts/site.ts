@@ -1,54 +1,7 @@
-// The page's behaviour, bundled by Astro: the phone menu, the hero's entrance, the rolling figures in
-// #speed and a clean copy from a command line. Without script the page stands as written, and under
-// reduced motion nothing moves.
-const html = document.documentElement;
+// The page's behaviour, bundled by Astro: the phone menu, the rolling figures in #speed and a clean
+// copy from a command line. The hero's entrance is CSS (base.css). Without script the page stands as
+// written, and under reduced motion nothing moves.
 const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-const EASE = 'cubic-bezier(.22, 1, .36, 1)';
-
-/** The hero enters once: the h1 rises, then the lead, each button and the proof line fade up 60 ms
- *  apart while the window settles by CSS (base.css). The head line's html.m-enter hides the words
- *  until this runs, and its 700 ms mark (m-enter-done) shows them by CSS when this file is late. */
-function enter() {
-  const hero = document.querySelector<HTMLElement>('.hero[data-enter]');
-  const h1 = hero?.querySelector('h1');
-  if (!hero || !h1) return;
-  const done = (still = false) => {
-    if (still) hero.classList.add('is-still');
-    hero.classList.add('is-entered');
-  };
-  const late = () => setTimeout(done, 1150);
-  if (!html.classList.contains('m-enter') || reduced() || hero.getBoundingClientRect().bottom < 0) return done(true);
-  if (html.classList.contains('m-enter-done')) return late();
-  const anims: Animation[] = [];
-  let over = false;
-  const finish = () => {
-    if (over) return;
-    over = true;
-    anims.forEach((a) => a.cancel());
-    hero.classList.remove('is-entering');
-    done();
-  };
-  // the fonts first, 250 ms at most, so the h1 does not rise in the fallback face
-  Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 250))]).then(() => {
-    if (html.classList.contains('m-enter-done')) {
-      over = true;
-      return late();
-    }
-    hero.classList.add('is-entering');
-    const rise = { duration: 700, delay: 80, easing: EASE, fill: 'both' as const };
-    anims.push(h1.animate([{ transform: 'translateY(.35em)', opacity: 0 }, { transform: 'none', opacity: 1 }], rise));
-    hero.querySelectorAll('.hero__lead, .hero__side .btn, .hero__proof').forEach((el, k) => {
-      const t = { duration: 520, delay: 300 + Math.min(k, 6) * 60, easing: EASE, fill: 'both' as const };
-      anims.push(
-        el.animate([{ opacity: 0 }, { opacity: 1 }], t),
-        el.animate([{ transform: 'translateY(12px)' }, { transform: 'none' }], { ...t, composite: 'add' }),
-      );
-    });
-    // the window settles by CSS over 1.1 s, and the hero is done when both are through
-    Promise.all([...anims.map((a) => a.finished), new Promise((r) => setTimeout(r, 1150))]).then(finish, finish);
-  });
-  setTimeout(finish, 2400);
-}
 
 /** The phone menu: the toggle opens the sheet, and Escape, a tap on a link in it or a window that
  *  grows past the phone layout closes it. */
@@ -110,9 +63,12 @@ function roll() {
       strips.push({ strip, turns });
       return cell;
     });
-    el.setAttribute('aria-label', text);
+    // a dd may not carry aria-label, so screen readers get the figure as hidden text instead
+    const label = document.createElement('span');
+    label.className = 'roll__text';
+    label.textContent = text;
     el.classList.add('roll');
-    el.replaceChildren(...cells);
+    el.replaceChildren(label, ...cells);
     return strips;
   });
   const run = () =>
@@ -148,7 +104,6 @@ function trimCopy() {
   });
 }
 
-enter();
 menu();
 roll();
 trimCopy();
