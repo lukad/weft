@@ -6,6 +6,12 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.1.2](https://github.com/lukad/weft/compare/v0.1.1...v0.1.2) (2026-12-03)
+
+### Bug Fixes
+
+* linux: show the window icon when running from the AppImage
+
 ## [v0.1.1](https://github.com/lukad/weft/compare/v0.1.0...v0.1.1) (2026-12-03)
 
 ### Improvements
