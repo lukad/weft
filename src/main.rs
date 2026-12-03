@@ -70,7 +70,7 @@ fn main() {
         let mut options = TitleBar::window_options();
         options.window_min_size = Some(size(px(760.), px(440.)));
         options.window_bounds = Some(WindowBounds::Windowed(initial_bounds(cx)));
-        options.app_id = Some("dev.weft.Weft".into());
+        options.app_id = Some("tech.fnord.weft".into());
 
         let (window, workspace) =
             match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(window, cx))) {

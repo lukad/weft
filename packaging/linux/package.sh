@@ -30,12 +30,12 @@ cargo xtask icons "$tmp/icon"
 echo "==> Laying out the install tree"
 usr="$tmp/AppDir/usr"
 install -Dm755 target/release/weft "$usr/bin/weft"
-install -Dm644 packaging/linux/dev.weft.Weft.desktop "$usr/share/applications/dev.weft.Weft.desktop"
-install -Dm644 packaging/linux/dev.weft.Weft.metainfo.xml "$usr/share/metainfo/dev.weft.Weft.metainfo.xml"
+install -Dm644 packaging/linux/tech.fnord.weft.desktop "$usr/share/applications/tech.fnord.weft.desktop"
+install -Dm644 packaging/linux/tech.fnord.weft.metainfo.xml "$usr/share/metainfo/tech.fnord.weft.metainfo.xml"
 for size in 16 24 32 48 64 128 256 512; do
-    install -Dm644 "$tmp/icon/weft-$size.png" "$usr/share/icons/hicolor/${size}x${size}/apps/dev.weft.Weft.png"
+    install -Dm644 "$tmp/icon/weft-$size.png" "$usr/share/icons/hicolor/${size}x${size}/apps/tech.fnord.weft.png"
 done
-install -Dm644 assets/icon/weft.svg "$usr/share/icons/hicolor/scalable/apps/dev.weft.Weft.svg"
+install -Dm644 assets/icon/weft.svg "$usr/share/icons/hicolor/scalable/apps/tech.fnord.weft.svg"
 
 echo "==> Building the tarball"
 name="weft-$version-linux-$arch"
@@ -57,8 +57,8 @@ rm -f "$appimage"
     cd "$tmp"
     APPIMAGE_EXTRACT_AND_RUN=1 LDAI_OUTPUT="$appimage" "$linuxdeploy" \
         --appdir "$tmp/AppDir" \
-        --desktop-file "$usr/share/applications/dev.weft.Weft.desktop" \
-        --icon-file "$usr/share/icons/hicolor/256x256/apps/dev.weft.Weft.png" \
+        --desktop-file "$usr/share/applications/tech.fnord.weft.desktop" \
+        --icon-file "$usr/share/icons/hicolor/256x256/apps/tech.fnord.weft.png" \
         --output appimage
 )
 test -f "$appimage"

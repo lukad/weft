@@ -23,6 +23,8 @@ cask "weft" do
     "~/Library/Application Support/weft",
     "~/Library/Caches/weft",
     "~/Library/Preferences/dev.weft.Weft.plist",
+    "~/Library/Preferences/tech.fnord.weft.plist",
     "~/Library/Saved Application State/dev.weft.Weft.savedState",
+    "~/Library/Saved Application State/tech.fnord.weft.savedState",
   ]
 end

@@ -11,7 +11,7 @@
 	<key>CFBundleIconFile</key>
 	<string>weft</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.weft.Weft</string>
+	<string>tech.fnord.weft</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -43,7 +43,7 @@
 			<string>Default</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>dev.weft.vcd</string>
+				<string>tech.fnord.weft.vcd</string>
 			</array>
 		</dict>
 		<dict>
@@ -55,7 +55,7 @@
 			<string>Default</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>dev.weft.fst</string>
+				<string>tech.fnord.weft.fst</string>
 			</array>
 		</dict>
 		<dict>
@@ -67,7 +67,7 @@
 			<string>Default</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>dev.weft.ghw</string>
+				<string>tech.fnord.weft.ghw</string>
 			</array>
 		</dict>
 		<dict>
@@ -79,7 +79,7 @@
 			<string>Owner</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>dev.weft.view</string>
+				<string>tech.fnord.weft.view</string>
 			</array>
 		</dict>
 	</array>
@@ -87,7 +87,7 @@
 	<array>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>dev.weft.view</string>
+			<string>tech.fnord.weft.view</string>
 			<key>UTTypeDescription</key>
 			<string>Weft View</string>
 			<key>UTTypeIconFile</key>
@@ -109,7 +109,7 @@
 	<array>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>dev.weft.vcd</string>
+			<string>tech.fnord.weft.vcd</string>
 			<key>UTTypeDescription</key>
 			<string>Value Change Dump</string>
 			<key>UTTypeConformsTo</key>
@@ -126,7 +126,7 @@
 		</dict>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>dev.weft.fst</string>
+			<string>tech.fnord.weft.fst</string>
 			<key>UTTypeDescription</key>
 			<string>Fast Signal Trace</string>
 			<key>UTTypeConformsTo</key>
@@ -143,7 +143,7 @@
 		</dict>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>dev.weft.ghw</string>
+			<string>tech.fnord.weft.ghw</string>
 			<key>UTTypeDescription</key>
 			<string>GHDL Waveform</string>
 			<key>UTTypeConformsTo</key>
