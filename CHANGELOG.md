@@ -6,6 +6,12 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.1.3](https://github.com/lukad/weft/compare/v0.1.2...v0.1.3) (2026-12-03)
+
+### Bug Fixes
+
+* linux: use the new app id in the AppImage desktop entry
+
 ## [v0.1.2](https://github.com/lukad/weft/compare/v0.1.1...v0.1.2) (2026-12-03)
 
 ### Bug Fixes
