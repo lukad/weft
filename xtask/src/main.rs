@@ -1,15 +1,33 @@
 //! Build tasks for Weft. Run them with `cargo xtask <task>`.
 //!
-//! `icons [OUT_DIR]` renders the app icon from `assets/icon/weft.svg`, the
-//! single source of the design, into PNG files plus a macOS `.icns` and a
-//! Windows `.ico`. OUT_DIR defaults to `target/icon`.
+//! - `icons [OUT_DIR]` renders the app icon from `assets/icon/weft.svg`, the
+//!   single source of the design, into PNG files plus a macOS `.icns` and a
+//!   Windows `.ico`. OUT_DIR defaults to `target/icon`.
+//! - `precommit` checks formatting, runs clippy and the tests, like CI.
+//! - `release [--dry-run] [major | minor | patch | X.Y.Z]` bumps the version
+//!   from the Conventional Commits since the last tag, updates the changelog,
+//!   commits and tags. See `release.rs`.
+//! - `install-hooks` points git at `.githooks`, which run `precommit` and
+//!   `commit-msg` on every commit.
+//! - `commit-msg FILE` checks a commit message is a Conventional Commit.
+
+mod release;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
 use resvg::{tiny_skia, usvg};
+
+const USAGE: &str = "usage: cargo xtask <task>
+
+  icons [OUT_DIR]                                 render the app icon
+  precommit                                       check formatting, run clippy and the tests
+  release [--dry-run] [major|minor|patch|X.Y.Z]   bump, update the changelog, commit and tag
+  install-hooks                                   use the git hooks in .githooks
+  commit-msg FILE                                 check a commit message";
 
 /// Every size any output needs, in pixels. Each is also written as a PNG.
 const PNG_SIZES: [u32; 9] = [16, 24, 32, 48, 64, 128, 256, 512, 1024];
@@ -43,8 +61,43 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| root.join("target/icon"));
             icons(&root.join("assets/icon/weft.svg"), &out)
         }
-        _ => bail!("usage: cargo xtask icons [OUT_DIR]"),
+        Some("precommit") => precommit(&workspace_root()),
+        Some("release") => release::release(&workspace_root(), args),
+        Some("install-hooks") => {
+            run(Command::new("git")
+                .args(["config", "core.hooksPath", ".githooks"])
+                .current_dir(workspace_root()))?;
+            println!("git now runs the hooks in .githooks");
+            Ok(())
+        }
+        Some("commit-msg") => {
+            let path = args.next().context(USAGE)?;
+            let text = fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
+            release::check_message(&text)
+        }
+        _ => bail!(USAGE),
     }
+}
+
+/// What CI checks, so a commit that passes here passes there.
+fn precommit(root: &Path) -> Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    for args in [
+        &["fmt", "--all", "--check"][..],
+        &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+        &["test", "--workspace"],
+    ] {
+        run(Command::new(&cargo).args(args).current_dir(root))?;
+    }
+    Ok(())
+}
+
+fn run(command: &mut Command) -> Result<()> {
+    let status = command.status().with_context(|| format!("running {command:?}"))?;
+    if !status.success() {
+        bail!("{command:?} failed");
+    }
+    Ok(())
 }
 
 fn workspace_root() -> PathBuf {

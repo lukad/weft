@@ -91,6 +91,10 @@ On Linux, install the development packages for xkbcommon, Wayland, xcb, fontconf
 Vulkan first (on Debian and Ubuntu: `pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
 libxcb1-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev`).
 
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org), which
+[CHANGELOG.md](CHANGELOG.md) is written from. `cargo xtask install-hooks` sets up git hooks that check the
+message and run `cargo xtask precommit` (formatting, clippy and tests) before each commit.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)

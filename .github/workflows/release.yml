@@ -179,10 +179,23 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+          path: src
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
+      # The notes are the tag's CHANGELOG.md section, written by `cargo xtask release`.
+      - name: Extract the release notes
+        run: |
+          awk -v heading="## [$GITHUB_REF_NAME]" '
+            /^## \[/ { if (found) exit; found = index($0, heading) == 1; next }
+            found
+          ' src/CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -195,8 +208,14 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             flags+=(--prerelease)
           fi
+          if grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            flags+=(--notes-file "$RUNNER_TEMP/notes.md")
+          else
+            echo "::warning::CHANGELOG.md has no section for $GITHUB_REF_NAME, so GitHub writes the notes"
+            flags+=(--generate-notes)
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Weft $VERSION" --generate-notes "${flags[@]}" -- *
+            --title "Weft $VERSION" "${flags[@]}" -- *
 
   homebrew:
     if: github.ref_type == 'tag' && !contains(github.ref_name, '-')

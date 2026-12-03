@@ -13,7 +13,9 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
   server, instance registry, client and CLI. `src/workspace/remote.rs` applies commands to the open file.
   Bump `control::PROTOCOL` on any change a client or server of the previous version would misread.
 - `assets/icon/weft.svg`: the app icon, the single source for every icon format. Edit the SVG, never the renders.
-- `xtask/`: build tasks run with `cargo xtask` (alias in `.cargo/config.toml`).
+- `xtask/`: build tasks run with `cargo xtask` (alias in `.cargo/config.toml`). `release.rs` holds the
+  Conventional Commit parsing and the release task.
+- `.githooks/`: the `pre-commit` and `commit-msg` hooks, enabled with `cargo xtask install-hooks`.
 - `packaging/`: per-platform packaging scripts and metadata, and the Homebrew cask template. `build.rs` embeds
   the icon and version info into `weft.exe`. gpui brings the Windows manifest, so never add a second one.
 - `.github/workflows/`: `ci.yml` (fmt, clippy, tests on macOS, Windows, Linux) and `release.yml`.
@@ -24,6 +26,7 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 - Core tests (fast, no GPUI build): `cargo test -p weft-core`
 - Everything: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`
 - Format: `cargo fmt --all` (120 columns, see `rustfmt.toml`)
+- Before committing: `cargo xtask precommit` (fmt check, clippy, tests; the pre-commit hook runs it).
 - Stress file: `cargo run --release -p weft-core --example gen_vcd -- --vars 20000 --changes 50000000 big.vcd`
   (about 690 MB, loads in about 0.5 s). `--seed N` gives new values with the same shape, handy for reload tests.
 - Frame timing: run with `RUST_LOG=weft=debug` to log wave canvas frames slower than 8 ms.
@@ -36,8 +39,13 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
   notarization, so it runs locally as is.
 - `packaging/windows/package.ps1` (Inno Setup installer and portable zip) and `packaging/linux/package.sh`
   (AppImage in a `debian:bookworm` container for glibc 2.36, plus a tarball) only run in `release.yml`.
-- Releasing: bump `version` in `[workspace.package]`, commit, push main, tag `vX.Y.Z` and push the tag. The tag
-  must match the Cargo version. The release jobs skip the tests and wait for the commit's CI run to pass instead.
+- Releasing: `cargo xtask release` (`--dry-run` to preview, or name `major`, `minor`, `patch` or `X.Y.Z`). It
+  picks the version from the commits since the last tag (breaking: major, or minor before 1.0; `feat`: minor;
+  else patch), prepends the section to `CHANGELOG.md`, bumps `[workspace.package]`, `Cargo.lock` and every
+  mention of the old version in `VERSION_FILES` (`xtask/src/release.rs`), then commits
+  `chore: release version vX.Y.Z` and tags it. Then `git push --atomic origin main vX.Y.Z`. The tag must match
+  the Cargo version. The GitHub release notes are the tag's `CHANGELOG.md` section. The release jobs skip the
+  tests and wait for the commit's CI run to pass instead.
   Tags with a `-` (`v0.2.0-rc.1`) become prereleases and leave the Homebrew cask alone. Running `release.yml` by
   hand is a dry run that only uploads artifacts.
 - CI builds with `--profile ci` (no debug info, unoptimized dependencies) to keep builds fast and caches under
@@ -68,3 +76,7 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 ## Workflow
 
 - Every commit builds and passes tests.
+- Commit messages are Conventional Commits: `type(scope)!: description`, lowercase description, scope and `!`
+  optional. `feat`, `fix`, `perf`, `improvement` and `important` show up in the changelog; `build`, `chore`,
+  `ci`, `docs`, `refactor`, `revert`, `style`, `test` and `tidbit` stay out. A `!` or a `BREAKING CHANGE:`
+  footer marks a breaking change.
