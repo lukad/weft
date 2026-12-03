@@ -32,6 +32,10 @@ the build as `SITE_ORIGIN`, and the canonical URL follows it.
 
 Add an `og:image` (`share` prop) for link previews.
 
+`robots.txt` and `sitemap.xml` are built from `src/pages/robots.txt.ts` and `src/pages/sitemap.xml.ts`
+with the same address. The sitemap lists every `.astro` page in `src/pages` by itself, so a new page needs
+no extra step. Dynamic routes are left out.
+
 ## Fonts
 
 The page loads nothing from another site. Geist and Geist Mono (SIL OFL 1.1, `src/fonts/OFL.txt`) are

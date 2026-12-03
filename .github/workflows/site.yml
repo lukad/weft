@@ -6,7 +6,8 @@ name: Site
 # GitHub for the latest release, so nothing about it is kept in git.
 #
 # Pages must use GitHub Actions as its source (Settings, Pages). The build
-# takes the site's address from the Pages settings for the canonical URL.
+# takes the site's address from the Pages settings for the canonical URL
+# and the sitemap.
 on:
   push:
     branches: [main]
