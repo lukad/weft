@@ -30,7 +30,9 @@ Actions as its source (Settings, Pages).
 The site is served at the root of its host. The workflow passes the address from the Pages settings to
 the build as `SITE_ORIGIN`, and the canonical URL follows it.
 
-Add an `og:image` (`share` prop) for link previews.
+`public/share.png` is the link preview (`og:image`), 1200x630: the hero's Weft window in the dark theme
+with the text above it hidden, captured at twice the size and scaled down. Capture it again when the
+window's look changes.
 
 `robots.txt` and `sitemap.xml` are built from `src/pages/robots.txt.ts` and `src/pages/sitemap.xml.ts`
 with the same address. The sitemap lists every `.astro` page in `src/pages` by itself, so a new page needs

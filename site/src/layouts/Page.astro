@@ -1,6 +1,7 @@
 ---
-// The page shell: the head (share tags, the fonts, the wave colours, the hero's entrance line), the
-// base styles and palette and the page's one script, all bundled by Astro.
+// The page shell: the head (share tags, the fonts, the wave colours, the hero's entrance line, and
+// whatever the page puts in its head slot), the base styles and palette and the page's one script, all
+// bundled by Astro.
 import { themeCss } from '../lib/wave';
 import geist from '../fonts/geist.woff2?url';
 import geistMono from '../fonts/geist-mono.woff2?url';
@@ -13,11 +14,14 @@ interface Props {
   description: string;
   themeColor: string;
   themeColorDark?: string;
-  share?: string;
+  // the link preview: a 1200x630 PNG in public/ and what it shows
+  share?: { src: string; alt: string };
 }
 
 const { title, description, themeColor, themeColorDark, share } = Astro.props;
 const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site).href;
+// Share tags need an absolute address. Without SITE_ORIGIN that is the dev server's.
+const shareUrl = share && new URL(share.src, Astro.site ?? Astro.url).href;
 ---
 <!doctype html>
 <html lang="en">
@@ -27,9 +31,13 @@ const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site).href;
 <title>{title}</title>
 <meta name="description" content={description}>
 <meta property="og:type" content="website">
+<meta property="og:site_name" content="Weft">
 <meta property="og:title" content={title}>
 <meta property="og:description" content={description}>
-{share && <meta property="og:image" content={share}>}
+{share && <meta property="og:image" content={shareUrl}>}
+{share && <meta property="og:image:width" content="1200">}
+{share && <meta property="og:image:height" content="630">}
+{share && <meta property="og:image:alt" content={share.alt}>}
 {share && <meta name="twitter:card" content="summary_large_image">}
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <meta name="theme-color" content={themeColor} media={themeColorDark ? '(prefers-color-scheme: light)' : undefined}>
@@ -40,6 +48,7 @@ const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site).href;
 <link rel="preload" href={geistMono} as="font" type="font/woff2" crossorigin>
 <Fragment set:html={`<style>${themeCss()}</style>`} />
 <script is:inline>document.documentElement.classList.add('m-enter')</script>
+<slot name="head" />
 </head>
 <body>
 <slot />

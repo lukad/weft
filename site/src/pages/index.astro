@@ -12,20 +12,43 @@ import Downloads from '../components/Downloads.astro';
 import Faq from '../components/Faq.astro';
 import FooterLinks from '../components/FooterLinks.astro';
 import { BENCH, RADIX, ANALOG, MARK, WHOLE, SAVED, M_WRITE, M_FLASH, M_OVERFLOW } from '../data/views';
-import { REPO, VERSION } from '../data/facts';
+import { REPO, RELEASES, VERSION } from '../data/facts';
 import '../styles/home.css';
 
 const icon = '/favicon.svg';
+const description =
+  'Weft opens VCD, FST and GHW files from Verilator, Icarus Verilog, GHDL or any simulator that writes VCD, stays fast with thousands of signals and remembers your view of every file. Free for macOS, Windows and Linux.';
+const share = { src: '/share.png', alt: "Weft's window with a scope tree, grouped CPU, AXI and UART signals, two named markers and the cursor" };
+// For search engines: what Weft is, in schema.org terms. Nothing here that the page does not say.
+const home = new URL('/', Astro.site ?? Astro.url).href;
+const app = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareApplication',
+  name: 'Weft',
+  description,
+  url: home,
+  image: new URL(share.src, home).href,
+  applicationCategory: 'DeveloperApplication',
+  operatingSystem: 'macOS, Windows, Linux',
+  softwareVersion: VERSION,
+  downloadUrl: `${RELEASES}/latest`,
+  license: ['https://opensource.org/licenses/MIT', 'https://www.apache.org/licenses/LICENSE-2.0'],
+  isAccessibleForFree: true,
+  offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+  sameAs: [REPO],
+};
 // the overflow time as the terminal types it, 4.51us
 const OV = `${+(M_OVERFLOW.t / 1000).toFixed(3)}us`;
 const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg>';
 ---
 <Page
-  title="Weft: a fast waveform viewer for RTL and FPGA engineers"
-  description="Weft opens VCD, FST and GHW files from Verilator, Icarus Verilog, GHDL or any simulator that writes VCD, stays fast with thousands of signals and remembers your view of every file. Free for macOS, Windows and Linux."
+  title="Weft: a fast VCD, FST and GHW waveform viewer"
+  description={description}
+  share={share}
   themeColor="#dfdedb"
   themeColorDark="#121214"
 >
+<script slot="head" type="application/ld+json" is:inline set:html={JSON.stringify(app)} />
 <!-- Weft, a free and open-source waveform viewer for RTL,
      verification and FPGA engineers. Main action: Download Weft.
      look: hero product (head row, then the whole window to the fold), palette stone-blueprint with a graphite dark mode, type
