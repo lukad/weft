@@ -1,0 +1,24 @@
+/* The palette: light stone and blueprint blue, and graphite when the browser asks for dark. Imported
+   after base.css, so these values win over its defaults. */
+:root {
+  color-scheme: light dark;
+  --p-bg: #dfdedb; --p-surface: #d4d3cf; --p-ink: #1c1c1a; --p-muted: #575752;
+  --p-accent: #2456d6; --p-accent-ink: #ffffff; --p-action: #2456d6; --p-action-ink: #ffffff;
+  --p-inv-bg: #1c1c1a; --p-inv-surface: #2a2a27; --p-inv-ink: #dfdedb; --p-inv-muted: #9e9d99;
+  --p-inv-accent: #dfdedb; --p-inv-accent-ink: #1c1c1a; --p-inv-action: #dfdedb; --p-inv-action-ink: #1c1c1a;
+  --font-display: "Geist", system-ui, sans-serif;
+  --font-text: "Geist", system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --display-weight: 500;
+  --display-tracking: -0.035em;
+  --display-tracking-xl: -0.045em;
+}
+/* the dark page: a neutral graphite with the blueprint blue lifted */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --p-bg: #121214; --p-surface: #1b1b1e; --p-ink: #ececee; --p-muted: #b2b2ba;
+    --p-accent: #8aa8ff; --p-accent-ink: #0d0d10; --p-action: #3f6ee8; --p-action-ink: #ffffff;
+    --p-inv-bg: #1b1b1e; --p-inv-surface: #242428; --p-inv-ink: #ececee; --p-inv-muted: #b2b2ba;
+    --p-inv-accent: #ececee; --p-inv-accent-ink: #121214; --p-inv-action: #ececee; --p-inv-action-ink: #121214;
+  }
+}

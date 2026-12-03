@@ -1,0 +1,174 @@
+---
+// Weft's main window, drawn from the simulation: the title bar with its tools, the signal browser,
+// the names and values columns and the wave canvas, as the app shows them. The wave SVG has a fixed
+// width and the window clips it, so a narrower frame shows a shorter stretch of time, like a
+// narrower window would.
+import { waveSvg, valuesAt, rowName, badge, namesWidth, rowVars, timeLabel, RULER_H, type Row, type Marker } from '../lib/wave';
+import SigName from './SigName.astro';
+import '../styles/weft-window.css';
+
+interface TreeItem {
+  name: string;
+  depth: number;
+  kind: 'scope' | 'bit' | 'vec' | 'real';
+  open?: boolean;
+  count?: number;
+  width?: string;
+  shown?: boolean;
+}
+
+interface Props {
+  rows: Row[];
+  t0: number;
+  t1: number;
+  waveWidth?: number;
+  rowH?: number;
+  cursor?: number;
+  baseline?: number;
+  markers?: Marker[];
+  sidebar?: boolean;
+  file?: string;
+  format?: string;
+  label?: string; // none: the window is part of a picture that carries the label
+  tree?: TreeItem[];
+  search?: string;
+  loaded?: string;
+  class?: string;
+  namesW?: number; // the least width of the names column, which grows to fit the longest name
+  valuesW?: number;
+  status?: boolean;
+  toast?: string; // a notice in the window's top-right corner, as Weft shows after a reload
+}
+
+const {
+  rows,
+  t0,
+  t1,
+  waveWidth = 1180,
+  rowH = 24,
+  cursor,
+  baseline,
+  markers,
+  sidebar = true,
+  file = 'tb_soc.fst',
+  format = 'FST',
+  label,
+  tree,
+  search,
+  loaded = 'loaded in 2 ms',
+  class: cls = '',
+  namesW = 0,
+  valuesW = 96,
+  status = true,
+  toast,
+} = Astro.props;
+
+const svg = waveSvg(rows, { t0, t1, width: waveWidth, rowH, cursor, baseline, markers });
+const values = cursor !== undefined ? valuesAt(rows, cursor) : rows.map(() => ({ text: '', unknown: false }));
+const defaultTree: TreeItem[] = [
+  { name: 'TOP', depth: 0, kind: 'scope', open: true },
+  { name: 'tb_soc', depth: 1, kind: 'scope', open: true, count: 3 },
+  { name: 'clk', depth: 2, kind: 'bit', shown: true },
+  { name: 'rst_n', depth: 2, kind: 'bit', shown: true },
+  { name: 'vdd_sense', depth: 2, kind: 'real', width: 'real' },
+  { name: 'dut', depth: 2, kind: 'scope', open: true },
+  { name: 'adc0', depth: 3, kind: 'scope', count: 2 },
+  { name: 'axi', depth: 3, kind: 'scope', count: 15 },
+  { name: 'cpu', depth: 3, kind: 'scope', open: true, count: 5 },
+  { name: 'a1', depth: 4, kind: 'vec', width: '[31:0]' },
+  { name: 'a2', depth: 4, kind: 'vec', width: '[31:0]' },
+  { name: 'instr', depth: 4, kind: 'vec', width: '[31:0]', shown: true },
+  { name: 'pc', depth: 4, kind: 'vec', width: '[31:0]', shown: true },
+  { name: 'state', depth: 4, kind: 'vec', width: '[1:0]', shown: true },
+  { name: 'spi0', depth: 3, kind: 'scope', count: 4 },
+  { name: 'uart0', depth: 3, kind: 'scope', count: 5 },
+];
+const items = tree ?? defaultTree;
+const shownCount = rows.filter((r) => !r.group).length;
+const bodyH = RULER_H + rows.reduce((h, r) => h + (r.units ?? 1) * rowH, 0);
+const vars = {
+  '--wf-row': `${rowH}px`,
+  '--wf-ruler-h': `${RULER_H}px`,
+  '--wf-names': `${namesWidth(rows, { min: namesW })}px`,
+  '--wf-names-sm': `${namesWidth(rows, { tags: false, min: 100 })}px`,
+  '--wf-values': `${valuesW}px`,
+  '--wf-body-h': `${bodyH}px`,
+};
+---
+<div
+  class:list={['ui', 'ui-weft', 'wf', cls]}
+  role={label ? 'img' : undefined}
+  aria-label={label}
+  aria-hidden={label ? undefined : 'true'}
+  style={vars}
+>
+  <div class="wf__bar" aria-hidden="true">
+    <span class="wf__lights"><i></i><i></i><i></i></span>
+    <span class="wf__title"><b>Weft</b><span>{file}</span></span>
+    <span class="wf__tools">
+      <svg viewBox="0 0 16 16"><path d="M2 4.5h4l1.5 1.5H14v6.5H2z"/></svg>
+      <svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 0 1-8.7 3.3M3 8a5 5 0 0 1 8.7-3.3M12 2v3h-3M4 14v-3h3"/></svg>
+      <i class="wf__sep"></i>
+      <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.3 10.3 14 14M5 7h4"/></svg>
+      <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.3 10.3 14 14M5 7h4M7 5v4"/></svg>
+      <svg viewBox="0 0 16 16"><path d="M2 5V2h3M11 2h3v3M14 11v3h-3M5 14H2v-3"/></svg>
+      <i class="wf__sep"></i>
+      <svg viewBox="0 0 16 16"><path d="M4 3v10M13 3 6.5 8 13 13z"/></svg>
+      <svg viewBox="0 0 16 16"><path d="M12 3v10M3 3l6.5 5L3 13z"/></svg>
+      <svg viewBox="0 0 16 16"><path d="M3.5 14V2.5M3.5 3h8l-2 2.5 2 2.5h-8"/></svg>
+      <i class="wf__sep"></i>
+      <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>
+    </span>
+  </div>
+  <div class:list={['wf__body', { 'wf__body--side': sidebar }]}>
+    {sidebar && (
+      <div class="wf__side" aria-hidden="true">
+        <div class="wf__search">
+          <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.3 10.3 14 14"/></svg>
+          {search ? <span class="wf__query">{search}<i class="wf__caret"></i></span> : <span>Search signals</span>}
+        </div>
+        <ul class="wf__tree">
+          {items.map((it) => (
+            <li class:list={[`wf__ti--${it.kind}`, { 'is-shown': it.shown }]} style={`--d:${it.depth}`}>
+              {it.kind === 'scope' ? (
+                <>
+                  <span class="wf__chev">{it.open ? '⌄' : '›'}</span>
+                  <span class="wf__hash">#</span>
+                </>
+              ) : (
+                <span class="wf__badge">{it.kind === 'bit' ? '1' : it.kind === 'real' ? 'r' : 'n'}</span>
+              )}
+              <span class="wf__tname">{it.name}</span>
+              {(it.count || it.width) && <span class="wf__tmeta"><SigName text={String(it.count ?? it.width)} /></span>}
+            </li>
+          ))}
+        </ul>
+        <div class="wf__sidefoot">34 signals in 8 scopes</div>
+      </div>
+    )}
+    <div class="wf__names" aria-hidden="true">
+      <div class="wf__head">Signals ({shownCount})</div>
+      {rows.map((row) => (
+        <div class:list={['wf__name', { 'wf__name--group': row.group }]} style={rowVars(row, true)}>
+          {row.group ? <span class="wf__gchev">{'⌄'}</span> : <i></i>}
+          <span><SigName text={rowName(row)} /></span>
+          {badge(row) && <em>{badge(row)}</em>}
+        </div>
+      ))}
+    </div>
+    <div class="wf__values" aria-hidden="true">
+      <div class="wf__head">Value</div>
+      {rows.map((row, i) => (
+        <div class:list={['wf__value', { 'is-x': values[i].unknown && !values[i].z, 'is-z': values[i].z }]} style={rowVars(row)}>{values[i].text}</div>
+      ))}
+    </div>
+    <div class="wf__waves" set:html={svg} />
+  </div>
+  {toast && <div class="wf__toast" aria-hidden="true">{toast}</div>}
+  {status && <div class="wf__status" aria-hidden="true">
+    <svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M6 3v10"/></svg>
+    {cursor !== undefined && <span>Cursor <b>{timeLabel(cursor)}</b></span>}
+    <span class="wf__statr">{format} · 34 signals · 1 ns · 6 us</span>
+    <span class="wf__loaded">{loaded}</span>
+  </div>}
+</div>

@@ -1,0 +1,239 @@
+---
+// The homepage: light stone and blueprint blue, or graphite when the system is dark. Every picture
+// of Weft is drawn at build time from the simulated run (src/data/sim.ts) and follows the page
+// between Weft's light and dark themes.
+import Page from '../layouts/Page.astro';
+import WeftWindow from '../components/WeftWindow.astro';
+import WaveCrop from '../components/WaveCrop.astro';
+import SearchPiece from '../components/SearchPiece.astro';
+import FormatMenu from '../components/FormatMenu.astro';
+import Terminal from '../components/Terminal.astro';
+import Downloads from '../components/Downloads.astro';
+import Faq from '../components/Faq.astro';
+import FooterLinks from '../components/FooterLinks.astro';
+import { BENCH, RADIX, ANALOG, MARK, WHOLE, SAVED, M_WRITE, M_FLASH, M_OVERFLOW } from '../data/views';
+import { REPO, VERSION } from '../data/facts';
+import { at } from '../lib/url';
+import '../styles/home.css';
+
+const icon = at('/favicon.svg');
+// the overflow time as the terminal types it, 4.51us
+const OV = `${+(M_OVERFLOW.t / 1000).toFixed(3)}us`;
+const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg>';
+---
+<Page
+  title="Weft: a fast waveform viewer for RTL and FPGA engineers"
+  description="Weft opens VCD, FST and GHW files from Verilator, Icarus Verilog, GHDL or any simulator that writes VCD, stays fast with thousands of signals and remembers your view of every file. Free for macOS, Windows and Linux."
+  themeColor="#dfdedb"
+  themeColorDark="#121214"
+>
+<!-- Weft, a free and open-source waveform viewer for RTL,
+     verification and FPGA engineers. Main action: Download Weft.
+     look: hero product (head row, then the whole window to the fold), palette stone-blueprint with a graphite dark mode, type
+     geist, nav nav-centre (three plain links), close close-word, footer on the surface ground, buttons solid, mark the
+     app icon beside the name. moment: the figures of #speed roll like an odometer (src/scripts/site.ts).
+     plan: hero (1) the words over the whole window, scope tree, markers and baseline | tools (2) formats, search,
+     analog, markers | speed (1) the figures, the run zoomed out | script (1) the CLI in a terminal |
+     download (1) Homebrew, three platforms and the questions beside them | closing -->
+<header class="nav nav--centre">
+  <div class="wrap nav__bar">
+    <a class="skip-link" href="#top">Skip to content</a>
+    <a class="nav__logo" href="#top"><img class="logo-icon" src={icon} alt="" width="28" height="28">Weft</a>
+    <nav class="nav__links" aria-label="Main">
+      <div class="nav__item"><a class="nav__link" href="#tools">Features</a></div>
+      <div class="nav__item"><a class="nav__link" href="#script">Command line</a></div>
+      <div class="nav__item"><a class="nav__link" href="#faq">FAQ</a></div>
+    </nav>
+    <div class="nav__actions">
+      <a class="nav__link" href={REPO}>GitHub</a>
+      <a class="btn btn--primary" href="#download">Download Weft</a>
+    </div>
+    <button class="nav__toggle" type="button" aria-expanded="false" aria-label="Menu">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero hero--product hero--window" data-enter aria-labelledby="hero-h">
+    <div class="wrap"><div class="hero-text hero__in">
+      <div class="hero__head">
+        <h1 id="hero-h">Waveform viewer for RTL and FPGA engineers</h1>
+        <div class="hero__side">
+          <p class="hero__lead">Weft opens VCD, FST and GHW files from Verilator, Icarus Verilog, GHDL and other simulators, stays fast with thousands of signals and remembers your view of every file.</p>
+          <div class="btn-row">
+            <a class="btn btn--primary" href="#download">Download Weft<Fragment set:html={arrow} /></a>
+            <a class="btn btn--secondary" href={REPO}>View source on GitHub</a>
+          </div>
+          <p class="hero__proof">Version {VERSION} for macOS, Windows and Linux. Open source, MIT or Apache-2.0.</p>
+        </div>
+      </div>
+      <div class="hero__window"><WeftWindow
+        class="hero__wf"
+        rows={BENCH}
+        t0={380}
+        t1={1260}
+        waveWidth={900}
+        cursor={970}
+        baseline={510}
+        markers={[M_WRITE, M_FLASH]}
+        label="Weft's window with the TOP.tb_soc scope tree open, the CPU, AXI bus and UART in groups, the ADC, SPI flash and supply below them, markers named write and flash, and the cursor 460 ns after the baseline"
+      /></div>
+    </div></div>
+  </section>
+
+  <section class="section g2" id="tools" aria-labelledby="tools-h">
+    <div class="wrap">
+      <div class="group">
+        <div class="section-head">
+          <h2 id="tools-h">Features for reading waveforms</h2>
+          <p><a class="link" href={`${REPO}#readme`}>Read the README</a></p>
+        </div>
+        <div class="grid bento">
+          <article class="card card--row card--open span-6">
+            <h3>11 value formats for buses</h3>
+            <p>Hex, binary, octal, signed or unsigned decimal, ASCII, fixed or floating point, time or a count of set bits. Enum types show their names. Invert, reverse or Gray-decode the bits first.</p>
+            <div class="panel" role="img" aria-label="The UART's shift register as hex, binary and ASCII, its state as enum names, the ADC as an analog trace, and Weft's Format menu with ASCII checked">
+              <div class="stage">
+                <div class="at-corner to-edge p-radix"><WaveCrop rows={RADIX} t0={420} t1={2400} width={900} rowH={28} /></div>
+                <div class="at-over p-menu"><FormatMenu checked="ASCII" /></div>
+              </div>
+            </div>
+          </article>
+          <article class="card card--row card--open span-6">
+            <h3>Fuzzy search for waveform signals</h3>
+            <p>Type a few letters from anywhere in a signal's path. Typing uatx finds uart0.tx.</p>
+            <div class="panel" role="img" aria-label="Weft's signal search with uatx typed and uart0.tx first in the results">
+              <div class="stage">
+                <div class="at-rise fit to-edge p-search"><SearchPiece query="uatx" max={5} /></div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+      <div class="grid bento">
+        <article class="card card--row card--open span-6">
+          <h3>Analog waveforms</h3>
+          <p>Draw a bus or a real as a stepped or interpolated trace, for ADC samples, filter outputs or supply voltages.</p>
+          <div class="panel" role="img" aria-label="A 12-bit ADC sampling a 625 kHz tone, drawn stepped and interpolated, and the supply voltage as a real">
+            <div class="stage">
+              <div class="at-corner to-edge p-crop"><WaveCrop rows={ANALOG} t0={0} t1={3400} width={640} rowH={28} cursor={1500} /></div>
+            </div>
+          </div>
+        </article>
+        <article class="card card--row card--open span-6">
+          <h3>Named markers on every waveform</h3>
+          <p>Name the moments you care about and jump between them. Set a baseline to see the time from it to the cursor.</p>
+          <div class="panel" role="img" aria-label="A marker named write on the first AXI write, and a baseline 640 ns before the cursor as the UART sends the bits of its first byte">
+            <div class="stage">
+              <div class="at-corner to-edge p-crop"><WaveCrop rows={MARK} t0={400} t1={1300} width={440} rowH={28} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="speed" aria-labelledby="speed-h">
+    <div class="wrap">
+      <div class="grid fill">
+        <div class="span-5 split-col">
+          <h2 id="speed-h">Large waveform files stay fast</h2>
+          <p class="t-lead">Weft reads files on a background thread and loads each signal when you add it, so the window never freezes. Scrolling and zooming stay smooth, even with the whole run in view.</p>
+          <dl class="stats speed-stats" data-roll>
+            <div><dt class="t-small muted">VCD file</dt><dd class="t-stat">690 MB</dd></div>
+            <div><dt class="t-small muted">signals</dt><dd class="t-stat">20,000</dd></div>
+            <div><dt class="t-small muted">to load</dt><dd class="t-stat">500 ms</dd></div>
+          </dl>
+        </div>
+        <div class="frame frame--fill span-6 start-7 speed-frame" role="img" aria-label="The whole six microsecond run zoomed out: the clock as a solid band, the UART sending its bytes, the ADC tone and the SPI read, with markers on the first write and the TX FIFO overflow">
+          <div class="stage">
+            <div class="at-corner to-edge"><WaveCrop rows={WHOLE} t0={0} t1={6000} width={720} rowH={28} markers={[M_WRITE, M_OVERFLOW]} /></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section ground-surface" id="script" aria-labelledby="script-h">
+    <div class="wrap">
+      <div class="grid fill script-grid">
+        <div class="span-5 split-col">
+          <h2 id="script-h">Control the waveform window from the command line</h2>
+          <p class="t-lead">Open a file, add signals, jump to a time, set markers and reload from a script, a Makefile or your editor. The weft command, which comes with the Homebrew and tarball installs, talks to the window that is already open.</p>
+          <p>Each command sets an exit code, so a script notices when a signal doesn't exist. Other programs can send the same commands as JSON over a local socket.</p>
+          <a class="link" href={`${REPO}#controlling-weft-from-other-tools`}>Read the command reference</a>
+        </div>
+        <Terminal
+          class="span-6 start-7 script-term"
+          title="~/soc/sim"
+          label="A terminal where a simulation fails a TX FIFO overflow assertion at 4.51 us, Weft opens the dump at that time with the UART's signals and a marker, a pattern that matches nothing exits with 1, and the open window reloads after the next run"
+          lines={[
+            '$ make sim',
+            `! [${M_OVERFLOW.t}] %Error: uart_tx.sv:57: Assertion failed in TOP.tb_soc.dut.uart0: tx FIFO overflow`,
+            `$ weft tb_soc.fst --add '**.uart0.*' --goto ${OV}`,
+            `$ weft marker ${OV} overflow`,
+            "$ weft add '**.*valid'",
+            '$ weft zoom 4us 5us',
+            "$ weft add '**.dma.*'",
+            '! weft: nothing matches "**.dma.*"',
+            '! weft: nothing to add',
+            '$ echo $?',
+            '1',
+            '$ make sim  # the open window reloads by itself',
+          ]}
+        />
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="views" aria-labelledby="views-h">
+    <div class="wrap">
+      <div class="grid fill">
+        <div class="span-5 split-col">
+          <h2 id="views-h">Saved views</h2>
+          <p class="t-lead">Weft remembers what you set up for each file. A dump reopens with its signals, formats, groups and markers.</p>
+          <ul class="views-list">
+            <li>When the simulator rewrites the file, Weft reloads it and keeps your rows, markers, cursor and zoom.</li>
+            <li>Save a view as a .weft file to share it or open it on another dump.</li>
+          </ul>
+        </div>
+        <div class="frame frame--fill span-6 start-7 views-frame" role="img" aria-label="Weft just after it reloaded tb_soc.fst, with its notice in the corner: the AXI and UART groups, their formats, the overflow marker and the cursor are as they were before the run">
+          <div class="stage">
+            <div class="at-corner to-edge p-win"><WeftWindow rows={SAVED} t0={4300} t1={5500} waveWidth={600} cursor={4730} markers={[M_OVERFLOW]} sidebar={false} status={false} toast="Reloaded tb_soc.fst" /></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="download" style="--hm: 2" aria-labelledby="download-h">
+    <div class="wrap">
+      <div class="grid dl-section">
+        <div class="span-6 stack-5">
+          <h2 id="download-h">Download Weft</h2>
+          <Downloads />
+        </div>
+        <div class="span-6 start-7 stack-4 dl-faq" id="faq">
+          <h3 class="dl-faq__title">Frequently asked questions</h3>
+          <Faq />
+          <p><a class="link" href={`${REPO}/issues`}>Ask a question on GitHub</a></p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer closing ground-surface" id="contact" aria-labelledby="close-h">
+  <div class="wrap">
+    <div class="closing__cta close--word">
+      <div class="section-head--split">
+        <div><h2 id="close-h">Build Weft from source</h2><p class="t-lead">Weft is written in Rust and builds with Cargo on all three platforms.</p></div>
+        <a class="btn btn--secondary" href={`${REPO}#building-from-source`}>Read the build steps</a>
+      </div>
+      <p class="close__word" aria-hidden="true">Weft</p>
+    </div>
+    <FooterLinks second={{ href: '#script', label: 'Command line' }} />
+  </div>
+</footer>
+</Page>

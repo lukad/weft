@@ -1,0 +1,48 @@
+---
+// The questions people ask before they download, every answer open.
+interface Item {
+  q: string;
+  a: string;
+}
+interface Props {
+  items?: Item[];
+  class?: string;
+}
+
+const defaults: Item[] = [
+  {
+    q: 'Which simulators does Weft work with?',
+    a: 'Any that writes VCD, FST or GHW, such as Verilator, Icarus Verilog and GHDL. From VCS, Xcelium or Questa, dump VCD.',
+  },
+  {
+    q: 'What can Weft not do yet?',
+    a: 'GTKWave save files, value search, comparing two runs, derived signals, protocol decoders and Tcl.',
+  },
+  {
+    q: 'Why does Windows warn the first time?',
+    a: 'The builds are not code signed yet. Choose More info, then Run anyway.',
+  },
+  {
+    q: 'Is there a download for Intel Macs?',
+    a: 'Not yet. On an Intel Mac, build Weft from source with Cargo.',
+  },
+  {
+    q: 'Which Linux distributions work?',
+    a: 'Any with glibc 2.36 or newer, such as Debian 12, Ubuntu 24.04 and Fedora 37, with Vulkan or OpenGL. On RHEL or Rocky Linux 8 and 9, build Weft from source.',
+  },
+  {
+    q: 'Does Weft connect to the internet?',
+    a: 'No. Weft makes no network requests: no telemetry and no update check.',
+  },
+];
+
+const { items = defaults, class: cls = '' } = Astro.props;
+---
+<div class:list={['faq', cls]}>
+  {items.map((it) => (
+    <div class="faq__item">
+      <h3>{it.q}</h3>
+      <p>{it.a}</p>
+    </div>
+  ))}
+</div>

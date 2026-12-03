@@ -1,0 +1,25 @@
+---
+// Row 2 of every closing footer: the name and one line, four short columns, the legal line.
+import { REPO } from "../data/facts";
+import { at } from "../lib/url";
+
+interface Props {
+	second?: { href: string; label: string }; // the Weft column's second link, a section the page has
+}
+const { second = { href: "#script", label: "Scripting" } } = Astro.props;
+---
+<div class="closing__links">
+  <div class="grid">
+    <div class="span-4 stack-4">
+      <a class="nav__logo" href="#top"><img class="logo-icon" src={at('/favicon.svg')} alt="" width="28" height="28">Weft</a>
+      <p class="footer__lede">A waveform viewer for VCD, FST and GHW files, written in Rust.</p>
+    </div>
+    <div class="span-2 footer__col"><h3>Weft</h3><ul><li><a href="#tools">Features</a></li><li><a href={second.href}>{second.label}</a></li></ul></div>
+    <div class="span-2 footer__col"><h3>Get it</h3><ul><li><a href="#download">Downloads</a></li><li><a href={`${REPO}/releases`}>Releases</a></li></ul></div>
+    <div class="span-2 footer__col"><h3>Project</h3><ul><li><a href={REPO}>Source</a></li><li><a href={`${REPO}/issues`}>Issues</a></li></ul></div>
+    <div class="span-2 footer__col"><h3>Licence</h3><ul><li><a href={`${REPO}/blob/main/LICENSE-MIT`}>MIT</a></li><li><a href={`${REPO}/blob/main/LICENSE-APACHE`}>Apache-2.0</a></li></ul></div>
+  </div>
+  <div class="footer__legal">
+    <span>&copy; 2026 Luka Dornhecker. MIT or Apache-2.0.</span>
+  </div>
+</div>

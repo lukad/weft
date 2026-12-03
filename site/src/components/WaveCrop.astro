@@ -1,0 +1,66 @@
+---
+// A piece of Weft's wave area without the window around it: the names column and the lanes, for
+// the small panels. Drawn by the same code as the full window.
+import { waveSvg, rowName, badge, namesWidth, rowVars, type Row, type Marker } from '../lib/wave';
+import SigName from './SigName.astro';
+import '../styles/weft-window.css';
+
+interface Props {
+  rows: Row[];
+  t0: number;
+  t1: number;
+  width?: number;
+  rowH?: number;
+  cursor?: number;
+  baseline?: number;
+  markers?: Marker[];
+  ruler?: boolean;
+  namesW?: number; // the least width, the column grows to fit the longest name
+  label?: string;
+  class?: string;
+}
+
+const {
+  rows,
+  t0,
+  t1,
+  width = 560,
+  rowH = 26,
+  cursor,
+  baseline,
+  markers,
+  ruler = true,
+  namesW = 0,
+  label,
+  class: cls = '',
+} = Astro.props;
+
+// the header the app puts over the names, level with the ruler (wave_view.rs header_cell)
+const head = `Signals (${rows.filter((r) => !r.group).length})`;
+const names = namesWidth(rows, { min: Math.max(namesW, Math.ceil(16 + head.length * 7.6)) });
+const svg = waveSvg(rows, { t0, t1, width, rowH, cursor, baseline, markers }, { ruler });
+const vars = {
+  '--wf-row': `${rowH}px`,
+  '--wf-ruler-h': ruler ? '28px' : '0px',
+  '--wf-names': `${names}px`,
+  '--wc-w': `${names + width}px`,
+};
+---
+<div
+  class:list={['ui', 'ui-weft', 'wc', cls]}
+  style={vars}
+  role={label ? 'img' : undefined}
+  aria-label={label}
+  aria-hidden={label ? undefined : 'true'}
+>
+  <div class="wc__names" aria-hidden="true">
+    {ruler && <div class="wf__head wc__head">{head}</div>}
+    {rows.map((row) => (
+      <div class="wf__name" style={rowVars(row, true, false)}>
+        <i></i><span><SigName text={rowName(row)} /></span>
+        {badge(row) && <em>{badge(row)}</em>}
+      </div>
+    ))}
+  </div>
+  <div class="wc__waves" set:html={svg} />
+</div>

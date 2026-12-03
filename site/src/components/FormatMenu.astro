@@ -1,0 +1,18 @@
+---
+// The radixes of the Format submenu of a row in Weft, in the app's own words.
+import '../styles/weft-window.css';
+
+interface Props {
+  checked?: string;
+}
+const { checked = 'ASCII' } = Astro.props;
+const items = ['Binary', 'Hexadecimal', 'Octal', 'Unsigned decimal', 'Signed decimal', 'ASCII'];
+---
+<div class="ui ui-weft wm" aria-hidden="true">
+  {items.map((it) => (
+    <span class:list={['wm__item', { 'is-on': it === checked }]}>
+      <span class="wm__check">{it === checked ? '✓' : ''}</span>
+      {it}
+    </span>
+  ))}
+</div>

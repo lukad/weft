@@ -1,0 +1,78 @@
+# Weft homepage
+
+A fully static site built with [Astro](https://astro.build) and [Bun](https://bun.sh): one page in
+`src/pages/index.astro`, light stone and blueprint blue, or graphite when the browser asks for dark.
+
+## Commands
+
+```sh
+bun install          # once
+bun run dev          # local server with reload
+bun run build        # static site in dist/
+bun run preview      # serve dist/
+bun run vcd          # write the simulated test bench to a VCD file (see scripts/write-vcd.ts)
+bun run fonts        # cut the fonts in src/fonts/ again (see Fonts)
+```
+
+The version, download links, file names and sizes come from the latest GitHub release, which
+`src/data/release.ts` fetches on every build and when the dev server starts. Nothing about the release
+is kept in git, so after a Weft release the site only needs a rebuild, which `release.yml` starts. A build fails when GitHub does
+not answer or the release lacks a file the page links to. The dev server falls back to the last answer
+it got. Set `GITHUB_TOKEN` to lift GitHub's limit of 60 unauthenticated requests an hour.
+
+## Deploying
+
+GitHub Pages, through `.github/workflows/site.yml`. It builds and deploys the site on every push to
+main that changes `site/`, and `release.yml` starts it once a stable release is out, so the download
+links follow the new tag. It can also be run by hand from the Actions tab. Pages must use GitHub
+Actions as its source (Settings, Pages).
+
+The workflow passes the address from the Pages settings to the build (`SITE_ORIGIN` and `SITE_BASE`),
+so the same build works under `https://lukad.github.io/weft/` and on a custom domain, and the
+canonical URL follows it. That is why links to files in `public/` go through `at()` from
+`src/lib/url.ts` rather than starting with `/`. To try a build under the base path locally:
+
+```sh
+SITE_ORIGIN=https://lukad.github.io SITE_BASE=/weft bun run build
+```
+
+Add an `og:image` (`share` prop) for link previews.
+
+## Fonts
+
+The page loads nothing from another site. Geist and Geist Mono (SIL OFL 1.1, `src/fonts/OFL.txt`) are
+served with it from `src/fonts/`, cut down by `scripts/fonts.ts` to printable ASCII, the few other
+characters the copy uses and the weights the page sets (400 to 700, Mono 400 to 500): 15 KB and 10 KB.
+The script takes the variable fonts from a pinned google/fonts commit and needs HarfBuzz's `hb-subset`
+(`brew install harfbuzz`). `bun run build` ends with `bun scripts/fonts.ts check`, which fails when the
+page shows a character the fonts lack. Add it to `CHARS` in the script and run `bun run fonts`.
+
+## How the screenshots are made
+
+The pictures of Weft are not screenshots: they are HTML and SVG drawn at build time from a small
+simulated SoC test bench in `src/data/sim.ts` (an RV32I core writing a string over AXI4-Lite to a
+UART, an ADC sampling a tone, an SPI flash read). `src/lib/wave.ts` draws the lanes, markers, cursor
+and baseline the way Weft's `src/ui/paint.rs` does, and `src/components/WeftWindow.astro` and its
+siblings draw the window, search, Format menu and terminal. `src/data/views.ts` holds the rows and
+markers each picture shows.
+
+Every colour is a CSS variable from `themeCss()` in `wave.ts`, filled from Weft's light and dark
+themes (`src/theme.rs`), so the pictures follow the page's light or dark mode with no second copy.
+
+## Layout
+
+- `src/pages/index.astro`: the page. The comment at the top of its body lists its look and section plan.
+- `src/layouts/Page.astro`: the shared head (share tags, fonts, the wave colours) and the page's script.
+- `src/components/`: the Weft window and its pieces, downloads, questions, footer links.
+- `src/styles/base.css`: tokens, grid, type, buttons, nav, sections, cards, hover motion and the hero's
+  entrance. It began as the design kit (tasteskill) and keeps only the rules this page matches, so a
+  new element may need a rule of its own.
+- `src/styles/palette.css`: the light and dark palettes, imported after `base.css`.
+- `src/styles/fonts.css` and `src/fonts/`: the two fonts and their licence.
+- `src/styles/`: also the page CSS, the window, terminal and downloads.
+- `src/scripts/site.ts`: the page's one script: the phone menu, the hero's entrance, the rolling
+  figures in #speed and the trimmed copy of a command.
+- `src/icons/`: one-colour platform marks (Simple Icons and SVG Logos, CC0), inlined so they take the
+  text colour. `credits.json` says where each one comes from.
+- `public/favicon.svg`: the only file in `public/`, a symlink to `assets/icon/weft.svg`, the app icon's
+  single source. The build copies the file itself into `dist/`.

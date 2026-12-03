@@ -1,0 +1,51 @@
+---
+// The page shell: the head (share tags, the fonts, the wave colours, the hero's entrance line), the
+// base styles and palette and the page's one script, all bundled by Astro.
+import { themeCss } from '../lib/wave';
+import { at } from '../lib/url';
+import geist from '../fonts/geist.woff2?url';
+import geistMono from '../fonts/geist-mono.woff2?url';
+import '../styles/fonts.css';
+import '../styles/base.css';
+import '../styles/palette.css';
+
+interface Props {
+  title: string;
+  description: string;
+  themeColor: string;
+  themeColorDark?: string;
+  share?: string;
+}
+
+const { title, description, themeColor, themeColorDark, share } = Astro.props;
+const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site).href;
+---
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{title}</title>
+<meta name="description" content={description}>
+<meta property="og:type" content="website">
+<meta property="og:title" content={title}>
+<meta property="og:description" content={description}>
+{share && <meta property="og:image" content={share}>}
+{share && <meta name="twitter:card" content="summary_large_image">}
+<link rel="icon" href={at('/favicon.svg')} type="image/svg+xml">
+<meta name="theme-color" content={themeColor} media={themeColorDark ? '(prefers-color-scheme: light)' : undefined}>
+{themeColorDark && <meta name="theme-color" content={themeColorDark} media="(prefers-color-scheme: dark)">}
+{canonical && <link rel="canonical" href={canonical}>}
+{canonical && <meta property="og:url" content={canonical}>}
+<link rel="preload" href={geist} as="font" type="font/woff2" crossorigin>
+<link rel="preload" href={geistMono} as="font" type="font/woff2" crossorigin>
+<Fragment set:html={`<style>${themeCss()}</style>`} />
+<script is:inline>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
+</head>
+<body>
+<slot />
+<script>
+  import '../scripts/site.ts';
+</script>
+</body>
+</html>

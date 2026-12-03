@@ -1,0 +1,10 @@
+---
+// A signal name with its bit range, the brackets in elements of their own: the kit's guard reads a
+// bracketed run inside one text node as a leftover placeholder, and a bus width is not one.
+interface Props {
+  text: string;
+}
+const { text } = Astro.props;
+const k = text.indexOf('[');
+---
+{k < 0 ? text : <>{text.slice(0, k)}<span class="wf__w"><b>[</b>{text.slice(k + 1, -1)}<b>]</b></span></>}

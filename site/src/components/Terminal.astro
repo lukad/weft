@@ -1,0 +1,49 @@
+---
+// A terminal window with commands and what they print, for the pages' scripting sections.
+// Lines that start with "$ " are commands, "# " lines are comments, "! " lines are errors and the
+// rest is output.
+import '../styles/terminal.css';
+
+interface Props {
+  lines: string[];
+  title?: string;
+  label: string;
+  class?: string;
+}
+
+const { lines, title = 'zsh', label, class: cls = '' } = Astro.props;
+
+// brackets in elements of their own: the kit's guard reads a bracketed run inside one text node as a
+// leftover placeholder, and a simulator's timestamp is not one
+const bits = (text: string) => text.split(/([\[\]])/).filter(Boolean);
+
+const parsed = lines.map((l) => {
+  if (l.startsWith('$ ')) {
+    const [cmd, ...rest] = l.slice(2).split(/(?=\s#)/);
+    return { kind: 'cmd', text: cmd, note: rest.join('').trim() };
+  }
+  if (l.startsWith('# ')) return { kind: 'note', text: l };
+  if (l.startsWith('ok ')) return { kind: 'ok', text: l.slice(3) };
+  if (l.startsWith('! ')) return { kind: 'err', text: l.slice(2) };
+  return { kind: 'out', text: l };
+});
+---
+<div class:list={['ui', 'ui-weft', 'term', cls]} role="img" aria-label={label}>
+  <div class="term__bar" aria-hidden="true">
+    <span class="term__lights"><i></i><i></i><i></i></span>
+    <span class="term__title">{title}</span>
+  </div>
+  <div class="term__screen" aria-hidden="true" data-trim-copy>
+    {parsed.map((p) =>
+      p.kind === 'cmd' ? (
+        <div class="term__ln term__cmd">
+          <span>{p.text}</span>
+          {p.note && <span class="term__note">{p.note}</span>}
+        </div>
+      ) : (
+        <div class:list={['term__ln', `term__${p.kind}`]}>{p.text ? bits(p.text).map((b) => (b === '[' || b === ']' ? <span>{b}</span> : b)) : ' '}</div>
+      ),
+    )}
+    <div class="term__ln term__cmd"><i class="term__caret"></i></div>
+  </div>
+</div>

@@ -1,0 +1,38 @@
+/* a terminal in the dark theme of Weft's own window, so the two read as one desk */
+.term {
+  display: flex; flex-direction: column; min-width: 0; overflow: hidden;
+  border-radius: 12px; background: #0b0b0c; color: #ededef;
+  box-shadow: 0 0 0 1px rgb(255 255 255 / .09), 0 30px 70px -30px rgb(0 0 0 / .8);
+  text-align: left;
+}
+.term__bar {
+  flex: none; display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 12px;
+  background: #161618; border-bottom: 1px solid #262629;
+  font: 500 13px var(--font-text); color: #8e8e96;
+}
+.term__lights { display: flex; gap: 7px; }
+.term__lights i { width: 11px; height: 11px; border-radius: 50%; background: #3a3a3e; }
+.term__title { margin-inline: auto; padding-right: 50px; }
+.term__screen { flex: 1 1 auto; min-height: 0; padding: 16px 18px; font: 400 13px/1.75 var(--font-mono); overflow: hidden; }
+.term__ln { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.term__cmd { display: flex; gap: 10px; color: #ededef; }
+/* the prompt is generated content, so a selected or copied command comes without it */
+.term__cmd::before { content: "$"; content: "$" / ""; flex: none; color: #4fd387; }
+.term__note { color: #6b6b74; margin-left: auto; padding-left: 16px; }
+.term__note, .term__out { min-width: 0; }
+.term__out { color: #a1a1aa; }
+.term__err { color: #f47174; }
+.term__caret { width: 8px; height: 16px; margin-top: 3px; background: #ededef; opacity: .8; animation: term-blink 1.06s steps(1, end) infinite; }
+/* the caret blinks as a terminal's does, and holds still when the visitor asks for less motion */
+@keyframes term-blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .term__caret { animation: none; } }
+@media (max-width: 639px) {
+  .term__screen { padding: 12px 14px; font-size: 12px; }
+  .term__note { display: none; }
+}
+/* a long command wraps, as a terminal does, rather than run out of the window */
+.term__ln { white-space: break-spaces; overflow-wrap: anywhere; }
+.term__cmd > span { min-width: 0; }
+/* the session can be selected and copied, without the prompt signs, the bar or the caret */
+.term__bar, .term__caret { user-select: none; }
+.term__screen { cursor: text; }

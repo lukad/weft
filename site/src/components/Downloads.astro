@@ -1,0 +1,62 @@
+---
+// The current release: the Homebrew line to copy, then one row per platform with its file, size
+// and what it needs. The links follow the latest GitHub release, read at build time by
+// src/data/release.ts. A short script makes the visitor's own platform the primary button.
+import { PLATFORMS, BREW, RELEASES, VERSION, TAG } from '../data/facts';
+import apple from '../icons/apple.svg?raw';
+import windows from '../icons/windows.svg?raw';
+import linux from '../icons/linux.svg?raw';
+import '../styles/downloads.css';
+
+const icons: Record<string, string> = { apple, windows, linux };
+const mark = (name: string) => icons[name].replace('class="ic ic-svg ic-24"', 'class="dl__mark" aria-hidden="true"').replace(/ role="img" aria-label="[^"]*"/, '');
+
+interface Props {
+  class?: string;
+}
+const { class: cls = '' } = Astro.props;
+---
+<div class:list={['dl', cls]}>
+  <div class="dl__brew">
+    <p class="dl__label">With Homebrew on macOS</p>
+    <div class="dl__cmd">
+      <code class="dl__line" data-trim-copy>{BREW}</code>
+      <button class="dl__copy" type="button" data-copy={BREW}>Copy</button>
+    </div>
+  </div>
+  <div class="dl__list">
+    {PLATFORMS.map((p) => (
+      <article class="dl__os" data-os={p.id}>
+        <div class="dl__about">
+          <h3 class="dl__name"><Fragment set:html={mark(p.icon)} />{p.name}</h3>
+          <p class="dl__needs">{p.needs}</p>
+        </div>
+        <div class="dl__get">
+          <a class="btn btn--secondary dl__btn" href={p.main.href}>{p.main.label}</a>
+          <span class="dl__size t-small">{p.main.size}</span>
+          {p.other && <a class="dl__alt t-small" href={p.other.href}>{p.other.label}, {p.other.size}</a>}
+        </div>
+      </article>
+    ))}
+  </div>
+  <p class="dl__foot t-small">
+    Version {VERSION}. <a href={`${RELEASES}/tag/${TAG}`}>Release notes</a>, checksums and older versions are on GitHub.
+  </p>
+</div>
+<script is:inline>
+  (() => {
+    const ua = navigator.userAgent;
+    const os = /Mac/.test(ua) && !/iPhone|iPad/.test(ua) ? 'macos' : /Windows/.test(ua) ? 'windows' : /Linux/.test(ua) && !/Android/.test(ua) ? 'linux' : '';
+    const btn = os && document.querySelector(`.dl__os[data-os="${os}"] .dl__btn`);
+    if (btn) btn.classList.replace('btn--secondary', 'btn--primary');
+    for (const b of document.querySelectorAll('.dl__copy')) {
+      b.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(b.dataset.copy);
+          b.textContent = 'Copied';
+          setTimeout(() => (b.textContent = 'Copy'), 1600);
+        } catch {}
+      });
+    }
+  })();
+</script>

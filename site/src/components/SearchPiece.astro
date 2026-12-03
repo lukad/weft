@@ -1,0 +1,65 @@
+---
+// Weft's signal search: a few typed letters and the paths they match, the matched letters marked.
+import { signals } from '../data/sim';
+import SigName from './SigName.astro';
+import '../styles/weft-window.css';
+
+interface Props {
+  query: string;
+  max?: number;
+  label?: string;
+  class?: string;
+}
+const { query, max = 6, label, class: cls = '' } = Astro.props;
+
+// a subsequence match that prefers letters right after a dot or an underscore, as the app's does
+function match(path: string, q: string): number[] | null {
+  const hits: number[] = [];
+  let from = 0;
+  for (const ch of q) {
+    let best = -1;
+    for (let i = from; i < path.length; i++) {
+      if (path[i] !== ch) continue;
+      if (best < 0) best = i;
+      if (i === 0 || path[i - 1] === '.' || path[i - 1] === '_') {
+        best = i;
+        break;
+      }
+    }
+    if (best < 0) return null;
+    hits.push(best);
+    from = best + 1;
+  }
+  return hits;
+}
+
+const results = [...signals().values()]
+  .map((s) => ({ s, hits: match(s.path, query) }))
+  .filter((r) => r.hits)
+  .map((r) => ({ ...r, spread: r.hits![r.hits!.length - 1] - r.hits![0] }))
+  .sort((a, b) => a.spread - b.spread)
+  .slice(0, max);
+
+const parts = (path: string, hits: number[]) => [...path].map((ch, i) => ({ ch, on: hits.includes(i) }));
+---
+<div
+  class:list={['ui', 'ui-weft', 'ws', cls]}
+  role={label ? 'img' : undefined}
+  aria-label={label}
+  aria-hidden={label ? undefined : 'true'}
+>
+  <div class="wf__search ws__field" aria-hidden="true">
+    <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.3 10.3 14 14"/></svg>
+    <span class="wf__query">{query}<i class="wf__caret"></i></span>
+  </div>
+  <ul class="ws__list" aria-hidden="true">
+    {results.map((r, i) => (
+      <li class:list={{ 'is-on': i === 0 }}>
+        <span class="wf__badge">{r.s.width === 1 ? '1' : r.s.width === 0 ? 'r' : 'n'}</span>
+        <span class="ws__path">{parts(r.s.path, r.hits!).map((p) => (p.on ? <b>{p.ch}</b> : p.ch))}</span>
+        {r.s.width > 1 && <span class="wf__tmeta"><SigName text={`[${r.s.width - 1}:0]`} /></span>}
+      </li>
+    ))}
+  </ul>
+  <div class="wf__sidefoot" aria-hidden="true">{results.length} matches</div>
+</div>

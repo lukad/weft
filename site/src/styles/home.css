@@ -1,0 +1,123 @@
+/* The homepage: page CSS, only inside visuals and the shared logo */
+.nav__logo { gap: 10px; }
+.logo-icon { width: 28px; height: 28px; border-radius: 7px; flex: none; }
+
+/* every picture of Weft stands on a quiet step of the page's own ground with a hairline edge, flat:
+   no lit colour, no mesh and no vignette, so the window's own colours carry it */
+.speed-frame, .views-frame, #tools .panel.panel {
+  background: color-mix(in oklab, var(--ink) 6%, var(--bg));
+}
+#tools .panel::before { display: none; }
+@media (max-width: 1023px) { :is(.speed-frame, .views-frame) { min-height: 420px; } }
+/* a phone too short for the words and the frame together lets the section grow rather than lay the
+   frame over the next one */
+@media (max-width: 639px) {
+  :is(.speed-frame, .views-frame) { min-height: 320px; }
+  main > section > .wrap > .grid.fill { flex: 1 0 auto; }
+}
+
+/* the hero: the head row (the h1 on columns 1 to 6, the lead, buttons and version from column 7, the
+   page's one split line, both from the same top), then Weft's whole window on the page's ground down
+   to the fold, ending on a whole row: its bar, ruler and status take 88px, each row 24px */
+.hero--window h1 { font-size: var(--ly-h1-col); }
+.hero--window .hero__head { align-items: start; }
+.hero--window .hero__side { display: grid; gap: var(--s-4); }
+.hero--window .hero__side > .btn-row { margin-top: var(--s-2); }
+.hero--window .hero__window { flex: 1 1 0; min-height: 0; margin-top: var(--s-7); }
+.hero--window .hero__window > .hero__wf { height: calc(88px + round(down, 100% - 88px, 24px)); }
+/* the h1 keeps two lines in its six columns */
+@media (min-width: 1024px) {
+  .hero--window h1 { font-size: min(var(--ly-h1-col), 4vw); }
+  .hero--window .hero__head > h1 { grid-column: 1 / span 6; margin: 0; }
+  .hero--window .hero__side { grid-column: 7 / -1; }
+}
+@media (max-width: 1023px) {
+  .hero--window .hero__head > :is(h1, .hero__side) { grid-column: 1 / -1; }
+  .hero--window .hero__window { min-height: 420px; margin-top: var(--s-6); }
+}
+/* a phone: the window takes what the words leave of the first screen, its bar and first rows */
+@media (max-width: 639px) { .hero--window .hero__window { min-height: 180px; } }
+
+/* the tools: one panel height for the group, each piece cut by the panel's edges */
+.bento .panel { --p-h: 288px; }
+.bento .wc, .bento .ws { box-shadow: 0 0 0 1px var(--wf-border), 0 18px 40px -24px rgb(0 0 0 / .35); }
+.p-radix { --ax: 28px; --ay: 28px; }
+.p-menu { --bx: 28px; --by: 28px; }
+.p-search { --ax: 24px; --ay: 28px; --fit-max: 380px; }
+.p-crop { --ax: 24px; --ay: 28px; }
+/* the menu needs the wide card to sit over the lanes, not the names */
+@media (max-width: 1279px) { .p-menu { display: none; } }
+@media (min-width: 640px) and (max-width: 1023px) {
+  .bento .panel { --p-h: 240px; }
+  /* as on a desktop, each screen's row of cards runs down to that screen's foot */
+  #tools > .wrap > .grid:last-child { align-self: stretch; }
+  #tools > .wrap > .group > .grid:last-child { flex: 1 1 auto; min-height: 0; }
+}
+@media (max-width: 639px) { .bento .panel { --p-h: 180px; } }
+
+/* speed: the figures roll once under the lead, the run zoomed out beside them */
+.speed-stats { margin-top: var(--s-4); }
+.speed-frame .stage > .at-corner { --ax: 40px; --ay: 40px; }
+
+/* the command line: the terminal on the section's own ground, its top on the heading's line. On a
+   desktop the window runs down to the section's foot, the empty screen under the prompt as in a real
+   terminal; stacked on a tablet or a phone it is as tall as its session. */
+.script-grid > .script-term { align-self: stretch; }
+@media (max-width: 1023px) { .script-grid > .script-term { align-self: start; } }
+@media (max-width: 1023px) { .script-grid > .script-term { margin-top: var(--s-6); } }
+
+/* saved views: the words, then the window just after a reload, whole from side to side so its notice
+   sits in its own top-right corner */
+.views-frame .stage > .p-win { --ax: 40px; --ay: 40px; right: 40px; }
+.views-list { display: grid; gap: var(--s-3); margin: var(--s-2) 0 0; padding: 0; list-style: none; }
+.views-list > li { padding-top: var(--s-3); border-top: 1px solid var(--line); }
+@media (max-width: 1023px) { #views .split-col { margin-bottom: var(--s-6); } }
+
+/* the close: "Weft" is four letters and never runs past the wrap, so its glyphs need no clip */
+.close__word { overflow: visible; }
+
+/* the questions beside the downloads. The FAQ link lands where the section starts, so the questions'
+   heading shows under the nav, level with the downloads' own heading. */
+#faq { scroll-margin-top: var(--padt); }
+.dl-faq .faq > .faq__item { padding-block: var(--s-4); gap: var(--s-1); }
+.dl-faq .faq > .faq__item:first-child { padding-top: var(--s-4); border-top: 1px solid var(--line); }
+.dl-faq__title, .dl-faq .faq .faq__item > h3 { font: 500 var(--t-card)/1.3 var(--font-text); letter-spacing: 0; }
+.dl-faq .faq .faq__item > p { color: var(--muted); }
+@media (max-width: 1023px) { .dl-faq { margin-top: var(--s-8); } }
+/* a phone: the downloads and the questions take two screens, the questions at the foot of the second,
+   so the section ends on its last words, not on an empty band above the footer */
+@media (max-width: 639px) {
+  #download > .wrap > .dl-section { flex: 1 0 auto; align-content: space-between; }
+  .dl-faq { margin-top: var(--s-4); gap: var(--s-3); }
+  .dl-faq .faq > .faq__item, .dl-faq .faq > .faq__item:first-child { padding-block: var(--s-2) var(--s-3); }
+  .dl__os { padding-block: var(--s-2) var(--s-3); }
+  .dl { gap: var(--s-3); }
+}
+
+/* a short desktop window (a laptop with its toolbars showing): every section keeps at least its
+   screens and grows past them, as the kit does from 640 to 1279, rather than lay its last rows over
+   the next section. The pictures that take what the screen leaves keep a height of their own. */
+@media (min-width: 1280px) {
+  main > section:not(.hero), footer.closing {
+    height: auto; min-height: calc(var(--h, 1) * 100vh); min-height: calc(var(--h, 1) * 100svh);
+    display: flex; flex-direction: column;
+  }
+  main > section:not(.hero) > .wrap, footer.closing > .wrap { flex: 1 0 auto; height: auto; min-height: 0; }
+}
+@media (min-width: 640px) {
+  main > .hero { height: auto; min-height: 100vh; min-height: 100svh; display: grid; grid-template-rows: 1fr; }
+  main > .hero > .wrap { height: auto; }
+  main > section > .wrap > .grid.fill { flex: 1 0 auto; }
+}
+@media (min-width: 1024px) {
+  .hero--window .hero__window { min-height: 440px; }
+  :is(.speed-frame, .views-frame) { min-height: 480px; }
+}
+
+/* #speed's figures roll like an odometer (src/scripts/site.ts): each digit is a column one line tall
+   that clips a strip of digits, moved by transform only */
+.roll { display: inline-flex; align-items: baseline; white-space: pre; }
+.roll__col { display: inline-block; height: 1em; line-height: 1; overflow: hidden; vertical-align: top; font-variant-numeric: tabular-nums; }
+.roll__strip { display: block; will-change: transform; }
+.roll__strip span { display: block; height: 1em; line-height: 1; }
+.roll__ch { display: inline-block; line-height: 1; white-space: pre; font-variant-numeric: normal; }

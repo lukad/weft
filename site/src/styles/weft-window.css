@@ -1,0 +1,211 @@
+/* Weft's window as the app draws it (gpui-kit's default themes). The page's faces stand in for the
+   system UI face and the app's mono face. Colours come from the --wv-* variables (wave.ts themeCss),
+   light or dark with the page. */
+.wf, .wc, .ws, .wm {
+  --wf-bg: var(--wv-bg); --wf-ruler: var(--wv-ruler); --wf-border: var(--wv-border);
+  --wf-text: var(--wv-text); --wf-muted: var(--wv-muted); --wf-x: var(--wv-x); --wf-z: var(--wv-z);
+  --wf-green: var(--wv-green); --wf-cyan: var(--wv-cyan); --wf-link: var(--wv-link);
+}
+.wf {
+  --wf-r: 12px;
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--wf-r);
+  background: var(--wf-bg);
+  color: var(--wf-text);
+  font: 400 13px/1.2 var(--font-text);
+  text-align: left;
+  box-shadow: 0 0 0 1px var(--wf-border), 0 24px 60px -28px rgb(0 0 0 / .45);
+  user-select: none;
+}
+@media (prefers-color-scheme: dark) {
+  .wf { box-shadow: 0 0 0 1px rgb(255 255 255 / .09), 0 30px 70px -30px rgb(0 0 0 / .8); }
+}
+.wf svg { display: block; max-width: none; }
+
+.wf__bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  padding: 0 10px 0 12px;
+  background: var(--wf-ruler);
+  border-bottom: 1px solid var(--wf-border);
+}
+.wf__lights { display: flex; gap: 7px; }
+.wf__lights i { width: 11px; height: 11px; border-radius: 50%; background: #ff5f57; }
+.wf__lights i:nth-child(2) { background: #febc2e; }
+.wf__lights i:nth-child(3) { background: #28c840; }
+.wf__title { display: flex; gap: 8px; margin-left: 8px; white-space: nowrap; overflow: hidden; }
+.wf__title b { font-weight: 600; }
+.wf__title span { color: var(--wf-muted); }
+.wf__tools { margin-left: auto; display: flex; align-items: center; gap: 9px; color: var(--wf-text); }
+.wf__tools svg, .wf__status svg, .wf__search svg {
+  width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round;
+}
+.wf__sep { width: 1px; height: 14px; background: var(--wf-border); }
+
+.wf__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: var(--wf-names) var(--wf-values) minmax(0, 1fr);
+  overflow: hidden;
+}
+.wf__body--side { grid-template-columns: 172px var(--wf-names) var(--wf-values) minmax(0, 1fr); }
+
+.wf__side {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--wf-border);
+  background: var(--wf-bg);
+  overflow: hidden;
+}
+.wf__search {
+  display: flex; align-items: center; gap: 6px;
+  margin: 8px 8px 6px; height: 24px; padding: 0 8px;
+  border: 1px solid var(--wf-border); border-radius: 6px;
+  color: var(--wf-muted); white-space: nowrap;
+}
+.wf__query { color: var(--wf-text); font-family: var(--font-mono); font-size: 12px; }
+.wf__caret { display: inline-block; width: 1px; height: 13px; margin-left: 1px; vertical-align: -2px; background: var(--wf-text); }
+.wf__tree { list-style: none; margin: 0; padding: 2px 0; flex: 1 1 auto; }
+.wf__tree li {
+  display: flex; align-items: center; gap: 5px;
+  height: 22px; padding: 0 8px 0 calc(6px + var(--d) * 12px);
+  white-space: nowrap;
+}
+.wf__tree li.wf__ti--bit, .wf__tree li.wf__ti--vec, .wf__tree li.wf__ti--real { padding-left: calc(20px + var(--d) * 12px); }
+.wf__chev { width: 10px; color: var(--wf-muted); font-size: 11px; text-align: center; }
+.wf__hash { color: var(--wf-link); font-weight: 500; }
+.wf__badge {
+  display: grid; place-items: center; flex: none;
+  width: 14px; height: 14px; border-radius: 3px;
+  font-size: 9px; font-weight: 700;
+  color: var(--wf-green); background: color-mix(in srgb, var(--wf-green) 18%, transparent);
+}
+.wf__ti--real .wf__badge { color: var(--wf-cyan); background: color-mix(in srgb, var(--wf-cyan) 18%, transparent); }
+.wf__tname { overflow: hidden; text-overflow: ellipsis; }
+.wf__tree li.is-shown .wf__tname { color: var(--wf-link); }
+.wf__tmeta { margin-left: auto; padding-left: 6px; color: var(--wf-muted); font-size: 12px; }
+.wf__sidefoot { flex: none; padding: 6px 10px; border-top: 1px solid var(--wf-border); color: var(--wf-muted); font-size: 12px; white-space: nowrap; }
+
+.wf__names, .wf__values { min-width: 0; overflow: hidden; border-right: 1px solid var(--wf-border); }
+.wf__head {
+  height: var(--wf-ruler-h); display: flex; align-items: center; padding: 0 8px;
+  background: var(--wf-ruler); border-bottom: 1px solid var(--wf-border);
+  color: var(--wf-muted); font-weight: 500; white-space: nowrap;
+}
+.wf__name, .wf__value {
+  display: flex; align-items: center; gap: 7px;
+  height: calc(var(--u, 1) * var(--wf-row)); padding: 0 8px;
+  white-space: nowrap; overflow: hidden;
+}
+.wf__name { padding-left: calc(8px + var(--ind, 0) * 14px); }
+.wf__name > i { flex: none; width: 3px; height: 13px; border-radius: 2px; background: var(--c); }
+.wf__name > span { overflow: hidden; text-overflow: ellipsis; }
+.wf__name > em { margin-left: auto; font-style: normal; color: var(--wf-muted); font-size: 12px; }
+.wf__name--group { color: var(--c); font-weight: 500; background: color-mix(in srgb, var(--c) 6%, transparent); }
+.wf__gchev { width: 10px; text-align: center; color: var(--wf-muted); }
+.wf__value { font: 400 12px/1 var(--font-mono); }
+.wf__value.is-x { color: var(--wf-x); }
+.wf__value.is-z { color: var(--wf-z); }
+
+.wf__waves { min-width: 0; overflow: hidden; position: relative; }
+.wv text { font: 400 12px var(--font-mono); }
+.wv .wv-val text { font-weight: 500; fill: var(--wv-text); }
+.wv .wv-tick, .wv .wv-scale { fill: var(--wf-muted); }
+.wv .wv-scale { font-size: 10px; }
+.wv .wv-chip { font-weight: 500; }
+
+.wf__status {
+  flex: none; display: flex; align-items: center; gap: 12px;
+  height: 26px; padding: 0 10px;
+  border-top: 1px solid var(--wf-border); background: var(--wf-ruler);
+  color: var(--wf-muted); font-size: 12px; white-space: nowrap; overflow: hidden;
+}
+.wf__status b { font: 500 12px var(--font-mono); color: var(--wf-text); }
+.wf__statr { margin-left: auto; }
+
+/* narrower windows lose the browser first, then the values */
+@container (max-width: 860px) {
+  .wf__body--side { grid-template-columns: var(--wf-names) var(--wf-values) minmax(0, 1fr); }
+  .wf__side { display: none; }
+}
+@container (max-width: 560px) {
+  .wf__body, .wf__body--side { grid-template-columns: var(--wf-names-sm, 128px) minmax(0, 1fr); }
+  .wf__values, .wf__loaded, .wf__tools > :nth-child(n+4) { display: none; }
+  .wf__name > em { display: none; }
+}
+@container (max-width: 400px) {
+  .wf__statr { display: none; }
+}
+
+/* a crop of the wave area (WaveCrop): names and lanes, no window */
+.wc {
+  display: grid; grid-template-columns: var(--wf-names) minmax(0, 1fr);
+  overflow: hidden; border-radius: 10px;
+  background: var(--wf-bg); color: var(--wf-text);
+  font: 400 13px/1.2 var(--font-text); text-align: left;
+  box-shadow: 0 0 0 1px var(--wf-border), 0 18px 40px -24px rgb(0 0 0 / .5);
+  user-select: none;
+}
+.wc svg { display: block; max-width: none; }
+.wc { width: var(--wc-w); max-width: none; }
+.wc__names { border-right: 1px solid var(--wf-border); min-width: 0; overflow: hidden; }
+.wc__head { height: var(--wf-ruler-h); background: var(--wf-ruler); border-bottom: 1px solid var(--wf-border); }
+.wc__waves { min-width: 0; overflow: hidden; }
+
+/* the signal search (SearchPiece) */
+.ws {
+  display: flex; flex-direction: column; overflow: hidden; border-radius: 10px; background: var(--wf-bg); color: var(--wf-text);
+  font: 400 13px/1.2 var(--font-text); text-align: left; user-select: none;
+  box-shadow: 0 0 0 1px var(--wf-border), 0 18px 40px -24px rgb(0 0 0 / .5);
+}
+.ws__field { margin: 10px; height: 30px; color: var(--wf-text); }
+.ws__list { flex: 1 1 auto; list-style: none; margin: 0; padding: 0 6px 8px; }
+.ws__list li { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 6px; white-space: nowrap; }
+.ws__list li.is-on { background: color-mix(in srgb, #5b93e6 18%, transparent); }
+.ws__path { font: 400 12px var(--font-mono); overflow: hidden; text-overflow: ellipsis; color: var(--wf-muted); }
+.ws__path b { font-weight: 600; color: var(--wf-link); }
+
+/* a row's Format menu (FormatMenu) */
+.wm {
+  display: flex; flex-direction: column; width: max-content; padding: 5px;
+  border-radius: 8px; background: var(--wf-ruler); color: var(--wf-text);
+  font: 400 13px/1.2 var(--font-text); text-align: left; user-select: none;
+  box-shadow: 0 0 0 1px var(--wf-border), 0 18px 40px -16px rgb(0 0 0 / .55);
+}
+.wm__item { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 12px 0 6px; border-radius: 5px; white-space: nowrap; }
+.wm__item.is-on { background: #2f6fd6; color: #fff; }
+.wm__check { width: 14px; text-align: center; font-size: 12px; }
+.wf__w b { font-weight: inherit; }
+
+/* the lanes are as wide as their column and the SVG's own viewport cuts the time past its right edge,
+   so no box in the window overflows */
+.wf__waves > .wv, .wc__waves > .wv { width: 100%; }
+
+/* every row lays its words on the window's own ground, as the app does, so a row the frame cuts away
+   below never reads as words over the picture behind the window */
+.wf__name, .wf__value, .wf__tree li, .ws__list li { background-color: var(--wf-bg); }
+.wm__item { background-color: var(--wf-ruler); }
+.wf__name--group { background: color-mix(in srgb, var(--c) 6%, var(--wf-bg)); }
+.ws__list li.is-on { background: color-mix(in srgb, #5b93e6 18%, var(--wf-bg)); }
+.wm__item.is-on { background: #2f6fd6; }
+:where(.wf__name, .wf__value, .wf__tree li, .ws__list li, .wm__item) :where(span, b, em) { background-color: inherit; }
+
+/* a notice in the window's corner (gpui-kit's Notification): 382px wide, 16px in from the right and
+   under the title bar, on the popover ground with the border and the toast shadow */
+.wf { position: relative; }
+.wf__toast {
+  position: absolute; top: calc(34px + 16px); right: 16px; z-index: 2;
+  width: 382px; max-width: calc(100% - 32px); padding: 14px 16px;
+  border: 1px solid var(--wf-border); border-radius: 8px; background: var(--wf-bg);
+  font: 400 14px/20px var(--font-text); color: var(--wf-text);
+  box-shadow: 0 8px 24px -6px rgb(0 0 0 / .22), 0 2px 6px rgb(0 0 0 / .08);
+}

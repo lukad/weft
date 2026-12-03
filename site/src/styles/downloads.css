@@ -1,0 +1,31 @@
+/* downloads: the Homebrew line, then a plain column per platform */
+.dl { display: flex; flex-direction: column; gap: var(--s-5); }
+.dl__label { color: var(--muted); margin-bottom: var(--s-2); }
+.dl__cmd {
+  display: flex; align-items: center; gap: var(--s-3); max-width: 560px;
+  padding: 6px 6px 6px var(--s-4); border-radius: var(--r-md);
+  background: var(--surface); border: 1px solid var(--line);
+}
+/* the prompt is generated content, so a selection or a copy of the line holds the command alone */
+.dl__cmd code { flex: 1 1 auto; min-width: 0; display: flex; gap: 1ch; font: 400 15px/1.5 var(--font-mono); overflow-wrap: anywhere; }
+.dl__cmd code::before { content: "$"; content: "$" / ""; flex: none; color: var(--muted); }
+.dl__copy {
+  flex: none; min-height: 44px; padding: 0 var(--s-4); border-radius: calc(var(--r-md) - 2px);
+  border: 1px solid var(--line-strong); background: var(--bg); color: var(--ink);
+  font: 500 var(--t-small)/1 var(--font-text); cursor: pointer;
+}
+.dl__copy:hover { border-color: var(--ink); }
+.dl__list { display: flex; flex-direction: column; }
+.dl__os { display: flex; flex-direction: column; gap: var(--s-3); padding-block: var(--s-4); border-top: 1px solid var(--line-strong); }
+.dl__os:last-child { border-bottom: 1px solid var(--line-strong); }
+.dl__about { display: flex; flex-direction: column; gap: var(--s-1); }
+.dl__get { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-4); }
+.dl__name { display: flex; align-items: center; gap: 10px; font: 500 var(--t-card)/1.3 var(--font-text); letter-spacing: 0; }
+.dl__mark { width: 22px; height: 22px; flex: none; fill: currentColor; }
+.dl__needs { color: var(--muted); }
+.dl__size { color: var(--muted); }
+.dl__alt, .dl__foot a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
+.dl__alt:hover, .dl__foot a:hover { text-decoration-color: currentColor; }
+.dl__foot { color: var(--muted); }
+/* on a phone the second download is a link of its own, so it gets a thumb's height */
+@media (max-width: 639px) { .dl__alt { display: inline-flex; align-items: center; min-height: 44px; } }
