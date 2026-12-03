@@ -1,7 +1,7 @@
 //! Desktop integration for the AppImage.
 //!
 //! Wayland compositors find a window's icon through the desktop entry named
-//! after its app id, `dev.weft.Weft.desktop`. An AppImage is never
+//! after its app id, `tech.fnord.weft.desktop`. An AppImage is never
 //! installed, so there is no such entry and the window gets a generic icon.
 //! When Weft runs from an AppImage it writes that entry, and the icons it
 //! points at, into the user's data dir. That also puts Weft in the app menu.
@@ -12,13 +12,13 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-const APP_ID: &str = "dev.weft.Weft";
+const APP_ID: &str = "tech.fnord.weft";
 /// Marks entries we wrote, so one the user installed is never replaced.
 const MARKER: &str = "X-Weft-AppImage=true";
 const SIZES: [u32; 8] = [16, 24, 32, 48, 64, 128, 256, 512];
 /// The entry the packages install. Ours is this with `Exec` and `Icon`
 /// pointing into the AppImage and the user's data dir.
-const PACKAGED_ENTRY: &str = include_str!("../packaging/linux/dev.weft.Weft.desktop");
+const PACKAGED_ENTRY: &str = include_str!("../packaging/linux/tech.fnord.weft.desktop");
 
 /// Installs the desktop entry when running from an AppImage. Runs before
 /// the window opens, so the compositor finds the entry when it maps the
