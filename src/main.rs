@@ -7,6 +7,8 @@
 extern crate gpui_kit as gpui;
 
 mod actions;
+#[cfg(target_os = "linux")]
+mod appimage;
 mod assets;
 mod control;
 mod document;
@@ -43,6 +45,8 @@ fn main() {
         Plan::App { file } => file,
     };
     console::release();
+    #[cfg(target_os = "linux")]
+    appimage::integrate();
     let store = Store::load();
     // Before anything opens, so no load of ours is between copy and parse.
     if let Some(paths) = &store.paths {
