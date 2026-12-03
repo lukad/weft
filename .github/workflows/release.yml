@@ -1,8 +1,9 @@
 name: Release
 
 # A v* tag builds every package, publishes a GitHub release and, for stable
-# tags, updates the Homebrew cask. Tags with a "-" (v0.2.0-rc.1) become
-# prereleases. Running it by hand is a dry run that only uploads artifacts.
+# tags, updates the Homebrew cask and rebuilds the homepage. Tags with a "-"
+# (v0.2.0-rc.1) become prereleases. Running it by hand is a dry run that only
+# uploads artifacts.
 on:
   push:
     tags: ["v*"]
@@ -260,3 +261,18 @@ jobs:
           fi
           git commit -m "weft $VERSION"
           git push
+
+  site:
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      # A workflow's own token can start another workflow only through
+      # workflow_dispatch. The run is on main, because the github-pages
+      # environment refuses deployments from tags.
+      - name: Rebuild the homepage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run site.yml --repo "$GITHUB_REPOSITORY" --ref main
