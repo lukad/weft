@@ -2,7 +2,6 @@
 // The page shell: the head (share tags, the fonts, the wave colours, the hero's entrance line), the
 // base styles and palette and the page's one script, all bundled by Astro.
 import { themeCss } from '../lib/wave';
-import { at } from '../lib/url';
 import geist from '../fonts/geist.woff2?url';
 import geistMono from '../fonts/geist-mono.woff2?url';
 import '../styles/fonts.css';
@@ -32,7 +31,7 @@ const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site).href;
 <meta property="og:description" content={description}>
 {share && <meta property="og:image" content={share}>}
 {share && <meta name="twitter:card" content="summary_large_image">}
-<link rel="icon" href={at('/favicon.svg')} type="image/svg+xml">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <meta name="theme-color" content={themeColor} media={themeColorDark ? '(prefers-color-scheme: light)' : undefined}>
 {themeColorDark && <meta name="theme-color" content={themeColorDark} media="(prefers-color-scheme: dark)">}
 {canonical && <link rel="canonical" href={canonical}>}

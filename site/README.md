@@ -27,14 +27,8 @@ main that changes `site/`, and `release.yml` starts it once a stable release is 
 links follow the new tag. It can also be run by hand from the Actions tab. Pages must use GitHub
 Actions as its source (Settings, Pages).
 
-The workflow passes the address from the Pages settings to the build (`SITE_ORIGIN` and `SITE_BASE`),
-so the same build works under `https://lukad.github.io/weft/` and on a custom domain, and the
-canonical URL follows it. That is why links to files in `public/` go through `at()` from
-`src/lib/url.ts` rather than starting with `/`. To try a build under the base path locally:
-
-```sh
-SITE_ORIGIN=https://lukad.github.io SITE_BASE=/weft bun run build
-```
+The site is served at the root of its host. The workflow passes the address from the Pages settings to
+the build as `SITE_ORIGIN`, and the canonical URL follows it.
 
 Add an `og:image` (`share` prop) for link previews.
 

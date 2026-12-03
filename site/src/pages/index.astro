@@ -13,10 +13,9 @@ import Faq from '../components/Faq.astro';
 import FooterLinks from '../components/FooterLinks.astro';
 import { BENCH, RADIX, ANALOG, MARK, WHOLE, SAVED, M_WRITE, M_FLASH, M_OVERFLOW } from '../data/views';
 import { REPO, VERSION } from '../data/facts';
-import { at } from '../lib/url';
 import '../styles/home.css';
 
-const icon = at('/favicon.svg');
+const icon = '/favicon.svg';
 // the overflow time as the terminal types it, 4.51us
 const OV = `${+(M_OVERFLOW.t / 1000).toFixed(3)}us`;
 const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg>';
