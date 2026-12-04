@@ -159,45 +159,105 @@ fn timescale_factor_and_snapshot() {
     assert_eq!(leftovers, 0, "snapshot removed after an eager load");
 }
 
+/// A fresh directory under the target dir, so each test counts its own files.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 #[test]
-fn fst_snapshot_lives_with_the_waveform() {
-    // Its own directory, the test above counts the files in its own.
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snapshots-fst");
+fn fst_is_read_in_place() {
+    let dir = scratch("snapshots-fst");
     let options = OpenOptions {
         snapshot_dir: Some(dir.clone()),
     };
     let progress = Progress::new();
     let w = Waveform::open(&data("basic.fst"), &options, &progress).unwrap();
     assert_eq!(progress.fraction(), Some(1.0));
-    let files = || std::fs::read_dir(&dir).unwrap().count();
-    assert_eq!(files(), 1, "FST reads signals from the snapshot later");
+    assert!(!dir.exists(), "only memory mapped formats get a snapshot");
     assert_eq!(
         sample(&w, "top.cpu.pc[31:0]", 20, Radix::Hex).as_deref(),
         Some("deadbeef")
     );
-    drop(w);
-    assert_eq!(files(), 0, "snapshot removed with the waveform");
+    assert!(!w.source_changed());
+}
+
+#[test]
+fn changed_fst_gives_no_data() {
+    let dir = scratch("changed-fst");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("basic.fst");
+    let bytes = std::fs::read(data("basic.fst")).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let w = Waveform::open(&path, &OpenOptions::default(), &Progress::new()).unwrap();
+    assert_eq!(
+        sample(&w, "top.cpu.pc[31:0]", 20, Radix::Hex).as_deref(),
+        Some("deadbeef")
+    );
+
+    // A simulator starts over: same name, other bytes behind the old index.
+    std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+    let clk = w.hierarchy.var(w.hierarchy.resolve_path("top.clk").unwrap()).signal;
+    w.ensure_loaded(&[clk]);
+    assert!(w.source_changed());
+    assert_eq!(
+        w.signal(clk).expect("settled").change_count(),
+        0,
+        "nothing read from the new file"
+    );
+    assert_eq!(
+        sample(&w, "top.cpu.pc[31:0]", 20, Radix::Hex).as_deref(),
+        Some("deadbeef"),
+        "signals fetched before the change stay"
+    );
+
+    // Putting the old bytes back does not bring the waveform back to life.
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(w.source_changed());
+}
+
+#[test]
+fn removed_fst_gives_no_data() {
+    let dir = scratch("removed-fst");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("basic.fst");
+    std::fs::copy(data("basic.fst"), &path).unwrap();
+    let w = Waveform::open(&path, &OpenOptions::default(), &Progress::new()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let clk = w.hierarchy.var(w.hierarchy.resolve_path("top.clk").unwrap()).signal;
+    w.ensure_loaded(&[clk]);
+    assert!(w.source_changed());
+    assert_eq!(w.signal(clk).expect("settled").change_count(), 0);
+}
+
+#[test]
+fn opens_without_a_snapshot_when_none_can_be_made() {
+    // A directory cannot be created below a regular file.
+    let options = OpenOptions {
+        snapshot_dir: Some(data("basic.vcd").join("snapshots")),
+    };
+    let w = Waveform::open(&data("basic.vcd"), &options, &Progress::new()).unwrap();
+    assert_eq!(
+        sample(&w, "top.cpu.pc[31:0]", 20, Radix::Hex).as_deref(),
+        Some("deadbeef")
+    );
 }
 
 #[test]
 fn stale_snapshots_are_removed() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snapshots-stale");
+    let dir = scratch("snapshots-stale");
     std::fs::create_dir_all(&dir).unwrap();
-    // A process id that is not this one, as a quit or crashed run leaves it.
-    let stale = dir.join(format!("{}-0-old.fst", std::process::id().wrapping_add(1)));
-    std::fs::copy(data("basic.fst"), &stale).unwrap();
-    let options = OpenOptions {
-        snapshot_dir: Some(dir.clone()),
-    };
-    let w = Waveform::open(&data("basic.fst"), &options, &Progress::new()).unwrap();
+    // A process id that is not this one, as a Weft killed during a load leaves it.
+    let stale = dir.join(format!("{}-0-old.vcd", std::process::id().wrapping_add(1)));
+    std::fs::copy(data("basic.vcd"), &stale).unwrap();
+    // One of a load that is running in this process.
+    let own = dir.join(format!("{}-0-now.vcd", std::process::id()));
+    std::fs::copy(data("basic.vcd"), &own).unwrap();
 
     weft_core::source::remove_stale_snapshots(&dir);
     assert!(!stale.exists(), "left over snapshot removed");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "own snapshot kept");
-    assert_eq!(
-        sample(&w, "top.cpu.pc[31:0]", 20, Radix::Hex).as_deref(),
-        Some("deadbeef")
-    );
+    assert!(own.exists(), "own snapshot kept");
 }
 
 /// `basic.fst` with the byte at `offset` flipped.

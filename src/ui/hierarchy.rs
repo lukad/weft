@@ -143,6 +143,7 @@ impl HierarchyPanel {
                         this.run_search(cx);
                     }
                 }
+                DocumentEvent::SourceChanged => {}
             }),
         ];
         let wave = doc.read(cx).wave.clone();

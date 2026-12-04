@@ -53,12 +53,15 @@ impl WaveFormat for WellenFormat {
         viewers::detect_file_format(&mut reader) == self.format
     }
 
-    fn load(&self, path: &Path, progress: &Progress) -> Result<Loaded> {
+    fn load(&self, path: &Path, progress: &Progress, opened: &dyn Fn()) -> Result<Loaded> {
         let options = wellen::LoadOptions {
             multi_thread: true,
             remove_scopes_with_empty_name: false,
         };
         let header = viewers::read_header_from_file(path, &options)?;
+        // The body below reads through the map or the handle the header
+        // left open, never by path.
+        opened();
         // FST reports no body length because its body is read per signal later.
         progress.total.store(header.body_len.max(1), Ordering::Relaxed);
         let body = viewers::read_body(header.body, &header.hierarchy, Some(progress.done.clone()))?;
@@ -80,6 +83,12 @@ impl WaveFormat for WellenFormat {
                 time_table,
             }),
         })
+    }
+
+    /// wellen maps a VCD to parse it on several threads. GHW and FST go
+    /// through a buffered reader.
+    fn maps_file(&self) -> bool {
+        self.format == wellen::FileFormat::Vcd
     }
 
     /// VCD and GHW load into memory. FST keeps the file open and decodes

@@ -18,6 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::control::{Instance, PROTOCOL};
+use weft_core::source::FileStamp;
 use weft_core::view_file::{self, ViewFile};
 use weft_core::{OpenOptions, Progress, Waveform};
 
@@ -38,23 +39,6 @@ struct Loading {
     path: PathBuf,
     progress: Progress,
     _task: Task<()>,
-}
-
-/// Size and modification time, to tell a rewrite from a repeated event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-}
-
-impl FileStamp {
-    fn of(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Self {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
 }
 
 /// Marks the reload toast, so a new one replaces the last.
@@ -396,12 +380,39 @@ impl Workspace {
         &mut self,
         _: &Entity<Document>,
         event: &DocumentEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let DocumentEvent::Reloaded = event {
-            self.ensure_ticker(cx);
+        match event {
+            DocumentEvent::Reloaded => self.ensure_ticker(cx),
+            DocumentEvent::SourceChanged => self.source_changed(window, cx),
+            DocumentEvent::SearchReady => {}
         }
+    }
+
+    /// A signal fetch found the file rewritten or gone, so the rows it was
+    /// for came up empty. A reload fills them. Without auto-reload that is
+    /// the user's call.
+    fn source_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let path = doc.read(cx).path.clone();
+        let message = if !path.exists() {
+            format!(
+                "{} is gone from disk. Signals added now have no data.",
+                file_name(&path)
+            )
+        } else if Store::settings(cx).auto_reload {
+            // The watcher may be yet to report the write, or missed it.
+            return self.reload_if_changed(window, cx);
+        } else {
+            format!(
+                "{} changed on disk. Reload it to show the signals you added.",
+                file_name(&path)
+            )
+        };
+        window.push_notification(Notification::warning(message).id::<ReloadToast>().autohide(true), cx);
     }
 
     fn watch(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {

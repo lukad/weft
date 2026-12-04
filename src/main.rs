@@ -49,6 +49,7 @@ fn main() {
     appimage::integrate();
     let store = Store::load();
     // Before anything opens, so no load of ours is between copy and parse.
+    // Only a Weft that was killed during a load leaves anything here.
     if let Some(paths) = &store.paths {
         weft_core::source::remove_stale_snapshots(&paths.snapshots);
     }
@@ -93,6 +94,10 @@ fn main() {
                 save_session(&workspace, cx);
                 // Unregisters, so no one sends commands to a closed window.
                 server.take();
+                // A load cut off by the quit cannot remove its own snapshot.
+                if let Some(paths) = &Store::global(cx).paths {
+                    weft_core::source::close_snapshots(&paths.snapshots);
+                }
                 async {}
             })
             .detach();

@@ -8099,6 +8099,7 @@ version = "0.1.3"
 dependencies = [
  "anyhow",
  "dunce",
+ "log",
  "nucleo-matcher",
  "serde",
  "serde_json",

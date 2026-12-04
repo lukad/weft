@@ -211,6 +211,9 @@ pub enum DocumentEvent {
     Reloaded,
     /// The search index finished building.
     SearchReady,
+    /// The file changed on disk, and the signals that were just fetched got
+    /// no data because of it.
+    SourceChanged,
 }
 
 pub struct Document {
@@ -569,8 +572,17 @@ impl Document {
             if let Some(previous) = previous {
                 previous.await;
             }
-            cx.background_spawn(async move { wave.ensure_loaded(&missing) }).await;
-            this.update(cx, |_, cx| cx.notify()).ok();
+            let fetched = wave.clone();
+            cx.background_spawn(async move { fetched.ensure_loaded(&missing) })
+                .await;
+            this.update(cx, |this, cx| {
+                // A reload may have replaced the waveform in the meantime.
+                if wave.source_changed() && Arc::ptr_eq(&this.wave, &wave) {
+                    cx.emit(DocumentEvent::SourceChanged);
+                }
+                cx.notify();
+            })
+            .ok();
         }));
     }
 
@@ -1529,9 +1541,11 @@ fn span_of(wave: &Waveform) -> Span {
 #[cfg(test)]
 mod tests {
     // Not `super::*` together with a gpui glob: that would shadow `#[test]`.
-    use super::{Document, SelectMode, Slot};
+    use super::{Document, DocumentEvent, SelectMode, Slot};
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use std::cell::Cell;
     use std::path::Path;
+    use std::rc::Rc;
     use std::sync::Arc;
     use weft_core::analog::{Analog, Interpolation, Scale};
     use weft_core::{OpenOptions, Progress, Radix, VarId, Waveform};
@@ -1974,5 +1988,49 @@ mod tests {
                 assert_eq!(s.signal, Some(wave.hierarchy.var(var).signal));
             }
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_fetch_from_a_changed_file_is_reported(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-changed", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("basic.fst");
+        let fst = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/weft-core/tests/data/basic.fst");
+        let bytes = std::fs::read(fst).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let wave = Arc::new(Waveform::open(&path, &OpenOptions::default(), &Progress::new()).unwrap());
+        let vars: Vec<VarId> = wave.hierarchy.var_ids().collect();
+        let doc = cx.new(|cx| Document::new(path.clone(), wave, Radix::Hex, cx));
+        let reports = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let reports = reports.clone();
+            cx.subscribe(&doc, move |_, event, _| {
+                if matches!(event, DocumentEvent::SourceChanged) {
+                    reports.set(reports.get() + 1);
+                }
+            })
+            .detach();
+        });
+
+        doc.update(cx, |d, cx| d.add_vars(&vars[..1], None, cx));
+        cx.run_until_parked();
+        assert_eq!(reports.get(), 0, "the file is as it was loaded");
+
+        // A simulator starts over while the file is open.
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        doc.update(cx, |d, cx| d.add_vars(&vars[1..2], None, cx));
+        cx.run_until_parked();
+        assert_eq!(reports.get(), 1);
+        doc.update(cx, |d, _| {
+            assert!(!d.is_loading_signals(), "the new row settles without data")
+        });
+
+        // The reload ends it: the new waveform reads the new file.
+        std::fs::write(&path, &bytes).unwrap();
+        let fresh = Arc::new(Waveform::open(&path, &OpenOptions::default(), &Progress::new()).unwrap());
+        doc.update(cx, |d, cx| d.replace_wave(fresh, cx));
+        cx.run_until_parked();
+        assert_eq!(reports.get(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
