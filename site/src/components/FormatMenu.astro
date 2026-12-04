@@ -6,7 +6,7 @@ interface Props {
   checked?: string;
 }
 const { checked = 'ASCII' } = Astro.props;
-const items = ['Binary', 'Hexadecimal', 'Octal', 'Unsigned decimal', 'Signed decimal', 'ASCII'];
+const items = ['Binary', 'Hexadecimal', 'Octal', 'Unsigned Decimal', 'Signed Decimal', 'ASCII'];
 ---
 <div class="ui ui-weft wm" aria-hidden="true">
   {items.map((it) => (
