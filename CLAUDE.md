@@ -28,7 +28,7 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 - Format: `cargo fmt --all` (120 columns, see `rustfmt.toml`)
 - Before committing: `cargo xtask precommit` (fmt check, clippy, tests; the pre-commit hook runs it).
 - Stress file: `cargo run --release -p weft-core --example gen_vcd -- --vars 20000 --changes 50000000 big.vcd`
-  (about 690 MB, loads in about 0.5 s). `--seed N` gives new values with the same shape, handy for reload tests.
+  (about 720 MB, loads in about 0.4 s). `--seed N` gives new values with the same shape, handy for reload tests.
 - Frame timing: run with `RUST_LOG=weft=debug` to log wave canvas frames slower than 8 ms.
 - App icon: `cargo xtask icons [OUT_DIR]` renders the SVG to PNGs (16 to 1024), `weft.icns` and `weft.ico` in
   `target/icon` by default.
