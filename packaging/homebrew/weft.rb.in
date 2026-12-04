@@ -7,7 +7,7 @@ cask "weft" do
   url "https://github.com/lukad/weft/releases/download/v#{version}/Weft-#{version}-macos-arm64.dmg"
   name "Weft"
   desc "Fast, friendly waveform viewer"
-  homepage "https://github.com/lukad/weft"
+  homepage "https://weft.fnord.tech/"
 
   livecheck do
     url :url
