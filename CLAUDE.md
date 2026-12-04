@@ -43,7 +43,8 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
   picks the version from the commits since the last tag (breaking: major, or minor before 1.0; `feat`: minor;
   else patch), prepends the section to `CHANGELOG.md`, bumps `[workspace.package]`, `Cargo.lock` and every
   mention of the old version in `VERSION_FILES` (`xtask/src/release.rs`), then commits
-  `chore: release version vX.Y.Z` and tags it. Then `git push --atomic origin main vX.Y.Z`. The tag must match
+  `chore: release version vX.Y.Z` and tags it. Commits scoped `site` (the homepage) are left out of both the
+  version and the changelog. Then `git push --atomic origin main vX.Y.Z`. The tag must match
   the Cargo version. The GitHub release notes are the tag's `CHANGELOG.md` section. The release jobs skip the
   tests and wait for the commit's CI run to pass instead.
   Tags with a `-` (`v0.2.0-rc.1`) become prereleases and leave the Homebrew cask alone. Running `release.yml` by

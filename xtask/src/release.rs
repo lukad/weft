@@ -5,7 +5,7 @@
 //! `feat` bumps minor, anything else patch), prepends their notes to
 //! `CHANGELOG.md`, writes the version to `Cargo.toml`, `Cargo.lock` and
 //! `VERSION_FILES`, then commits `chore: release version vX.Y.Z` and tags it.
-//! Nothing is pushed.
+//! Nothing is pushed. Commits with a scope in `UNRELEASED_SCOPES` don't count.
 
 use std::fmt;
 use std::fs;
@@ -43,6 +43,10 @@ const TYPES: &[(&str, Option<&str>)] = &[
     ("tidbit", None),
 ];
 
+/// Scopes of work that ships apart from the app, like the homepage in `site/`.
+/// Their commits stay out of the changelog and the version bump.
+const UNRELEASED_SCOPES: &[&str] = &["site"];
+
 const USAGE: &str = "usage: cargo xtask release [--dry-run] [major | minor | patch | X.Y.Z]";
 
 /// A parsed Conventional Commit subject.
@@ -52,6 +56,13 @@ pub struct Commit<'a> {
     pub scope: Option<&'a str>,
     pub breaking: bool,
     pub description: &'a str,
+}
+
+impl Commit<'_> {
+    /// Whether the commit belongs in a release of the app.
+    fn ships(&self) -> bool {
+        !self.scope.is_some_and(|scope| UNRELEASED_SCOPES.contains(&scope))
+    }
 }
 
 /// Parses `type(scope)!: description` from the first line of `message`. A
@@ -243,6 +254,7 @@ pub fn release(root: &Path, args: impl Iterator<Item = String>) -> Result<()> {
     let log = git(root, &["log", "--reverse", "--format=%h%x1f%B%x1e", &range])?;
     let mut commits = Vec::new();
     let mut skipped = Vec::new();
+    let mut unreleased = 0;
     for entry in log
         .split('\x1e')
         .map(|entry| entry.trim())
@@ -250,15 +262,17 @@ pub fn release(root: &Path, args: impl Iterator<Item = String>) -> Result<()> {
     {
         let (hash, message) = entry.split_once('\x1f').context("unexpected git log output")?;
         match parse(message) {
+            Ok(commit) if !commit.ships() => unreleased += 1,
             Ok(commit) => commits.push(commit),
             Err(_) => skipped.push(format!("{hash} {}", message.lines().next().unwrap_or_default())),
         }
     }
     if commits.is_empty() && skipped.is_empty() {
-        bail!(
-            "there are no commits since {}",
-            last_tag.as_deref().unwrap_or("the start")
-        );
+        let since = last_tag.as_deref().unwrap_or("the start");
+        if unreleased > 0 {
+            bail!("the commits since {since} only touch {}", UNRELEASED_SCOPES.join(", "));
+        }
+        bail!("there are no commits since {since}");
     }
 
     let next = match target.as_deref() {
@@ -495,6 +509,14 @@ mod tests {
         assert!(parse("feature: add a thing").is_err());
         assert!(parse("feat(): add a thing").is_err());
         assert!(parse("feat: ").is_err());
+    }
+
+    #[test]
+    fn leaves_out_unreleased_scopes() {
+        assert!(commit("feat: add markers").ships());
+        assert!(commit("fix(vcd): read real values").ships());
+        assert!(!commit("feat(site): add a download button").ships());
+        assert!(!commit("fix(site)!: drop the old links").ships());
     }
 
     #[test]
