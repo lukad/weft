@@ -53,7 +53,9 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
   GitHub's 10 GB limit. Only runs on main save caches.
 - Repo secrets: `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` (Developer ID Application certificate),
   `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` (App Store Connect key for notarization) and
-  `HOMEBREW_TAP_TOKEN` (push access to `lukad/homebrew-tap`). Each step skips itself when its secrets are missing.
+  `HOMEBREW_TAP_TOKEN` (push access to `lukad/homebrew-tap`). Signing and notarization skip themselves when their
+  secrets are missing. A stable tag needs `HOMEBREW_TAP_TOKEN`: the `version` job checks that it can push to the
+  tap and stops the release before anything is built if it cannot.
 - Key bindings use `primary!("k")` (cmd on macOS, ctrl elsewhere). Off macOS the menus render in the title bar
   through `AppMenuBar`, so new menu items show up on every platform.
 

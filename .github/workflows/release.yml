@@ -39,6 +39,32 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match the Cargo version $version"
             exit 1
           fi
+      # A stable release updates the cask in the tap after publishing, so a
+      # stable tag whose token cannot push there stops here instead.
+      - name: Check the tap token is set
+        if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "::error::The secret HOMEBREW_TAP_TOKEN is not set"
+            exit 1
+          fi
+      - if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: lukad/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      # A dry run still asks GitHub for push access, which the token must have.
+      - name: Check the token can push to the tap
+        if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+        working-directory: tap
+        run: |
+          if ! git push --dry-run origin HEAD:main; then
+            echo "::error::HOMEBREW_TAP_TOKEN cannot push to lukad/homebrew-tap"
+            exit 1
+          fi
       # The build jobs skip the tests, so a tag needs a green CI run on its
       # commit. A tag pushed together with its commit waits for that run.
       - name: Wait for CI on the tagged commit
@@ -222,28 +248,20 @@ jobs:
     if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
     needs: [version, release]
     runs-on: ubuntu-24.04
-    env:
-      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
-      - if: env.TAP_TOKEN == ''
-        run: echo "::warning::HOMEBREW_TAP_TOKEN is not set, so the cask was not updated"
-      - if: env.TAP_TOKEN != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: weft
-      - if: env.TAP_TOKEN != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: lukad/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
-      - if: env.TAP_TOKEN != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: weft-macos
           path: dmg
-      - if: env.TAP_TOKEN != ''
-        name: Update Casks/weft.rb
+      - name: Update Casks/weft.rb
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
