@@ -7,6 +7,7 @@ export const RELEASES = `${REPO}/releases`;
 export const VERSION = release.version;
 export const TAG = release.tag;
 export const BREW = 'brew install lukad/tap/weft';
+export const AUR = 'paru -S weft-bin';
 
 // The load of the stress file from CLAUDE.md, timed by hand on the release and the machine named
 // here (it has 64 GB of memory). Time it again before changing a figure: write the file with the

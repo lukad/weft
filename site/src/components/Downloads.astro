@@ -1,14 +1,18 @@
 ---
-// The current release: the Homebrew line to copy, then one row per platform with its file, size
+// The current release: the Homebrew and AUR lines to copy, then one row per platform with its file, size
 // and what it needs. The links follow the latest GitHub release, read at build time by
 // src/data/release.ts. A short script makes the visitor's own platform the primary button.
-import { PLATFORMS, BREW, RELEASES, VERSION, TAG } from '../data/facts';
+import { PLATFORMS, BREW, AUR, RELEASES, VERSION, TAG } from '../data/facts';
 import apple from '../icons/apple.svg?raw';
 import windows from '../icons/windows.svg?raw';
 import linux from '../icons/linux.svg?raw';
 import '../styles/downloads.css';
 
 const icons: Record<string, string> = { apple, windows, linux };
+const commands = [
+  { label: 'With Homebrew on macOS', line: BREW },
+  { label: 'From the AUR on Arch Linux', line: AUR },
+];
 const mark = (name: string) => icons[name].replace('class="ic ic-svg ic-24"', 'class="dl__mark" aria-hidden="true"').replace(/ role="img" aria-label="[^"]*"/, '');
 
 interface Props {
@@ -17,12 +21,16 @@ interface Props {
 const { class: cls = '' } = Astro.props;
 ---
 <div class:list={['dl', cls]}>
-  <div class="dl__brew">
-    <p class="dl__label">With Homebrew on macOS</p>
-    <div class="dl__cmd">
-      <code class="dl__line" data-trim-copy>{BREW}</code>
-      <button class="dl__copy" type="button" data-copy={BREW}>Copy</button>
-    </div>
+  <div class="dl__cmds">
+    {commands.map((c) => (
+      <div>
+        <p class="dl__label">{c.label}</p>
+        <div class="dl__cmd">
+          <code class="dl__line" data-trim-copy>{c.line}</code>
+          <button class="dl__copy" type="button" data-copy={c.line}>Copy</button>
+        </div>
+      </div>
+    ))}
   </div>
   <div class="dl__list">
     {PLATFORMS.map((p) => (

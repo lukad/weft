@@ -1,5 +1,6 @@
-/* downloads: the Homebrew line, then a plain column per platform */
+/* downloads: the Homebrew and AUR lines, then a plain column per platform */
 .dl { display: flex; flex-direction: column; gap: var(--s-5); }
+.dl__cmds { display: flex; flex-direction: column; gap: var(--s-4); }
 .dl__label { color: var(--muted); margin-bottom: var(--s-2); }
 .dl__cmd {
   display: flex; align-items: center; gap: var(--s-3); max-width: 560px;
