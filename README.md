@@ -33,7 +33,7 @@ then "Run anyway".
 - `Weft-<version>-linux-x86_64.AppImage`: make it executable (`chmod +x`) and run it.
 - `weft-<version>-linux-x86_64.tar.gz`: the `weft` binary with a desktop file and icons.
 
-Both need glibc 2.36 or newer (Debian 12, Ubuntu 22.04, Fedora 37 and later) and a GPU driver with
+Both need glibc 2.36 or newer (Debian 12, Ubuntu 24.04, Fedora 37 and later) and a GPU driver with
 Vulkan or OpenGL support.
 
 ## Controlling Weft from other tools
@@ -45,7 +45,7 @@ weft sim.fst                     # opens in the running window, or starts Weft
 weft sim.fst --add top.cpu.pc --range 1us..2us --goto 1.5us --marker 1.2us:fail
 weft add top.cpu.pc 'top.alu.*'  # exact paths, scopes and globs
 weft add 'top.**.valid'          # ** crosses scopes
-weft add top.cpu --recursive     # a scope as a group, with its submodules
+weft add top.cpu --recursive     # a scope as a group, with its nested scopes
 weft remove 'top.alu.*'
 weft goto 1.2us                  # times take a unit, or are raw ticks
 weft zoom 1us 2us                # or: weft zoom fit
@@ -65,7 +65,8 @@ its commands after every run: `add` skips signals that are already on screen, an
 to its new time instead of adding a second one. With several windows
 open, `weft FILE` goes to the window that shows FILE and other commands go to the window used last.
 `-w PID` or `-w FILE` (or `WEFT_WINDOW`) picks one, and `--new` starts another window. A command exits
-with 1 when it failed or something did not match, and with 2 when no Weft window could take it.
+with 1 when it failed or something did not match, and with 2 when its arguments were wrong or no Weft window
+could take it.
 
 Under the hood every window listens on a local socket that only your user can open. The sockets are
 registered in `~/Library/Caches/weft/instances` on macOS, in `$XDG_RUNTIME_DIR/weft/instances` (or
