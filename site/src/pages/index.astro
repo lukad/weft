@@ -19,10 +19,11 @@ const icon = '/favicon.svg';
 const description =
   'Weft opens VCD, FST and GHW files from Verilator, Icarus Verilog, GHDL or any simulator that writes VCD, stays fast with thousands of signals and remembers your view of every file. Free for macOS, Windows and Linux.';
 const share = { src: '/share.png', alt: "Weft's window with a scope tree, grouped CPU, AXI and UART signals, two named markers and the cursor" };
-// For search engines: what Weft is, in schema.org terms. Nothing here that the page does not say.
+// For search engines: what Weft is, in schema.org terms. Nothing here that the page does not say. The
+// WebSite entry gives Google the site name for results, which otherwise falls back to the domain.
 const home = new URL('/', Astro.site ?? Astro.url).href;
+const site = { '@type': 'WebSite', name: 'Weft', url: home };
 const app = {
-  '@context': 'https://schema.org',
   '@type': 'SoftwareApplication',
   name: 'Weft',
   description,
@@ -48,7 +49,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
   themeColor="#dfdedb"
   themeColorDark="#121214"
 >
-<script slot="head" type="application/ld+json" is:inline set:html={JSON.stringify(app)} />
+<script slot="head" type="application/ld+json" is:inline set:html={JSON.stringify({ '@context': 'https://schema.org', '@graph': [site, app] })} />
 <!-- Weft, a free and open-source waveform viewer for RTL,
      verification and FPGA engineers. Main action: Download Weft.
      look: hero product (head row, then the whole window to the fold), palette stone-blueprint with a graphite dark mode, type

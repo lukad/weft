@@ -11,7 +11,7 @@ name: Site
 on:
   push:
     branches: [main]
-    paths: ["site/**", ".github/workflows/site.yml"]
+    paths: ["site/**", "assets/icon/**", ".github/workflows/site.yml"]
   workflow_dispatch:
 
 # One deployment at a time, and a running one is never cancelled halfway.

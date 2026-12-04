@@ -10,6 +10,7 @@
     "fonts": "bun scripts/fonts.ts"
   },
   "dependencies": {
-    "astro": "^7.4.14"
+    "astro": "^7.4.14",
+    "sharp": "^0.35.6"
   }
 }

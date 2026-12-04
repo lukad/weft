@@ -74,5 +74,7 @@ themes (`src/theme.rs`), so the pictures follow the page's light or dark mode wi
   figures in #speed and the trimmed copy of a command.
 - `src/icons/`: one-colour platform marks (Simple Icons and SVG Logos, CC0), inlined so they take the
   text colour. `credits.json` says where each one comes from.
-- `public/favicon.svg`: the only file in `public/`, a symlink to `assets/icon/weft.svg`, the app icon's
-  single source. The build copies the file itself into `dist/`.
+- `public/favicon.svg`: a symlink to `assets/icon/weft.svg`, the app icon's
+  single source. The build copies the file itself into `dist/`. `src/pages/favicon.ico.ts`,
+  `icon-192.png.ts` and `apple-touch-icon.png.ts` render the bitmap favicons from it with sharp
+  (`src/lib/icon.ts`), for Google's favicon crawler and the clients that skip SVG.
