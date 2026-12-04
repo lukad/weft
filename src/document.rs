@@ -1136,8 +1136,20 @@ impl Document {
         self.cursor = Some(t);
     }
 
+    /// The cursor, or the middle of the view when there is none.
+    pub fn cursor_or_center(&self) -> Time {
+        self.cursor
+            .unwrap_or_else(|| self.clamp_time(self.viewport.time_at(self.wave_width / 2.0)))
+    }
+
     pub fn set_baseline(&mut self, t: Option<Time>) {
         self.undoable(|d| d.baseline = t);
+    }
+
+    /// Moves the baseline without recording an undo step, for a drag
+    /// between `start_edit` and `finish_edit`.
+    pub fn move_baseline(&mut self, t: Time) {
+        self.baseline = Some(t);
     }
 
     pub fn move_cursor_to(&mut self, t: Time) {
@@ -1534,6 +1546,26 @@ mod tests {
         let vars = wave.hierarchy.var_ids().collect();
         let doc = cx.new(|cx| Document::new("basic.vcd".into(), wave, Radix::Hex, cx));
         (doc, vars)
+    }
+
+    #[gpui_kit::test]
+    fn baseline_drag_and_clear_undo_one_step_each(cx: &mut TestAppContext) {
+        let (doc, _) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.set_baseline(Some(10));
+            let start = d.start_edit();
+            d.move_baseline(20);
+            d.move_baseline(30);
+            d.finish_edit(start);
+            d.set_baseline(None);
+
+            assert!(d.undo(cx));
+            assert_eq!(d.baseline, Some(30));
+            assert!(d.undo(cx));
+            assert_eq!(d.baseline, Some(10));
+            assert!(d.undo(cx));
+            assert_eq!(d.baseline, None);
+        });
     }
 
     #[gpui_kit::test]

@@ -59,6 +59,7 @@ enum CanvasDrag {
     Marker {
         id: u32,
     },
+    Baseline,
     Pan {
         last_x: f32,
     },
@@ -121,8 +122,9 @@ pub struct WaveView {
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     scroll_gesture: ScrollGesture,
     drag: Option<CanvasDrag>,
-    /// The state before a marker drag, so the whole drag is one undo step.
-    marker_edit: Option<EditStart>,
+    /// The state before a marker or baseline drag, so the whole drag is one
+    /// undo step.
+    drag_edit: Option<EditStart>,
     hover_x: Option<f32>,
     /// The scrollbar under the mouse, drawn wider.
     hover_bar: Option<ScrollAxis>,
@@ -144,7 +146,7 @@ impl WaveView {
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
             scroll_gesture: ScrollGesture::default(),
             drag: None,
-            marker_edit: None,
+            drag_edit: None,
             hover_x: None,
             hover_bar: None,
             drop: None,
@@ -189,6 +191,13 @@ impl WaveView {
             .filter(|(_, d)| *d <= 5.0)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(id, _)| id)
+    }
+
+    /// Whether the baseline is within a few pixels of `x`.
+    fn baseline_at(&self, x: f32, cx: &App) -> bool {
+        let doc = self.doc.read(cx);
+        doc.baseline
+            .is_some_and(|b| (doc.viewport.x_of(b as f64) as f32 - x).abs() <= 5.0)
     }
 
     /// The scrollbars for a canvas of `size`, from the document's scroll
@@ -259,16 +268,22 @@ impl WaveView {
             }
             (MouseButton::Left, None) => {
                 if y < RULER_HEIGHT {
-                    self.drag = Some(match self.marker_at(x, cx) {
-                        Some(id) => {
-                            self.marker_edit = Some(self.doc.read(cx).start_edit());
-                            CanvasDrag::Marker { id }
-                        }
-                        None => CanvasDrag::Zoom { start_x: x, x },
-                    });
+                    // The baseline is drawn over the markers, so it wins a tie.
+                    let drag = if self.baseline_at(x, cx) {
+                        CanvasDrag::Baseline
+                    } else if let Some(id) = self.marker_at(x, cx) {
+                        CanvasDrag::Marker { id }
+                    } else {
+                        CanvasDrag::Zoom { start_x: x, x }
+                    };
+                    if !matches!(drag, CanvasDrag::Zoom { .. }) {
+                        self.drag_edit = Some(self.doc.read(cx).start_edit());
+                    }
+                    self.drag = Some(drag);
                 } else if e.modifiers.shift {
-                    let t = self.time_at(x, cx);
-                    self.update_doc(cx, |d| d.set_baseline(Some(t)));
+                    // Shift-click on the baseline removes it, anywhere else moves it.
+                    let t = (!self.baseline_at(x, cx)).then(|| self.time_at(x, cx));
+                    self.update_doc(cx, |d| d.set_baseline(t));
                 } else {
                     let t = self.time_at(x, cx);
                     self.update_doc(cx, |d| d.set_cursor(t));
@@ -308,6 +323,10 @@ impl WaveView {
                 let t = self.time_at(x.clamp(0.0, width), cx);
                 self.update_doc(cx, |d| d.move_marker(id, t));
             }
+            Some(CanvasDrag::Baseline) => {
+                let t = self.time_at(x.clamp(0.0, width), cx);
+                self.update_doc(cx, |d| d.move_baseline(t));
+            }
             Some(CanvasDrag::Pan { last_x }) => {
                 self.drag = Some(CanvasDrag::Pan { last_x: x });
                 self.update_doc(cx, |d| d.pan((last_x - x) as f64));
@@ -334,7 +353,7 @@ impl WaveView {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        if let Some(start) = self.marker_edit.take() {
+        if let Some(start) = self.drag_edit.take() {
             self.update_doc(cx, |d| d.finish_edit(start));
         }
         if let CanvasDrag::Zoom { start_x, x } = drag {
@@ -734,9 +753,12 @@ impl WaveView {
                 }
                 let dragging = view.read(cx).drag;
                 let style = match dragging {
-                    Some(CanvasDrag::Zoom { .. }) | Some(CanvasDrag::Marker { .. }) | Some(CanvasDrag::Pan { .. }) => {
-                        CursorStyle::ResizeLeftRight
-                    }
+                    Some(
+                        CanvasDrag::Zoom { .. }
+                        | CanvasDrag::Marker { .. }
+                        | CanvasDrag::Baseline
+                        | CanvasDrag::Pan { .. },
+                    ) => CursorStyle::ResizeLeftRight,
                     Some(CanvasDrag::Scroll { .. }) => CursorStyle::Arrow,
                     _ => CursorStyle::Crosshair,
                 };

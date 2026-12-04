@@ -953,13 +953,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CursorEnd, _, cx| this.with_doc(cx, |d| d.move_cursor_to(d.span().end))))
             .on_action(cx.listener(|this, _: &AddMarker, _, cx| {
                 this.with_doc(cx, |d| {
-                    let t = d.cursor.unwrap_or_else(|| {
-                        let mid = d.viewport.time_at(d.wave_width / 2.0);
-                        d.clamp_time(mid)
-                    });
-                    d.add_marker(t);
+                    d.add_marker(d.cursor_or_center());
                 })
             }))
+            .on_action(cx.listener(|this, _: &SetBaseline, _, cx| {
+                this.with_doc(cx, |d| d.set_baseline(Some(d.cursor_or_center())))
+            }))
+            .on_action(cx.listener(|this, _: &ClearBaseline, _, cx| this.with_doc(cx, |d| d.set_baseline(None))))
             .on_action(cx.listener(|this, _: &PrevMarker, _, cx| this.with_doc(cx, |d| d.jump_marker(false))))
             .on_action(cx.listener(|this, _: &NextMarker, _, cx| this.with_doc(cx, |d| d.jump_marker(true))))
             .on_action(cx.listener(|this, _: &ShowMarkers, _, cx| {

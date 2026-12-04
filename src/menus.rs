@@ -108,6 +108,9 @@ fn menus(cx: &App) -> Vec<Menu> {
             MenuItem::action("Next Marker", NextMarker),
             MenuItem::action("Show Markers", ShowMarkers),
             MenuItem::action("Remove All Markers", ClearMarkers),
+            MenuItem::separator(),
+            MenuItem::action("Set Baseline at Cursor", SetBaseline),
+            MenuItem::action("Clear Baseline", ClearBaseline),
         ]),
         Menu::new("Signal").items([
             MenuItem::action("Add Selected Signals", AddSelectedSignals),
