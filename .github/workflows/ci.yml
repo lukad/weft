@@ -1,9 +1,13 @@
 name: CI
 
+# The homepage has its own workflow (site.yml), so a change to it alone
+# skips CI. A push that also touches anything else still runs it.
 on:
   push:
     branches: [main]
+    paths-ignore: ["site/**", ".github/workflows/site.yml"]
   pull_request:
+    paths-ignore: ["site/**", ".github/workflows/site.yml"]
   workflow_dispatch:
 
 concurrency:
