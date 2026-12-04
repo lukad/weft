@@ -1,9 +1,9 @@
 name: Release
 
 # A v* tag builds every package, publishes a GitHub release and, for stable
-# tags, updates the Homebrew cask and rebuilds the homepage. Tags with a "-"
-# (v0.2.0-rc.1) become prereleases. Running it by hand is a dry run that only
-# uploads artifacts.
+# tags, updates the Homebrew cask and the AUR packages and rebuilds the
+# homepage. Tags with a "-" (v0.2.0-rc.1) become prereleases. Running it by
+# hand is a dry run that only uploads artifacts.
 on:
   push:
     tags: ["v*"]
@@ -65,6 +65,25 @@ jobs:
             echo "::error::HOMEBREW_TAP_TOKEN cannot push to lukad/homebrew-tap"
             exit 1
           fi
+      # The AUR packages are pushed after publishing too. The AUR checks push
+      # access when git-receive-pack starts, and the flush packet ends it
+      # without updating anything. Anyone may push a package that is not on
+      # the AUR yet, which creates it.
+      - name: Check the AUR key can push weft and weft-bin
+        if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          if [[ -z "$AUR_SSH_KEY" ]]; then
+            echo "::error::The secret AUR_SSH_KEY is not set"
+            exit 1
+          fi
+          for pkg in weft weft-bin; do
+            if ! printf 0000 | packaging/aur/ssh.sh aur@aur.archlinux.org git-receive-pack "/$pkg.git" > /dev/null; then
+              echo "::error::AUR_SSH_KEY cannot push to the AUR package $pkg"
+              exit 1
+            fi
+          done
       # The build jobs skip the tests, so a tag needs a green CI run on its
       # commit. A tag pushed together with its commit waits for that run.
       - name: Wait for CI on the tagged commit
@@ -294,3 +313,41 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run site.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+  aur:
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: [version, release]
+    runs-on: ubuntu-24.04
+    # makepkg writes the .SRCINFO files.
+    container: archlinux:base-devel
+    steps:
+      - name: Install git and ssh
+        run: pacman -Syu --noconfirm --needed git openssh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Render the PKGBUILDs
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        # makepkg refuses to run as root.
+        run: |
+          useradd -m builder
+          chown -R builder .
+          runuser -u builder -- packaging/aur/render.sh "$VERSION" target/aur
+          cat target/aur/*/PKGBUILD
+      - name: Push to the AUR
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          export GIT_SSH="$PWD/packaging/aur/ssh.sh" GIT_SSH_VARIANT=ssh
+          for pkg in weft weft-bin; do
+            git clone "ssh://aur@aur.archlinux.org/$pkg.git" "$RUNNER_TEMP/$pkg"
+            cp "target/aur/$pkg/PKGBUILD" "target/aur/$pkg/.SRCINFO" "$RUNNER_TEMP/$pkg/"
+            git -C "$RUNNER_TEMP/$pkg" add PKGBUILD .SRCINFO
+            if git -C "$RUNNER_TEMP/$pkg" diff --cached --quiet; then
+              echo "$pkg is already at $VERSION"
+              continue
+            fi
+            git -C "$RUNNER_TEMP/$pkg" -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "Update to $VERSION"
+            git -C "$RUNNER_TEMP/$pkg" push origin HEAD:master
+          done

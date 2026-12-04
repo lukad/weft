@@ -36,6 +36,12 @@ then "Run anyway".
 Both need glibc 2.36 or newer (Debian 12, Ubuntu 24.04, Fedora 37 and later) and a GPU driver with
 Vulkan or OpenGL support.
 
+On Arch Linux, install `weft` (built from source) or `weft-bin` (the prebuilt release) from the AUR:
+
+```sh
+paru -S weft-bin
+```
+
 ## Controlling Weft from other tools
 
 Scripts, Makefiles, editors and test runners can drive a running Weft from the command line:

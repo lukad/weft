@@ -16,7 +16,8 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 - `xtask/`: build tasks run with `cargo xtask` (alias in `.cargo/config.toml`). `release.rs` holds the
   Conventional Commit parsing and the release task.
 - `.githooks/`: the `pre-commit` and `commit-msg` hooks, enabled with `cargo xtask install-hooks`.
-- `packaging/`: per-platform packaging scripts and metadata, and the Homebrew cask template. `build.rs` embeds
+- `packaging/`: per-platform packaging scripts and metadata, the Homebrew cask template and the AUR `PKGBUILD`
+  templates (`aur/weft` from source, `aur/weft-bin` from the release tarball). `build.rs` embeds
   the icon and version info into `weft.exe`. gpui brings the Windows manifest, so never add a second one.
 - `.github/workflows/`: `ci.yml` (fmt, clippy, tests on macOS, Windows, Linux) and `release.yml`.
 
@@ -37,6 +38,9 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 
 - `packaging/macos/package.sh` builds `Weft.app` and the DMG. Without signing secrets it signs ad-hoc and skips
   notarization, so it runs locally as is.
+- `packaging/aur/render.sh VERSION [OUT_DIR]` fills in the AUR templates from a published release and writes
+  each `.SRCINFO` (needs `makepkg`, so Arch). Test with `makepkg` in `target/aur/<pkg>`. `packaging/aur/ssh.sh`
+  is ssh with the key in `AUR_SSH_KEY` and the AUR's pinned host key.
 - `packaging/windows/package.ps1` (Inno Setup installer and portable zip) and `packaging/linux/package.sh`
   (AppImage in a `debian:bookworm` container for glibc 2.36, plus a tarball) only run in `release.yml`.
 - Releasing: `cargo xtask release` (`--dry-run` to preview, or name `major`, `minor`, `patch` or `X.Y.Z`). It
@@ -47,15 +51,17 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
   version and the changelog. Then `git push --atomic origin main vX.Y.Z`. The tag must match
   the Cargo version. The GitHub release notes are the tag's `CHANGELOG.md` section. The release jobs skip the
   tests and wait for the commit's CI run to pass instead.
-  Tags with a `-` (`v0.2.0-rc.1`) become prereleases and leave the Homebrew cask alone. Running `release.yml` by
-  hand is a dry run that only uploads artifacts.
+  Tags with a `-` (`v0.2.0-rc.1`) become prereleases and leave the Homebrew cask and the AUR alone. Running
+  `release.yml` by hand is a dry run that only uploads artifacts. Stable tags also push `weft` and `weft-bin` to
+  the AUR.
 - CI builds with `--profile ci` (no debug info, unoptimized dependencies) to keep builds fast and caches under
   GitHub's 10 GB limit. Only runs on main save caches.
 - Repo secrets: `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD` (Developer ID Application certificate),
-  `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` (App Store Connect key for notarization) and
-  `HOMEBREW_TAP_TOKEN` (push access to `lukad/homebrew-tap`). Signing and notarization skip themselves when their
-  secrets are missing. A stable tag needs `HOMEBREW_TAP_TOKEN`: the `version` job checks that it can push to the
-  tap and stops the release before anything is built if it cannot.
+  `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` (App Store Connect key for notarization),
+  `HOMEBREW_TAP_TOKEN` (push access to `lukad/homebrew-tap`) and `AUR_SSH_KEY` (private key of an AUR account
+  that maintains `weft` and `weft-bin`). Signing and notarization skip themselves when their secrets are
+  missing. A stable tag needs `HOMEBREW_TAP_TOKEN` and `AUR_SSH_KEY`: the `version` job checks that they can push
+  to the tap and to both AUR packages and stops the release before anything is built if they cannot.
 - Key bindings use `primary!("k")` (cmd on macOS, ctrl elsewhere). Off macOS the menus render in the title bar
   through `AppMenuBar`, so new menu items show up on every platform.
 
