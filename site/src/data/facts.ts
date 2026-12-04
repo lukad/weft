@@ -8,6 +8,19 @@ export const VERSION = release.version;
 export const TAG = release.tag;
 export const BREW = 'brew install lukad/tap/weft';
 
+// The load of the stress file from CLAUDE.md, timed by hand on the release and the machine named
+// here (it has 64 GB of memory). Time it again before changing a figure: write the file with the
+// gen_vcd example, open it in that release and read "loaded in" from the status bar.
+export const SPEED = {
+  version: '0.1.3',
+  machine: 'a MacBook Pro with an M5 Pro',
+  file: '720 MB',
+  signals: '20,000',
+  changes: '50 million',
+  load: '500 ms',
+  generator: `${REPO}/blob/main/crates/weft-core/examples/gen_vcd.rs`,
+};
+
 // A file of the release. The build stops when the release lacks it rather than link to a 404.
 function asset(name: string) {
   const bytes = release.assets[name];

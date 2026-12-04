@@ -58,6 +58,7 @@
 
 /* speed: the figures roll once under the lead, the run zoomed out beside them */
 .speed-stats { margin-top: var(--s-4); }
+.speed-note { max-width: 60ch; }
 .speed-frame .stage > .at-corner { --ax: 40px; --ay: 40px; }
 
 /* the command line: the terminal on the section's own ground, its top on the heading's line. On a

@@ -12,7 +12,7 @@ import Downloads from '../components/Downloads.astro';
 import Faq from '../components/Faq.astro';
 import FooterLinks from '../components/FooterLinks.astro';
 import { BENCH, RADIX, ANALOG, MARK, WHOLE, SAVED, M_WRITE, M_FLASH, M_OVERFLOW } from '../data/views';
-import { REPO, RELEASES, VERSION } from '../data/facts';
+import { REPO, RELEASES, SPEED, VERSION } from '../data/facts';
 import '../styles/home.css';
 
 const icon = '/favicon.svg';
@@ -164,10 +164,11 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           <h2 id="speed-h">Large waveform files stay fast</h2>
           <p class="t-lead">Weft reads files on a background thread and loads each signal when you add it, so the window never freezes. Scrolling and zooming stay smooth, even with the whole run in view.</p>
           <dl class="stats speed-stats" data-roll>
-            <div><dt class="t-small muted">VCD file</dt><dd class="t-stat">690 MB</dd></div>
-            <div><dt class="t-small muted">signals</dt><dd class="t-stat">20,000</dd></div>
-            <div><dt class="t-small muted">to load</dt><dd class="t-stat">500 ms</dd></div>
+            <div><dt class="t-small muted">VCD file</dt><dd class="t-stat">{SPEED.file}</dd></div>
+            <div><dt class="t-small muted">signals</dt><dd class="t-stat">{SPEED.signals}</dd></div>
+            <div><dt class="t-small muted">to load</dt><dd class="t-stat">{SPEED.load}</dd></div>
           </dl>
+          <p class="t-small muted speed-note">That is all {SPEED.changes} value changes in the file, parsed by Weft {SPEED.version} on {SPEED.machine}. Build the same file with <a href={SPEED.generator}>the stress generator</a> and time your own machine.</p>
         </div>
         <div class="frame frame--fill span-6 start-7 speed-frame" role="img" aria-label="The whole six microsecond run zoomed out: the clock as a solid band, the UART sending its bytes, the ADC tone and the SPI read, with markers on the first write and the TX FIFO overflow">
           <div class="stage">
