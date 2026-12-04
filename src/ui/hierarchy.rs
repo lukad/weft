@@ -611,7 +611,7 @@ fn item_menu(menu: PopupMenu, panel: &Entity<HierarchyPanel>, cx: &App) -> Popup
                 if below > own {
                     let panel = panel.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(format!("Add {} with Submodules", signals(below))).on_click(
+                        PopupMenuItem::new(format!("Add {} Recursively", signals(below))).on_click(
                             move |_, window, cx| panel.update(cx, |this, cx| this.add_scope(id, true, window, cx)),
                         ),
                     );

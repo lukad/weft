@@ -652,7 +652,7 @@ impl Workspace {
                         .child(tool(
                             "theme",
                             if dark { Icon::Sun } else { Icon::Moon },
-                            "Toggle light and dark",
+                            "Switch appearance",
                             Box::new(ToggleTheme),
                         ))
                         .child(tool("prefs", Icon::Settings, "Settings", Box::new(OpenPreferences))),
@@ -829,10 +829,12 @@ impl Workspace {
             let meta = &doc.wave.meta;
             right = right
                 .child(div().text_color(theme.muted_foreground).child(format!(
-                    "{} - {} signals - {} - {}",
+                    "{} - {} signals - {} - ends at {}",
                     meta.format,
                     group_thousands(doc.wave.hierarchy.var_count()),
-                    meta.timescale.map(|t| t.to_string()).unwrap_or_else(|| "no timescale".into()),
+                    meta.timescale
+                        .map(|t| format!("timescale {t}"))
+                        .unwrap_or_else(|| "no timescale".into()),
                     tf.format(doc.wave.end_time()),
                 )))
                 .child(

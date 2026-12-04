@@ -1056,7 +1056,7 @@ impl WaveView {
                     .child(
                         div()
                             .text_xs()
-                            .child("Double-click a signal in the sidebar, or drag it here."),
+                            .child("Double-click a signal in the signal browser, or drag it here."),
                     ),
             )
     }
@@ -1116,9 +1116,9 @@ fn row_menu(
                 let kind = if signed { "Signed" } else { "Unsigned" };
                 let checked = fixed > 0 && format.radix == radix;
                 let label = if checked {
-                    format!("{kind} fixed point, {fixed} fraction bits...")
+                    format!("{kind} Fixed Point, {fixed} Fraction Bits...")
                 } else {
-                    format!("{kind} fixed point...")
+                    format!("{kind} Fixed Point...")
                 };
                 let view = view.clone();
                 menu = menu.item(
@@ -1158,7 +1158,7 @@ fn row_menu(
                 f.invert = !format.invert
             }))
             .item(format_item(
-                "Reverse bit order",
+                "Reverse Bit Order",
                 format.reverse,
                 doc_entity,
                 id,
@@ -1166,14 +1166,14 @@ fn row_menu(
             ))
             .separator()
             .item(format_item(
-                "Gray to binary",
+                "Gray to Binary",
                 format.gray == Gray::Decode,
                 doc_entity,
                 id,
                 move |f| f.gray = gray(Gray::Decode),
             ))
             .item(format_item(
-                "Binary to gray",
+                "Binary to Gray",
                 format.gray == Gray::Encode,
                 doc_entity,
                 id,

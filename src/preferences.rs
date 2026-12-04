@@ -159,7 +159,7 @@ fn pages() -> Vec<SettingPage> {
                 )
                 .description("Reload the waveform when the simulator writes it again. Signals, zoom and markers stay."),
                 SettingItem::new(
-                    "Restore signals",
+                    "Restore view",
                     SettingField::switch(
                         |cx| Store::settings(cx).restore_views,
                         |v, cx| Store::update_settings(cx, |s| s.restore_views = v),

@@ -289,12 +289,12 @@ impl Radix {
             Radix::Bin => "Binary",
             Radix::Hex => "Hexadecimal",
             Radix::Oct => "Octal",
-            Radix::Unsigned => "Unsigned decimal",
-            Radix::Signed => "Signed decimal",
+            Radix::Unsigned => "Unsigned Decimal",
+            Radix::Signed => "Signed Decimal",
             Radix::Ascii => "ASCII",
-            Radix::Float => "Floating point",
-            Radix::Time => "Time",
-            Radix::Popcount => "Population count",
+            Radix::Float => "Floating Point",
+            Radix::Time => "Simulation Time",
+            Radix::Popcount => "Population Count",
         }
     }
 

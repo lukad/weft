@@ -62,7 +62,7 @@ fn menus(cx: &App) -> Vec<Menu> {
         MenuItem::action("Save View", SaveView),
         MenuItem::action("Save View As...", SaveViewAs),
         MenuItem::separator(),
-        MenuItem::action("Close", CloseFile),
+        MenuItem::action("Close File", CloseFile),
     ];
     let mut menus = Vec::new();
     if IN_WINDOW {
@@ -94,7 +94,7 @@ fn menus(cx: &App) -> Vec<Menu> {
             MenuItem::action("Find Signal", FocusSearch),
             MenuItem::action("Toggle Signal Browser", ToggleSidebar),
             MenuItem::separator(),
-            MenuItem::action("Toggle Light and Dark", ToggleTheme),
+            MenuItem::action("Switch Appearance", ToggleTheme),
         ]),
         Menu::new("Navigate").items([
             MenuItem::action("Previous Edge", PrevEdge),
@@ -114,7 +114,7 @@ fn menus(cx: &App) -> Vec<Menu> {
         ]),
         Menu::new("Signal").items([
             MenuItem::action("Add Selected Signals", AddSelectedSignals),
-            MenuItem::action("Add Selected with Submodules", AddSelectedRecursive),
+            MenuItem::action("Add Selected Recursively", AddSelectedRecursive),
             MenuItem::action("Select All Rows", SelectAllRows),
             MenuItem::separator(),
             MenuItem::action("Move Up", MoveRowsUp),
