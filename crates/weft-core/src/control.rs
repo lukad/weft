@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Hierarchy, ScopeId, Time, VarId};
 use crate::timefmt::TimeFormat;
+use crate::viewport::Span;
 
 /// Bumped on every change a client or server of the previous version would
 /// misread.
@@ -100,6 +101,20 @@ impl TimeArg {
                 .parse(s)
                 .ok_or_else(|| format!("cannot read \"{s}\" as a time, try 1.5us or a tick count")),
         }
+    }
+}
+
+/// Moves `t` into `span` when it lies outside. The warning then says which
+/// end it went to, so a script learns that its time is not in the file.
+pub fn clamp_time(t: Time, span: Span, tf: &TimeFormat) -> (Time, Option<String>) {
+    if t > span.end {
+        let warning = format!("{} is past the end at {}", tf.format(t), tf.format(span.end));
+        (span.end, Some(warning))
+    } else if t < span.start {
+        let warning = format!("{} is before the start at {}", tf.format(t), tf.format(span.start));
+        (span.start, Some(warning))
+    } else {
+        (t, None)
     }
 }
 
@@ -467,6 +482,25 @@ mod tests {
         assert_eq!(TimeArg::from("42").resolve(&tf), Ok(42));
         assert_eq!(TimeArg::Ticks(9).resolve(&tf), Ok(9));
         assert!(TimeArg::from("soon").resolve(&tf).is_err());
+    }
+
+    #[test]
+    fn times_outside_the_file_clamp_with_a_warning() {
+        let tf = TimeFormat::new(Some(Timescale {
+            factor: 1,
+            unit: TimeUnit::Ns,
+        }));
+        let span = Span { start: 100, end: 6000 };
+        assert_eq!(clamp_time(100, span, &tf), (100, None));
+        assert_eq!(clamp_time(6000, span, &tf), (6000, None));
+        assert_eq!(
+            clamp_time(10_000_000, span, &tf),
+            (6000, Some("10 ms is past the end at 6 us".into()))
+        );
+        assert_eq!(
+            clamp_time(5, span, &tf),
+            (100, Some("5 ns is before the start at 100 ns".into()))
+        );
     }
 
     #[test]

@@ -66,7 +66,8 @@ to its new time instead of adding a second one. With several windows
 open, `weft FILE` goes to the window that shows FILE and other commands go to the window used last.
 `-w PID` or `-w FILE` (or `WEFT_WINDOW`) picks one, and `--new` starts another window. A command exits
 with 1 when it failed or something did not match, and with 2 when its arguments were wrong or no Weft window
-could take it.
+could take it. A time outside the file counts as a mismatch: `goto` and `marker` go to the nearest end of
+the file, `zoom` shows the part of the range that is in it, and the command prints a warning and exits with 1.
 
 Under the hood every window listens on a local socket that only your user can open. The sockets are
 registered in `~/Library/Caches/weft/instances` on macOS, in `$XDG_RUNTIME_DIR/weft/instances` (or

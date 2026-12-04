@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::*;
-use weft_core::control::{self, Command, Match, Reply, TimeArg};
+use weft_core::control::{self, Command, Match, Reply};
 use weft_core::model::Hierarchy;
 use weft_core::view_file::{self, ViewFile};
 use weft_core::{Time, VarId};
@@ -134,21 +134,36 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// The commands that finish right away.
 fn apply(d: &mut Document, command: &Command, cx: &mut Context<Document>) -> Result<Reply, String> {
+    let mut warnings = Vec::new();
     match command {
         Command::Goto { time } => {
-            let t = resolve(d, time)?;
+            let t = clamp(d, time.resolve(&d.time_format())?, &mut warnings);
             d.move_cursor_to(t);
         }
         Command::Zoom { start, end } => {
-            let (a, b) = (resolve(d, start)?, resolve(d, end)?);
+            let tf = d.time_format();
+            let span = d.span();
+            let (a, b) = (start.resolve(&tf)?, end.resolve(&tf)?);
             if b <= a {
                 return Err("the end of the range has to come after its start".into());
             }
+            // A range that misses the file has nothing to show.
+            if a >= span.end {
+                return Err(format!("{} is past the end at {}", tf.format(a), tf.format(span.end)));
+            }
+            if b <= span.start {
+                return Err(format!(
+                    "{} is before the start at {}",
+                    tf.format(b),
+                    tf.format(span.start)
+                ));
+            }
+            let (a, b) = (clamp(d, a, &mut warnings), clamp(d, b, &mut warnings));
             d.show_range(a as f64, b as f64);
         }
         Command::ZoomFit => d.zoom_fit(),
         Command::Marker { time, name } => {
-            let t = resolve(d, time)?;
+            let t = clamp(d, time.resolve(&d.time_format())?, &mut warnings);
             d.place_marker(t, name.clone().map(Into::into));
         }
         Command::Remove { paths } => return Ok(remove(d, paths)),
@@ -161,13 +176,18 @@ fn apply(d: &mut Document, command: &Command, cx: &mut Context<Document>) -> Res
             return Err("this command is handled elsewhere".into());
         }
     }
-    Ok(Reply::ok())
+    Ok(Reply {
+        warnings,
+        ..Reply::ok()
+    })
 }
 
-/// A time in the file's timescale, kept inside the file's span.
-fn resolve(d: &Document, time: &TimeArg) -> Result<Time, String> {
-    let t = time.resolve(&d.time_format())?;
-    Ok(d.clamp_time(t as f64))
+/// Keeps a time inside the file's span. One outside it is not an error, and
+/// the warning tells the caller where it went.
+fn clamp(d: &Document, t: Time, warnings: &mut Vec<String>) -> Time {
+    let (t, warning) = control::clamp_time(t, d.span(), &d.time_format());
+    warnings.extend(warning);
+    t
 }
 
 fn remove(d: &mut Document, paths: &[String]) -> Reply {
