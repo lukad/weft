@@ -145,6 +145,19 @@
 @container (max-width: 400px) {
   .wf__statr { display: none; }
 }
+/* with a baseline the left side holds three times, so the right side goes sooner */
+@container (max-width: 680px) {
+  .wf__status--base .wf__loaded { display: none; }
+}
+@container (max-width: 590px) {
+  .wf__status--base .wf__statr { display: none; }
+}
+@container (max-width: 340px) {
+  .wf__status--base svg { display: none; }
+}
+@container (max-width: 310px) {
+  .wf__status--base .wf__base { display: none; }
+}
 
 /* a crop of the wave area (WaveCrop): names and lanes, no window */
 .wc {

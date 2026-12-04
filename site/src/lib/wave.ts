@@ -256,6 +256,11 @@ export function timeLabel(t: number): string {
   return `${t} ns`;
 }
 
+/** A signed difference as Weft's format_delta writes it: +460 ns. */
+export function deltaLabel(d: number): string {
+  return `${d > 0 ? '+' : d < 0 ? '-' : ''}${timeLabel(Math.abs(d))}`;
+}
+
 /** A ruler label: every tick in the unit of the step between ticks, as Weft's format_tick does, so a
  *  100 ns step reads 900 ns, 1000 ns, 1100 ns and a 1 us step reads 1 us, 2 us. */
 export function tickLabel(t: number, step: number): string {
@@ -492,8 +497,7 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
       if (xb > xa) b = Math.min(b, pill.chip.x);
       else a = Math.max(a, pill.chip.x + pill.chip.w);
     }
-    const d = v.cursor - v.baseline;
-    const text = `${d > 0 ? '+' : d < 0 ? '-' : ''}${timeLabel(Math.abs(d))}`;
+    const text = deltaLabel(v.cursor - v.baseline);
     const w = chipW(text);
     const chip: Chip = { x: (a + b - w) / 2, w, hang: 'free' };
     if (b - a >= w + 2 * CHIP_GAP + 8 && !taken.some((t) => hits(t, chip))) {

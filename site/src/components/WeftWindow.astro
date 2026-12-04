@@ -3,7 +3,7 @@
 // the names and values columns and the wave canvas, as the app shows them. The wave SVG has a fixed
 // width and the window clips it, so a narrower frame shows a shorter stretch of time, like a
 // narrower window would.
-import { waveSvg, valuesAt, rowName, badge, namesWidth, rowVars, timeLabel, RULER_H, type Row, type Marker } from '../lib/wave';
+import { waveSvg, valuesAt, rowName, badge, namesWidth, rowVars, timeLabel, deltaLabel, RULER_H, type Row, type Marker } from '../lib/wave';
 import SigName from './SigName.astro';
 import '../styles/weft-window.css';
 
@@ -165,9 +165,11 @@ const vars = {
     <div class="wf__waves" set:html={svg} />
   </div>
   {toast && <div class="wf__toast" aria-hidden="true">{toast}</div>}
-  {status && <div class="wf__status" aria-hidden="true">
+  {status && <div class:list={['wf__status', { 'wf__status--base': baseline !== undefined }]} aria-hidden="true">
     <svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M6 3v10"/></svg>
     {cursor !== undefined && <span>Cursor <b>{timeLabel(cursor)}</b></span>}
+    {baseline !== undefined && <span class="wf__base">Baseline <b>{timeLabel(baseline)}</b></span>}
+    {baseline !== undefined && cursor !== undefined && <span>Delta <b>{deltaLabel(cursor - baseline)}</b></span>}
     <span class="wf__statr">{format} · 34 signals · timescale 1 ns · ends at 6 us</span>
     <span class="wf__loaded">{loaded}</span>
   </div>}
