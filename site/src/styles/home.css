@@ -35,8 +35,9 @@
   .hero--window .hero__head > :is(h1, .hero__side) { grid-column: 1 / -1; }
   .hero--window .hero__window { min-height: 420px; margin-top: var(--s-6); }
 }
-/* a phone: the window takes what the words leave of the first screen, its bar and first rows */
-@media (max-width: 639px) { .hero--window .hero__window { min-height: 180px; } }
+/* a phone: the words fill most of the first screen, so the window keeps ten whole rows of its own
+   (88px + 10 * 24px) and the hero grows past the fold to hold them */
+@media (max-width: 639px) { .hero--window .hero__window { min-height: 328px; } }
 
 /* the tools: one panel height for the group, each piece cut by the panel's edges */
 .bento .panel { --p-h: 288px; }
