@@ -23,9 +23,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
     about = "A fast, friendly waveform viewer",
     // So `weft -w 12 goto 1us` reads goto as the command, not as FILE.
     subcommand_precedence_over_arg = true,
-    after_help = "When Weft is already running, FILE opens in its window. Without -w, commands go to the \
-                  window that shows FILE, or else to the window used last. With flags after FILE, a new \
-                  Weft starts in the background and the command returns once they apply."
+    after_help = "When Weft is already running, FILE opens in its window. Otherwise Weft starts. With flags \
+                  after FILE, the command returns once they apply and the window stays open. Without -w, \
+                  commands go to the window that shows FILE, or else to the window used last."
 )]
 pub struct Args {
     /// A waveform (.vcd, .fst, .ghw) or a saved view (.weft) to open.
@@ -56,9 +56,10 @@ pub struct Args {
 pub enum Verb {
     /// Add signals: exact paths, scopes, or globs like 'top.*.valid' and 'top.**.clk'.
     Add {
+        /// A signal path, a scope path or a glob. Quote globs so the shell leaves them alone.
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<String>,
-        /// Bring the submodules of a scope as well.
+        /// Add the nested scopes of a scope as well.
         #[arg(short, long)]
         recursive: bool,
         /// Go ahead when that adds more than 2000 signals.
@@ -67,22 +68,35 @@ pub enum Verb {
     },
     /// Remove signal rows by path or glob.
     Remove {
+        /// A signal path or a glob.
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<String>,
     },
     /// Put the cursor at a time, like 1.5us or a tick count.
-    Goto { time: String },
+    Goto {
+        /// A time with a unit (1.5us), or a tick count.
+        time: String,
+    },
     /// Show a time range (1us 2us, or 1us..2us), or the whole file (fit).
     Zoom {
+        /// START END, START..END, or fit.
         #[arg(required = true, num_args = 1..=2, value_name = "RANGE")]
         range: Vec<String>,
     },
     /// Add a marker at a time.
-    Marker { time: String, name: Option<String> },
+    Marker {
+        /// A time with a unit (1.5us), or a tick count.
+        time: String,
+        /// The marker's name. A marker of that name moves to TIME instead.
+        name: Option<String>,
+    },
     /// Read the file again, keeping the view.
     Reload,
     /// Apply a saved .weft view to the open file.
-    View { file: PathBuf },
+    View {
+        /// The .weft file to apply.
+        file: PathBuf,
+    },
     /// List the running Weft windows.
     List {
         /// Print JSON.
@@ -360,7 +374,7 @@ fn list(json: bool) -> Result<(), String> {
         return Ok(());
     }
     if instances.is_empty() {
-        eprintln!("weft: Weft is not running");
+        eprintln!("weft: no Weft window is running");
         return Ok(());
     }
     let now = now_ms();

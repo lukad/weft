@@ -133,6 +133,14 @@ impl Selector {
         }
     }
 
+    /// What to say when no window fits.
+    fn no_match(&self) -> String {
+        match self {
+            Selector::Pid(pid) => format!("no Weft window has process id {pid}"),
+            Selector::File { .. } => format!("no Weft window shows {}", self.describe()),
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             Selector::Pid(pid) => format!("process {pid}"),
@@ -152,8 +160,8 @@ pub enum PickError {
 impl std::fmt::Display for PickError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PickError::NoneRunning => write!(f, "Weft is not running"),
-            PickError::NoMatch(what) => write!(f, "no Weft window shows {what}"),
+            PickError::NoneRunning => write!(f, "no Weft window is running"),
+            PickError::NoMatch(message) => write!(f, "{message}"),
             PickError::Ambiguous(what, candidates) => {
                 write!(f, "{what} is open in several windows, choose one with -w PID:")?;
                 for (pid, file) in candidates {
@@ -188,7 +196,7 @@ pub fn pick(instances: &[Instance], selector: Option<&Selector>, opening: Option
             }
         };
         return match matches[..] {
-            [] => Err(PickError::NoMatch(selector.describe())),
+            [] => Err(PickError::NoMatch(selector.no_match())),
             [i] => Ok(i),
             _ => Err(PickError::Ambiguous(
                 selector.describe(),

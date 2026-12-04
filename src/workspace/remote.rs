@@ -246,7 +246,7 @@ fn find(h: &Hierarchy, paths: &[String], recursive: bool) -> Found {
                 let outline = scope_outline(h, s, recursive);
                 if outline.is_empty() {
                     warnings.push(format!(
-                        "{} has no signals of its own, add it recursively to get its submodules",
+                        "{} has no signals of its own, add it recursively to get its nested scopes",
                         h.scope_path(s)
                     ));
                 }
