@@ -613,13 +613,16 @@ impl Workspace {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(theme.foreground)
-                                .child("Weft"),
-                        )
+                        // With the menus in the bar, File comes first, as in other apps on that platform.
+                        .when(self.menu_bar.is_none(), |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child("Weft"),
+                            )
+                        })
                         .when_some(self.menu_bar.clone(), |this, bar| {
                             this.child(div().h_full().flex_shrink_0().child(bar))
                         })
