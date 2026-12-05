@@ -62,6 +62,8 @@ fn menus(cx: &App) -> Vec<Menu> {
         MenuItem::action("Save View", SaveView),
         MenuItem::action("Save View As...", SaveViewAs),
         MenuItem::separator(),
+        MenuItem::action("Load Value Map...", LoadValueMap),
+        MenuItem::separator(),
         MenuItem::action("Close File", CloseFile),
     ];
     let mut menus = Vec::new();

@@ -9,20 +9,21 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputState, NumberInput};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::analog::{Analog, Interpolation, Scale};
-use weft_core::format::format_value;
 use weft_core::format::{Gray, MAX_FRAC_BITS};
+use weft_core::format::{format_value, mapped_label};
 use weft_core::model::{Encoding, Time};
 use weft_core::value::Unknown;
 use weft_core::{Format, Radix};
 
 use crate::actions::*;
-use crate::document::{Document, EditStart, RowId, SelectMode};
+use crate::document::{Document, EditStart, MapChoice, RowId, SelectMode, map_name};
 use crate::layout::Line;
 use crate::outline::Slot;
 use crate::settings::Store;
@@ -647,6 +648,7 @@ impl WaveView {
                 encoding: r.as_signal().map_or(Encoding::Bits(1), |s| s.encoding),
                 format: r.as_signal().map(|s| s.format).unwrap_or_default(),
                 enum_map: r.as_signal().and_then(|s| s.enum_map.clone()),
+                value_map: r.as_signal().and_then(|s| s.value_map.0.clone()),
                 color: colors.signal(r.color),
                 selected: r.selected,
                 group: r.is_group().then(|| GroupLane {
@@ -816,7 +818,18 @@ impl WaveView {
                         label: label.clone(),
                     }
                 };
-                let badge = row.as_signal().and_then(|s| s.width().and_then(|w| s.format.badge(w)));
+                // A row showing value map names is badged with the map's name.
+                let badge = row.as_signal().and_then(|s| {
+                    let w = s.width()?;
+                    match &s.value_map.0 {
+                        Some(m) if s.format.shows_names(w) => Some(m.name.clone()),
+                        _ => s.format.badge(w),
+                    }
+                });
+                let map_error = row
+                    .as_signal()
+                    .and_then(|s| doc.map_error(s))
+                    .map(|e| SharedString::from(e.to_string()));
                 let id = row.id;
                 // A tall row keeps its name in its first unit.
                 let content = h_flex()
@@ -873,6 +886,17 @@ impl WaveView {
                         )
                         .when(missing, |r| {
                             r.child(div().flex_none().text_xs().text_color(colors.x).child("missing"))
+                        })
+                        .when_some(map_error, |r, e| {
+                            r.child(
+                                div()
+                                    .id(("map-error", id.0))
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(colors.x)
+                                    .child("map?")
+                                    .tooltip(move |window, cx| Tooltip::new(e.clone()).build(window, cx)),
+                            )
                         })
                         .when_some(badge, |r, b| {
                             r.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(b))
@@ -981,12 +1005,15 @@ impl WaveView {
                     let sig = row.as_signal()?;
                     let signal = doc.signal(row)?;
                     let v = signal.value_at(t)?;
+                    let ctx = doc.format_context(sig);
                     let color = match v.unknown() {
                         Some(Unknown::X) => colors.x,
                         Some(Unknown::HighZ) => colors.z,
-                        None => theme.foreground,
+                        None => mapped_label(&v, &sig.format, &ctx)
+                            .and_then(|l| l.color)
+                            .map_or(theme.foreground, |c| colors.map_color(c)),
                     };
-                    Some((format_value(&v, &sig.format, &doc.format_context(sig)), color))
+                    Some((format_value(&v, &sig.format, &ctx), color))
                 });
                 let (text, color) = value.unwrap_or_else(|| (String::new(), theme.muted_foreground));
                 div()
@@ -1085,6 +1112,7 @@ fn row_menu(
     });
     let width = row.width().unwrap_or(0);
     let format = row.as_signal().map(|s| s.format).unwrap_or_default();
+    let loaded = doc.maps.clone();
     let mut menu = menu;
     if row.is_group() {
         let folded = doc.is_collapsed(id);
@@ -1179,6 +1207,52 @@ fn row_menu(
                 id,
                 move |f| f.gray = gray(Gray::Encode),
             ))
+        });
+        let map_doc = doc_entity.clone();
+        let sig = row.as_signal();
+        let choice = sig.map(|s| s.map_choice.clone()).unwrap_or_default();
+        // Which map automatic picked, to name it in the menu.
+        let auto_map = sig
+            .and_then(|s| s.value_map.0.as_ref())
+            .filter(|_| choice == MapChoice::Auto)
+            .map(|m| m.name.clone());
+        menu = menu.submenu("Value Names", window, cx, move |mut menu, _, _| {
+            let auto = match &auto_map {
+                Some(name) => format!("Automatic ({name})"),
+                None => "Automatic".to_string(),
+            };
+            menu = menu
+                .item(map_item(auto, choice == MapChoice::Auto, &map_doc, id, MapChoice::Auto))
+                .item(map_item("None", choice == MapChoice::Off, &map_doc, id, MapChoice::Off));
+            if !loaded.is_empty() {
+                menu = menu.separator();
+            }
+            for path in &loaded {
+                let file = MapChoice::File(path.clone());
+                menu = menu.item(map_item(map_name(path), choice == file, &map_doc, id, file));
+            }
+            let load_doc = map_doc.clone();
+            menu = menu
+                .separator()
+                .item(PopupMenuItem::new("Load File...").on_click(move |_, _, cx| {
+                    let then = move |d: &mut Document, p: &std::path::Path, _: &mut Context<Document>| {
+                        d.set_map_choice(id, MapChoice::File(p.to_path_buf()));
+                        true
+                    };
+                    load_map_dialog(load_doc.clone(), then, cx);
+                }));
+            // Every loaded map can leave the view from here, also one that
+            // applies only on its own or that failed to load.
+            for path in &loaded {
+                let unload_doc = map_doc.clone();
+                let path = path.clone();
+                menu = menu.item(PopupMenuItem::new(format!("Unload {}", map_name(&path))).on_click(
+                    move |_, _, cx| {
+                        unload_doc.update(cx, |d, cx| d.unload_map(&path, cx));
+                    },
+                ));
+            }
+            menu
         });
     } else if width == 1 {
         menu = menu.item(format_item("Invert", format.invert, &doc_entity, id, move |f| {
@@ -1366,6 +1440,51 @@ fn format_item(
             cx.notify();
         });
     })
+}
+
+/// A menu item that picks the value map of a row, and of the rows selected
+/// with it when it is part of the selection.
+fn map_item(
+    label: impl Into<SharedString>,
+    checked: bool,
+    doc: &Entity<Document>,
+    id: RowId,
+    choice: MapChoice,
+) -> PopupMenuItem {
+    let doc = doc.clone();
+    PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+        doc.update(cx, |d, cx| {
+            d.set_map_choice(id, choice.clone());
+            cx.notify();
+        });
+    })
+}
+
+/// Asks for a value map file and loads it into the document's view. `then`
+/// runs in the same undo step once the map is in, with its canonical path,
+/// and says whether to keep the map, as in `Document::load_map`.
+pub fn load_map_dialog(
+    doc: Entity<Document>,
+    then: impl FnOnce(&mut Document, &std::path::Path, &mut Context<Document>) -> bool + 'static,
+    cx: &mut App,
+) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Load".into()),
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = rx.await else {
+            return;
+        };
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        // Problems with the file reach the user as a notification.
+        doc.update(cx, |d, cx| d.load_map(path, then, cx).detach());
+    })
+    .detach();
 }
 
 /// A menu item that sets how a row draws as a trace, given its current

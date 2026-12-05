@@ -33,6 +33,10 @@ pub struct Args {
     /// Start a new window even when Weft is already running.
     #[arg(long, requires = "file")]
     pub new: bool,
+    /// Load a value map file once FILE is open. Rows use it as its '# signals:' lines say,
+    /// `weft add --map` points rows at it by hand. Repeat it for more.
+    #[arg(long, value_name = "MAP", requires = "file")]
+    pub map: Vec<PathBuf>,
     /// Add signals once FILE is open. Repeat it for more.
     #[arg(long, value_name = "PATH", requires = "file")]
     pub add: Vec<String>,
@@ -65,6 +69,9 @@ pub enum Verb {
         /// Go ahead when that adds more than 2000 signals.
         #[arg(long)]
         all: bool,
+        /// Load this value map file and show the added signals' values with its names.
+        #[arg(long, value_name = "MAP")]
+        map: Option<PathBuf>,
     },
     /// Remove signal rows by path or glob.
     Remove {
@@ -96,6 +103,15 @@ pub enum Verb {
     View {
         /// The .weft file to apply.
         file: PathBuf,
+    },
+    /// Load a value map file, which names the values of buses, or read it again.
+    Map {
+        /// The map file: lines of a value and its name, as GTKWave translate filter files have them.
+        file: PathBuf,
+        /// Rows to show with this map, by path or glob. Without, the map applies to the
+        /// signals its '# signals:' lines name.
+        #[arg(value_name = "ROWS")]
+        rows: Vec<String>,
     },
     /// List the running Weft windows.
     List {
@@ -247,7 +263,17 @@ fn wait_until_ready(dir: &Path, child: &mut Child) -> Result<Connection, String>
 fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
     let commands = match verb {
         Verb::List { json } => return list(json).map(|()| Plan::Exit(0)),
-        Verb::Add { paths, recursive, all } => vec![Command::Add { paths, recursive, all }],
+        Verb::Add {
+            paths,
+            recursive,
+            all,
+            map,
+        } => vec![Command::Add {
+            paths,
+            recursive,
+            all,
+            map: map.map(absolute),
+        }],
         Verb::Remove { paths } => vec![Command::Remove { paths }],
         Verb::Goto { time } => vec![Command::Goto { time: time.into() }],
         Verb::Zoom { range } => vec![zoom(&range)?],
@@ -256,8 +282,10 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
             name,
         }],
         Verb::Reload => vec![Command::Reload],
-        Verb::View { file } => vec![Command::View {
-            path: std::path::absolute(&file).unwrap_or(file),
+        Verb::View { file } => vec![Command::View { path: absolute(file) }],
+        Verb::Map { file, rows } => vec![Command::Map {
+            path: absolute(file),
+            rows,
         }],
     };
     let mut found = running();
@@ -280,11 +308,18 @@ fn running() -> Vec<Found> {
 /// What the flags after FILE ask for, in the order they apply.
 fn launch_commands(args: &Args) -> Result<Vec<Command>, String> {
     let mut out = Vec::new();
+    for map in &args.map {
+        out.push(Command::Map {
+            path: absolute(map.clone()),
+            rows: Vec::new(),
+        });
+    }
     if !args.add.is_empty() {
         out.push(Command::Add {
             paths: args.add.clone(),
             recursive: false,
             all: false,
+            map: None,
         });
     }
     if let Some(range) = &args.range {
@@ -310,6 +345,11 @@ fn launch_commands(args: &Args) -> Result<Vec<Command>, String> {
         });
     }
     Ok(out)
+}
+
+/// A path the window can read: it runs in another directory.
+fn absolute(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 fn zoom(range: &[String]) -> Result<Command, String> {
@@ -443,16 +483,21 @@ mod tests {
     fn launch_flags_need_a_file() {
         assert!(Args::try_parse_from(["weft", "--goto", "1us"]).is_err());
         let args = parse(&[
-            "sim.fst", "--add", "a", "--add", "b.*", "--range", "1us..2us", "--marker", "3us:fail",
+            "sim.fst", "--add", "a", "--add", "b.*", "--range", "1us..2us", "--marker", "3us:fail", "--map", "fsm.txt",
         ]);
         let commands = launch_commands(&args).unwrap();
         assert_eq!(
             commands,
             [
+                Command::Map {
+                    path: absolute("fsm.txt".into()),
+                    rows: vec![]
+                },
                 Command::Add {
                     paths: vec!["a".into(), "b.*".into()],
                     recursive: false,
-                    all: false
+                    all: false,
+                    map: None
                 },
                 Command::Zoom {
                     start: TimeArg::from("1us"),
@@ -464,6 +509,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn map_paths_go_absolute() {
+        let args = parse(&["map", "fsm.txt", "top.**.state"]);
+        let Some(Verb::Map { file, rows }) = args.command else {
+            panic!("not a map command");
+        };
+        assert_eq!(file, Path::new("fsm.txt"));
+        assert_eq!(rows, ["top.**.state"]);
+        assert!(absolute(file).is_absolute());
+        let args = parse(&["add", "top.state", "--map", "fsm.txt"]);
+        assert!(matches!(args.command, Some(Verb::Add { map: Some(ref m), .. }) if m == Path::new("fsm.txt")));
     }
 
     #[test]

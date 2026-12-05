@@ -21,7 +21,7 @@ use crate::viewport::Span;
 
 /// Bumped on every change a client or server of the previous version would
 /// misread.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -49,13 +49,16 @@ pub enum Command {
     },
     /// Adds signals by exact path, scope path or glob, see [`match_paths`].
     /// Scopes come in as groups, with their submodules when `recursive`.
-    /// `all` allows imports larger than the app's usual limit.
+    /// `all` allows imports larger than the app's usual limit. With `map`,
+    /// the value map file is loaded first and the added rows use it.
     Add {
         paths: Vec<String>,
         #[serde(default)]
         recursive: bool,
         #[serde(default)]
         all: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        map: Option<PathBuf>,
     },
     /// Removes the signal rows whose path matches, see [`path_matches`].
     Remove {
@@ -81,6 +84,14 @@ pub enum Command {
     /// Applies a saved `.weft` view to the open waveform.
     View {
         path: PathBuf,
+    },
+    /// Loads a value map file into the view, or reads it again. The signal
+    /// rows whose path matches `rows` use it from then on. Other rows use it
+    /// when its own `signals` globs take them in.
+    Map {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rows: Vec<String>,
     },
 }
 
@@ -438,6 +449,7 @@ mod tests {
                 paths: vec!["top.cpu.*".into()],
                 recursive: true,
                 all: false,
+                map: None,
             },
         };
         let line = encode(&request);
@@ -463,6 +475,23 @@ mod tests {
             }
         ));
         assert!(decode::<Request>(r#"{"cmd":"explode"}"#).is_err());
+        let map: Request = decode(r#"{"cmd":"map","path":"/p/fsm.txt"}"#).unwrap();
+        assert_eq!(
+            map.command,
+            Command::Map {
+                path: "/p/fsm.txt".into(),
+                rows: vec![]
+            }
+        );
+        // Optional fields stay out of the line when unset.
+        assert_eq!(encode(&map), "{\"cmd\":\"map\",\"path\":\"/p/fsm.txt\"}\n");
+        let add_map = Request::new(Command::Add {
+            paths: vec!["top.state".into()],
+            recursive: false,
+            all: false,
+            map: Some("/p/fsm.txt".into()),
+        });
+        assert_eq!(decode::<Request>(&encode(&add_map)).unwrap(), add_map);
     }
 
     #[test]

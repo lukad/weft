@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 use weft_core::analog::{self, Analog, Envelope, Interpolation, Scale, to_f64};
-use weft_core::format::format_value;
+use weft_core::format::{format_value, mapped_label};
 use weft_core::model::{Encoding, EnumMap, Time};
 use weft_core::query::{Segment, change_at_from, change_at_near, segments};
 use weft_core::timefmt::TimeFormat;
 use weft_core::value::{Logic, Unknown, format_real};
-use weft_core::{Format, FormatContext, SignalData, Span, Viewport};
+use weft_core::{Format, FormatContext, SignalData, Span, ValueMap, Viewport};
 
 use crate::document::Marker;
 use crate::theme::WaveColors;
@@ -32,6 +32,7 @@ pub struct RowPaint {
     pub encoding: Encoding,
     pub format: Format,
     pub enum_map: Option<Arc<EnumMap>>,
+    pub value_map: Option<Arc<ValueMap>>,
     pub color: Hsla,
     pub selected: bool,
     /// Set for a group header.
@@ -721,11 +722,14 @@ fn paint_bus<'a>(
     let mut normal = BusPaths::new();
     let mut unknown_x = BusPaths::new();
     let mut unknown_z = BusPaths::new();
+    // Values a value map gives a color, one set of paths per color.
+    let mut tinted: Vec<(Hsla, BusPaths)> = Vec::new();
     let mut labels: Vec<(String, f32, Hsla)> = Vec::new();
     let text_size = c.f.font_size;
     let text_h = text_size.as_f32() * 1.25;
     let ctx = FormatContext {
         enum_map: row.enum_map.as_deref(),
+        value_map: row.value_map.as_deref(),
         time: Some(c.f.time_format),
     };
     for seg in segs {
@@ -758,7 +762,20 @@ fn paint_bus<'a>(
                         colors.x
                     }
                     None => {
-                        normal.add(&pts);
+                        match mapped_label(&value, &row.format, &ctx).and_then(|l| l.color) {
+                            Some(mc) => {
+                                let tint = colors.map_color(mc);
+                                match tinted.iter_mut().find(|(t, _)| *t == tint) {
+                                    Some((_, paths)) => paths.add(&pts),
+                                    None => {
+                                        let mut paths = BusPaths::new();
+                                        paths.add(&pts);
+                                        tinted.push((tint, paths));
+                                    }
+                                }
+                            }
+                            None => normal.add(&pts),
+                        }
                         colors.text
                     }
                 };
@@ -776,6 +793,9 @@ fn paint_bus<'a>(
     }
     let alpha = if colors.dark { 0.14 } else { 0.10 };
     normal.paint(window, row.color, alpha);
+    for (tint, paths) in tinted {
+        paths.paint(window, tint, alpha);
+    }
     unknown_x.paint(window, colors.x, 0.22);
     unknown_z.paint(window, colors.z, 0.12);
     let ty = mid - text_h / 2.0;
@@ -917,6 +937,7 @@ fn paint_analog(
     let column_dt = c.f.viewport.ticks_per_px;
     let ctx = FormatContext {
         enum_map: row.enum_map.as_deref(),
+        value_map: row.value_map.as_deref(),
         time: Some(c.f.time_format),
     };
     // An x label is centered on its band. A z is a line through the

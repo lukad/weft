@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::mapping::{Label, ValueMap};
 use crate::model::EnumMap;
 use crate::timefmt::TimeFormat;
 use crate::value::{self, Bits, Logic, Radix, Value};
@@ -45,6 +46,8 @@ pub struct Format {
 pub struct FormatContext<'a> {
     /// Names for the values of an enum typed variable.
     pub enum_map: Option<&'a EnumMap>,
+    /// Names from a value map file. They win over the enum's.
+    pub value_map: Option<&'a ValueMap>,
     /// The waveform's timescale, for values shown as a time.
     pub time: Option<TimeFormat>,
 }
@@ -173,10 +176,10 @@ impl Format {
         Some(compact(out))
     }
 
-    /// Whether enum literal names replace the number. Only plain radixes
-    /// show them, since a transformed or reinterpreted value is no longer
-    /// the encoded literal.
-    fn shows_enum_names(&self, width: u32) -> bool {
+    /// Whether enum literal names and mapped labels replace the number. Only
+    /// plain radixes show them, since a transformed or reinterpreted value is
+    /// no longer the encoded literal.
+    pub fn shows_names(&self, width: u32) -> bool {
         !self.has_transforms()
             && self.frac_bits_for(width) == 0
             && matches!(
@@ -201,14 +204,30 @@ impl Format {
     }
 }
 
-/// Formats a value for display.
+/// The label a value map gives this value, when the row's format shows names.
+/// Unknown bits and values wider than 128 bits have none.
+pub fn mapped_label<'a>(value: &Value, format: &Format, ctx: &FormatContext<'a>) -> Option<&'a Label> {
+    let (Value::Bits(bits), Some(map)) = (value, ctx.value_map) else {
+        return None;
+    };
+    if !format.shows_names(bits.width()) {
+        return None;
+    }
+    map.get(bits.to_u128()?)
+}
+
+/// Formats a value for display. A value map's label wins over an enum
+/// literal, which wins over the number.
 pub fn format_value(value: &Value, format: &Format, ctx: &FormatContext) -> String {
     match value {
         Value::Bits(bits) => {
             let transformed = format.transform(bits);
             let bits = transformed.as_ref().unwrap_or(bits);
+            if let Some(label) = mapped_label(value, format, ctx) {
+                return label.text.to_string();
+            }
             if let Some(map) = ctx.enum_map
-                && format.shows_enum_names(bits.width())
+                && format.shows_names(bits.width())
                 && let Some(name) = map.lookup(&bits.to_bit_string())
             {
                 return name.to_string();
@@ -410,11 +429,11 @@ mod tests {
     #[test]
     fn time_and_popcount() {
         let ctx = FormatContext {
-            enum_map: None,
             time: Some(TimeFormat::new(Some(Timescale {
                 factor: 1,
                 unit: TimeUnit::Ns,
             }))),
+            ..Default::default()
         };
         let time = Format::new(Radix::Time);
         let v = Value::Bits(word(16, 1500));
@@ -435,7 +454,7 @@ mod tests {
         };
         let ctx = FormatContext {
             enum_map: Some(&map),
-            time: None,
+            ..Default::default()
         };
         let v = Value::Bits(b("01"));
         assert_eq!(format_value(&v, &Format::new(Radix::Hex), &ctx), "RUN");
@@ -443,6 +462,32 @@ mod tests {
         let inverted = with(Radix::Hex, |f| f.invert = true);
         assert_eq!(format_value(&v, &inverted, &ctx), "2");
         assert_eq!(format_value(&v, &Format::new(Radix::Popcount), &ctx), "1");
+    }
+
+    #[test]
+    fn value_maps_win_over_enums_for_plain_radixes() {
+        let enums = EnumMap {
+            name: "state".into(),
+            literals: vec![("00".into(), "IDLE".into()), ("01".into(), "RUN".into())],
+        };
+        let (map, _) = ValueMap::parse("1 ?red?Running\n2 Stop\n", "fsm");
+        let ctx = FormatContext {
+            enum_map: Some(&enums),
+            value_map: Some(&map),
+            ..Default::default()
+        };
+        let hex = Format::new(Radix::Hex);
+        let show = |bits: &str, format: &Format| format_value(&Value::Bits(b(bits)), format, &ctx);
+        assert_eq!(show("01", &hex), "Running");
+        assert_eq!(show("10", &hex), "Stop");
+        // Values the map leaves out fall back to the enum, then the number.
+        assert_eq!(show("00", &hex), "IDLE");
+        assert_eq!(show("11", &hex), "3");
+        // Binary shows the bits, and unknown bits are never mapped.
+        assert_eq!(show("01", &Format::new(Radix::Bin)), "01");
+        assert_eq!(show("0x", &hex), "x");
+        let label = mapped_label(&Value::Bits(b("01")), &hex, &ctx).unwrap();
+        assert_eq!(label.color, Some(crate::mapping::MapColor::Red));
     }
 
     #[test]

@@ -30,7 +30,7 @@ fn sample(w: &Waveform, path: &str, t: u64, radix: Radix) -> Option<String> {
     sig.value_at(t).map(|v| {
         let ctx = FormatContext {
             enum_map: var.enum_map.as_deref(),
-            time: None,
+            ..Default::default()
         };
         format_value(&v, &Format::new(radix), &ctx)
     })

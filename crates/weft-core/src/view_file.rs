@@ -14,8 +14,8 @@ use crate::value::Radix;
 use crate::viewport::Viewport;
 
 pub const EXTENSION: &str = "weft";
-/// 2 added groups, row heights and analog rows.
-pub const VERSION: u32 = 2;
+/// 2 added groups, row heights and analog rows. 3 added value maps.
+pub const VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewFile {
@@ -29,6 +29,10 @@ pub struct ViewFile {
     pub cursor: Option<Time>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<Time>,
+    /// Value map files loaded into the view, in load order. Relative to the
+    /// view file when saved next to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maps: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signals: Vec<SignalEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -72,6 +76,13 @@ pub struct SignalEntry {
     /// How the signal is drawn as a trace, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analog: Option<Analog>,
+    /// The value map file the row asked for. Without one, the row uses the
+    /// first map in `ViewFile::maps` whose signals take it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<PathBuf>,
+    /// The row shows no value map names, even when a map would apply.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub map_off: bool,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -129,9 +140,12 @@ impl ViewFile {
         Ok(toml::to_string_pretty(self)?)
     }
 
+    /// Reads a view file. Its value map paths come back absolute.
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-        Self::from_toml(&text)
+        let mut view = Self::from_toml(&text)?;
+        view.resolve_maps(path);
+        Ok(view)
     }
 
     /// Writes atomically, so a crash never leaves half a file behind.
@@ -141,22 +155,56 @@ impl ViewFile {
 
     /// Stores `waveform` relative to `view_path`'s directory when it is below it.
     pub fn set_waveform(&mut self, waveform: &Path, view_path: &Path) {
-        // Compare real paths, so `/tmp` and `/private/tmp` count as one place.
-        let real = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let wave = real(waveform);
-        let rel = view_path.parent().and_then(|dir| relative_path(&wave, &real(dir)));
-        self.waveform = Some(rel.unwrap_or(wave));
+        self.waveform = Some(relativize(waveform, view_path));
     }
 
     /// The absolute waveform path for a view loaded from `view_path`.
     pub fn waveform_path(&self, view_path: &Path) -> Option<PathBuf> {
-        let wf = self.waveform.as_ref()?;
-        if wf.is_absolute() {
-            Some(wf.clone())
-        } else {
-            let joined = view_path.parent().unwrap_or(Path::new(".")).join(wf);
-            Some(dunce::canonicalize(&joined).unwrap_or(joined))
+        Some(resolve(self.waveform.as_ref()?, view_path))
+    }
+
+    /// Makes the value map paths relative to `view_path`'s directory where
+    /// they are near it, for a view saved there.
+    pub fn relative_maps(&mut self, view_path: &Path) {
+        self.map_paths(|p| relativize(p, view_path));
+    }
+
+    /// Makes the value map paths of a view loaded from `view_path` absolute,
+    /// and real where the files exist, so one file always has one path.
+    pub fn resolve_maps(&mut self, view_path: &Path) {
+        self.map_paths(|p| {
+            let p = resolve(p, view_path);
+            dunce::canonicalize(&p).unwrap_or(p)
+        });
+    }
+
+    fn map_paths(&mut self, mut f: impl FnMut(&Path) -> PathBuf) {
+        for p in &mut self.maps {
+            *p = f(p);
         }
+        for p in self.signals.iter_mut().filter_map(|e| e.map.as_mut()) {
+            *p = f(p);
+        }
+    }
+}
+
+/// `path` relative to `view_path`'s directory when it is near it, else the
+/// absolute path.
+fn relativize(path: &Path, view_path: &Path) -> PathBuf {
+    // Compare real paths, so `/tmp` and `/private/tmp` count as one place.
+    let real = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let target = real(path);
+    let rel = view_path.parent().and_then(|dir| relative_path(&target, &real(dir)));
+    rel.unwrap_or(target)
+}
+
+/// A path from a view loaded from `view_path`, made absolute.
+fn resolve(path: &Path, view_path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let joined = view_path.parent().unwrap_or(Path::new(".")).join(path);
+        dunce::canonicalize(&joined).unwrap_or(joined)
     }
 }
 
@@ -289,5 +337,34 @@ mod tests {
         v.set_waveform(&abs("/proj/sim/deep/out.vcd"), &abs("/proj/views/a.weft"));
         let text = v.to_toml().unwrap();
         assert!(text.contains("\"../sim/deep/out.vcd\""), "{text}");
+    }
+
+    #[test]
+    fn map_paths_go_relative_and_back() {
+        let view = abs("/proj/views/a.weft");
+        let mut v = ViewFile::new();
+        v.maps = vec![abs("/proj/maps/fsm.txt"), abs("/elsewhere/far/away/x.txt")];
+        v.signals.push(SignalEntry {
+            path: "top.state".into(),
+            map: Some(abs("/proj/maps/fsm.txt")),
+            ..Default::default()
+        });
+        v.signals.push(SignalEntry {
+            path: "top.raw".into(),
+            map_off: true,
+            ..Default::default()
+        });
+        v.relative_maps(&view);
+        assert_eq!(v.maps[0], PathBuf::from("../maps/fsm.txt"));
+        assert_eq!(v.maps[1], abs("/elsewhere/far/away/x.txt"));
+        assert_eq!(v.signals[0].map, Some(PathBuf::from("../maps/fsm.txt")));
+        let text = v.to_toml().unwrap();
+        assert!(text.contains("map_off = true"), "{text}");
+        let mut back = ViewFile::from_toml(&text).unwrap();
+        assert_eq!(back, v);
+        back.resolve_maps(&view);
+        assert_eq!(back.maps[0], abs("/proj/views/../maps/fsm.txt"));
+        assert_eq!(back.signals[0].map, Some(abs("/proj/views/../maps/fsm.txt")));
+        assert_eq!(back.signals[1].map, None);
     }
 }

@@ -6,6 +6,7 @@ pub mod analog;
 pub mod control;
 pub mod format;
 pub mod formats;
+pub mod mapping;
 pub mod model;
 pub mod query;
 pub mod search;
@@ -17,6 +18,7 @@ pub mod viewport;
 
 pub use analog::{Analog, Envelope, Interpolation, Scale};
 pub use format::{Format, FormatContext, Gray};
+pub use mapping::{Label, MapColor, ValueMap};
 pub use model::{Encoding, Hierarchy, ScopeId, SignalId, Time, Timescale, Var, VarId};
 pub use source::{OpenOptions, Progress, SignalData, Waveform};
 pub use value::{Radix, Value};

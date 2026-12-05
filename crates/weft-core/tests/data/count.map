@@ -1,0 +1,7 @@
+# Names for the values of top.count in basic.vcd, for trying value maps by hand:
+#   weft crates/weft-core/tests/data/basic.vcd --map crates/weft-core/tests/data/count.map --add top.count
+# signals: top.count
+0     ?gray?IDLE
+1     START
+a5    ?green?RUNNING
+ff    ?red?OVERFLOW

@@ -3,6 +3,8 @@
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Window, hsla};
 
+use weft_core::MapColor;
+
 use crate::settings::ThemePreference;
 
 pub fn apply(pref: ThemePreference, window: &mut Window, cx: &mut App) {
@@ -13,8 +15,7 @@ pub fn apply(pref: ThemePreference, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Names of the per signal colors, in palette order.
-pub const SIGNAL_COLOR_NAMES: [&str; 8] = ["Green", "Blue", "Cyan", "Yellow", "Orange", "Pink", "Purple", "Gray"];
+pub use weft_core::mapping::SIGNAL_COLOR_NAMES;
 
 /// Hues of the signal palette, in degrees.
 const SIGNAL_HUES: [f32; 8] = [142.0, 212.0, 186.0, 48.0, 26.0, 330.0, 268.0, 0.0];
@@ -108,5 +109,16 @@ impl WaveColors {
 
     pub fn signal(&self, index: u8) -> Hsla {
         self.signals[index as usize % self.signals.len()]
+    }
+
+    /// The shade of a value map color in this theme. Palette colors and red
+    /// follow the theme, `#rrggbb` is taken as written.
+    pub fn map_color(&self, color: MapColor) -> Hsla {
+        match color {
+            MapColor::Signal(i) => self.signal(i),
+            MapColor::Red if self.dark => hsla(0.0, 0.72, 0.62, 1.0),
+            MapColor::Red => hsla(0.0, 0.78, 0.40, 1.0),
+            MapColor::Rgb(r, g, b) => gpui_kit::rgb(u32::from_be_bytes([0, r, g, b])).into(),
+        }
     }
 }

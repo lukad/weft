@@ -42,6 +42,35 @@ On Arch Linux, install `weft` (built from source) or `weft-bin` (the prebuilt re
 paru -S weft-bin
 ```
 
+## Value names
+
+A value map file gives the values of a bus names, such as the states of a state machine, and
+optionally colors. It is a GTKWave translate filter file: one value and its name per line, and `#` starts
+a comment. Weft reads two more settings from comment lines, so GTKWave still reads the same file:
+
+```text
+# signals: top.**.state, top.uart.rx_q
+# radix: hex
+0     IDLE
+1     FETCH
+0B    LOAD
+3f    ?red?ERROR
+```
+
+- `# signals:` names the buses the map applies to, by path or glob. They pick it up when they are
+  shown, and any bus row can pick a map or none by hand under Value Names in its menu.
+- Values are hex unless `# radix:` says `bin`, `oct` or `dec`, and `_` may separate digits. A value that
+  is not a number in that radix can set its own with `0x`, `0b`, `0o` or `0d`. In hex, `0b` and `0d` are
+  digits, so `0B` is eleven. Weft compares numbers, not text, so the names stay when the row's format
+  changes. The binary format shows the bits.
+- `?color?` before a name colors the value: a palette color (green, blue, cyan, yellow, orange, pink,
+  purple, gray), red, or `#rrggbb`.
+
+Load a map with File > Load Value Map..., from a row's menu, or with `weft map`, and unload it from a
+row's menu. Maps are part of the view, so saved views and the view Weft remembers for each file keep
+them. Weft reads a map again when the file changes. Lines it cannot use show in a notification, and
+`weft map` prints them and exits with 1.
+
 ## Controlling Weft from other tools
 
 Scripts, Makefiles, editors and test runners can drive a running Weft from the command line:
@@ -58,6 +87,10 @@ weft zoom 1us 2us                # or: weft zoom fit
 weft marker 3.4us fail
 weft reload
 weft view layout.weft            # applies a saved view to the open file
+weft map fsm.txt                 # loads a value map, see Value names
+weft map opcodes.txt top.cpu.op  # and shows these rows with it
+weft add top.cpu.state --map fsm.txt
+weft sim.fst --map fsm.txt --add 'top.**.state'  # rows the map's # signals: lines name
 weft list
 ```
 
@@ -67,8 +100,8 @@ running, `weft FILE` runs Weft in that process like any app. `--new` follows the
 starts another window.
 
 Opening a file that is already shown reloads it if it changed and keeps the view. A script can repeat
-its commands after every run: `add` skips signals that are already on screen, and a named marker moves
-to its new time instead of adding a second one. With several windows
+its commands after every run: `add` skips signals that are already on screen, a named marker moves
+to its new time instead of adding a second one, and `map` reads a map that is loaded already again. With several windows
 open, `weft FILE` goes to the window that shows FILE and other commands go to the window used last.
 `-w PID` or `-w FILE` (or `WEFT_WINDOW`) picks one, and `--new` starts another window. A command exits
 with 1 when it failed or something did not match, and with 2 when its arguments were wrong or no Weft window
@@ -85,9 +118,9 @@ named pipes. Each request and each reply is one line of JSON, so any language ca
 {"id":1,"ok":true,"count":1}
 ```
 
-The commands are `open {path}`, `add {paths, recursive, all}`, `remove {paths}`, `goto {time}`,
-`zoom {start, end}`, `zoom_fit`, `marker {time, name}`, `reload`, `view {path}` and `hello`, which
-describes the window. Times are tick counts or strings like `"1.5us"`.
+The commands are `open {path}`, `add {paths, recursive, all, map}`, `remove {paths}`, `goto {time}`,
+`zoom {start, end}`, `zoom_fit`, `marker {time, name}`, `reload`, `view {path}`, `map {path, rows}` and
+`hello`, which describes the window. Times are tick counts or strings like `"1.5us"`.
 
 ## Building from source
 

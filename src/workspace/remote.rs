@@ -1,19 +1,23 @@
 //! Commands from other programs, applied to the open file. The transport is
 //! in `crate::control`, the protocol in `weft_core::control`.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::*;
 use weft_core::control::{self, Command, Match, Reply};
+use weft_core::mapping::Warning;
 use weft_core::model::Hierarchy;
 use weft_core::view_file::{self, ViewFile};
-use weft_core::{Time, VarId};
+use weft_core::{Time, VarId, Waveform};
 
 use super::{Workspace, group_thousands};
 use crate::control::ControlRequest;
 use crate::control::server::lock;
-use crate::document::{Document, OutlineItem, Row};
+use crate::document::{Document, MapChoice, OutlineItem, Row, map_name};
 use crate::ui::hierarchy::{LARGE_IMPORT, scope_outline};
 
 impl Workspace {
@@ -72,9 +76,18 @@ impl Workspace {
             return;
         };
         match &request.command {
-            Command::Add { paths, recursive, all } => {
-                let (paths, recursive, all) = (paths.clone(), *recursive, *all);
-                add(doc, paths, recursive, all, request, cx);
+            Command::Add {
+                paths,
+                recursive,
+                all,
+                map,
+            } => {
+                let (paths, recursive, all, map) = (paths.clone(), *recursive, *all, map.clone());
+                add(doc, paths, recursive, all, map, request, cx);
+            }
+            Command::Map { path, rows } => {
+                let (path, rows) = (path.clone(), rows.clone());
+                load_map(doc, path, rows, request, cx);
             }
             Command::Reload => {
                 self.reload(window, cx);
@@ -172,7 +185,7 @@ fn apply(d: &mut Document, command: &Command, cx: &mut Context<Document>) -> Res
             d.apply_view(&view, cx);
             d.view_path = Some(path.clone());
         }
-        Command::Hello | Command::Open { .. } | Command::Add { .. } | Command::Reload => {
+        Command::Hello | Command::Open { .. } | Command::Add { .. } | Command::Map { .. } | Command::Reload => {
             return Err("this command is handled elsewhere".into());
         }
     }
@@ -224,24 +237,139 @@ fn remove(d: &mut Document, paths: &[String]) -> Reply {
     }
 }
 
-/// Matches the patterns off the UI thread, then adds what they found.
-fn add(doc: Entity<Document>, paths: Vec<String>, recursive: bool, all: bool, request: ControlRequest, cx: &mut App) {
+/// Matches the patterns off the UI thread, then adds what they found. With
+/// a map, the map is loaded and the rows use it, in one undo step. When the
+/// add fails, the map stays out.
+fn add(
+    doc: Entity<Document>,
+    paths: Vec<String>,
+    recursive: bool,
+    all: bool,
+    map: Option<PathBuf>,
+    request: ControlRequest,
+    cx: &mut App,
+) {
     let wave = doc.read(cx).wave.clone();
     let doc = doc.downgrade();
     cx.spawn(async move |cx| {
-        let found = cx
-            .background_spawn(async move { find(&wave.hierarchy, &paths, recursive) })
-            .await;
-        let reply = doc
-            .update(cx, |d, cx| {
-                let reply = insert(d, found, all, cx);
-                cx.notify();
-                reply
-            })
-            .unwrap_or_else(|_| Reply::error("the file was closed"));
-        request.answer(reply);
+        let found = {
+            let wave = wave.clone();
+            cx.background_spawn(async move { find(&wave.hierarchy, &paths, recursive) })
+                .await
+        };
+        let Some(map) = map else {
+            let reply = doc
+                .update(cx, |d, cx| {
+                    let reply = insert(d, &wave, found, all, cx);
+                    cx.notify();
+                    reply
+                })
+                .unwrap_or_else(|_| Reply::error("the file was closed"));
+            request.answer(reply);
+            return;
+        };
+        let name = map_name(&map);
+        let reply = Rc::new(RefCell::new(Reply::ok()));
+        let out = reply.clone();
+        let then = move |d: &mut Document, map: &Path, cx: &mut Context<Document>| {
+            let vars: HashSet<VarId> = found
+                .items
+                .iter()
+                .filter_map(|(_, i)| match i {
+                    OutlineItem::Var(v) => Some(*v),
+                    OutlineItem::Group(_) => None,
+                })
+                .collect();
+            let reply = insert(d, &wave, found, all, cx);
+            let ok = reply.ok;
+            if ok {
+                // Rows that were shown already take the map too.
+                for row in &mut d.rows {
+                    if let Some(s) = row.as_signal_mut()
+                        && s.var.is_some_and(|v| vars.contains(&v))
+                    {
+                        s.map_choice = MapChoice::File(map.to_path_buf());
+                    }
+                }
+            }
+            *out.borrow_mut() = reply;
+            ok
+        };
+        let Ok(task) = doc.update(cx, |d, cx| d.load_map(map, then, cx)) else {
+            request.answer(Reply::error("the file was closed"));
+            return;
+        };
+        request.answer(match task.await {
+            Ok(warnings) => with_map_warnings(reply.take(), &name, &warnings),
+            Err(e) => Reply::error(format!("{e:#}")),
+        });
     })
     .detach();
+}
+
+/// Loads a value map, points the rows matching `rows` at it, and answers
+/// once the map is in.
+fn load_map(doc: Entity<Document>, path: PathBuf, rows: Vec<String>, request: ControlRequest, cx: &mut App) {
+    let name = map_name(&path);
+    let reply = Rc::new(RefCell::new(Reply::ok()));
+    let out = reply.clone();
+    let then = move |d: &mut Document, map: &Path, _: &mut Context<Document>| {
+        *out.borrow_mut() = point_rows(d, &rows, map);
+        true
+    };
+    let task = doc.update(cx, |d, cx| d.load_map(path, then, cx));
+    cx.spawn(async move |_| {
+        request.answer(match task.await {
+            Ok(warnings) => with_map_warnings(reply.take(), &name, &warnings),
+            Err(e) => Reply::error(format!("{e:#}")),
+        });
+    })
+    .detach();
+}
+
+/// Adds the lines a map file had to skip to a reply, so the command fails
+/// like one where something did not match.
+fn with_map_warnings(mut reply: Reply, name: &str, warnings: &[Warning]) -> Reply {
+    reply
+        .warnings
+        .extend(warnings.iter().map(|w| format!("value map {name}: {w}")));
+    reply
+}
+
+/// Sets the signal rows matching `patterns` to use `map`.
+fn point_rows(d: &mut Document, patterns: &[String], map: &Path) -> Reply {
+    if patterns.is_empty() {
+        return Reply::ok();
+    }
+    let mut used = vec![false; patterns.len()];
+    let mut count = 0;
+    for row in &mut d.rows {
+        let Some(s) = row.as_signal_mut() else {
+            continue;
+        };
+        let mut hit = false;
+        for (i, pattern) in patterns.iter().enumerate() {
+            if control::path_matches(pattern, &s.path) {
+                used[i] = true;
+                hit = true;
+            }
+        }
+        if hit {
+            s.map_choice = MapChoice::File(map.to_path_buf());
+            count += 1;
+        }
+    }
+    let warnings = patterns
+        .iter()
+        .zip(&used)
+        .filter(|(_, used)| !**used)
+        .map(|(p, _)| format!("no row matches \"{p}\""))
+        .collect();
+    Reply {
+        count: Some(count),
+        warnings,
+        ..Reply::ok()
+    }
 }
 
 struct Found {
@@ -277,7 +405,12 @@ fn find(h: &Hierarchy, paths: &[String], recursive: bool) -> Found {
     Found { items, warnings }
 }
 
-fn insert(d: &mut Document, found: Found, all: bool, cx: &mut Context<Document>) -> Reply {
+/// Adds what `find` found in `wave`. A reload in the meantime makes the
+/// found signals point into the old file, so the add stops there.
+fn insert(d: &mut Document, wave: &Arc<Waveform>, found: Found, all: bool, cx: &mut Context<Document>) -> Reply {
+    if !Arc::ptr_eq(&d.wave, wave) {
+        return Reply::error("the file was reloaded while its signals were matched, run the command again");
+    }
     let Found { items, warnings } = found;
     if items.is_empty() {
         return Reply {

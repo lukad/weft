@@ -29,7 +29,7 @@ use crate::document::{Document, DocumentEvent};
 use crate::settings::{Settings, Store, ThemePreference};
 use crate::ui::hierarchy::HierarchyPanel;
 use crate::ui::markers::markers_button;
-use crate::ui::wave_view::WaveView;
+use crate::ui::wave_view::{WaveView, load_map_dialog};
 use crate::watch::FileWatcher;
 use crate::{menus, theme};
 
@@ -386,6 +386,7 @@ impl Workspace {
         match event {
             DocumentEvent::Reloaded => self.ensure_ticker(cx),
             DocumentEvent::SourceChanged => self.source_changed(window, cx),
+            DocumentEvent::MapProblems { name, problems } => map_problems(name, problems, window, cx),
             DocumentEvent::SearchReady => {}
         }
     }
@@ -545,6 +546,7 @@ impl Workspace {
     fn write_view(&mut self, doc: &Entity<Document>, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let mut view = doc.read(cx).to_view_file();
         view.set_waveform(&doc.read(cx).path, &path);
+        view.relative_maps(&path);
         match view.save(&path) {
             Ok(()) => {
                 doc.update(cx, |d, _| d.view_path = Some(path.clone()));
@@ -936,6 +938,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SaveView, window, cx| this.save_view(false, window, cx)))
             .on_action(cx.listener(|this, _: &SaveViewAs, window, cx| this.save_view(true, window, cx)))
             .on_action(cx.listener(|this, _: &CloseFile, window, cx| this.close_file(window, cx)))
+            .on_action(cx.listener(|this, _: &LoadValueMap, _, cx| {
+                if let Some(doc) = &this.doc {
+                    load_map_dialog(doc.clone(), |_, _, _| true, cx);
+                }
+            }))
             .on_action(cx.listener(|_, _: &ClearRecent, _, cx| {
                 Store::update_state(cx, |s| s.recent.clear());
                 menus::set(cx);
@@ -1037,4 +1044,19 @@ impl Render for Workspace {
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_status(cx))
     }
+}
+
+/// Tells the user what was wrong with a value map file: the first few
+/// problems and how many more there are.
+fn map_problems(name: &str, problems: &[String], window: &mut Window, cx: &mut App) {
+    const SHOWN: usize = 3;
+    let mut message = format!("Value map {name}:");
+    for p in problems.iter().take(SHOWN) {
+        message.push('\n');
+        message.push_str(p);
+    }
+    if problems.len() > SHOWN {
+        message.push_str(&format!("\nand {} more", problems.len() - SHOWN));
+    }
+    window.push_notification(Notification::warning(message), cx);
 }

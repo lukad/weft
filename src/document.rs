@@ -1,11 +1,13 @@
 //! One open waveform: its data plus everything the user set up around it.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::{Context as _, Result};
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 use weft_core::analog::{Analog, Envelope};
+use weft_core::mapping::{ValueMap, Warning};
 use weft_core::model::{Encoding, EnumMap, Time, VarId};
 use weft_core::query::{next_edge, prev_edge};
 use weft_core::search::SearchIndex;
@@ -16,6 +18,7 @@ use weft_core::{Format, FormatContext, Radix, SignalData, SignalId, Span, Viewpo
 use crate::history::{History, Weight};
 use crate::layout::{Layout, MAX_UNITS};
 use crate::outline::{self, Node, Slot};
+use crate::watch::FileWatcher;
 
 /// Undo keeps at most this many steps.
 const UNDO_STEPS: usize = 200;
@@ -55,11 +58,47 @@ pub struct SignalRow {
     pub path: String,
     pub encoding: Encoding,
     pub enum_map: Option<Arc<EnumMap>>,
+    /// Which value map the row asked for.
+    pub map_choice: MapChoice,
+    /// The value map in effect, worked out from `map_choice` and the maps
+    /// loaded into the view.
+    pub value_map: ResolvedMap,
     pub format: Format,
     /// Height in row units, 1 to `MAX_UNITS`.
     pub height: u8,
     /// Drawn as a trace of its values, when set.
     pub analog: Option<Analog>,
+}
+
+/// Which value map a row uses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MapChoice {
+    /// The first loaded map whose signals take the row in.
+    #[default]
+    Auto,
+    /// No map, even when one would apply.
+    Off,
+    /// This map file, by its canonical path.
+    File(PathBuf),
+}
+
+/// The map a row resolved to. It follows from the row's choice and the
+/// loaded maps, so it never counts as a change for undo.
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedMap(pub Option<Arc<ValueMap>>);
+
+impl PartialEq for ResolvedMap {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// A map file's contents, as last read.
+#[derive(Clone, Debug)]
+pub enum MapState {
+    Loading,
+    Ready(Arc<ValueMap>),
+    Failed(String),
 }
 
 /// The height a one unit row grows to when it turns analog.
@@ -192,13 +231,14 @@ struct Snapshot {
     markers: Vec<Marker>,
     baseline: Option<Time>,
     next_color: u8,
+    maps: Vec<PathBuf>,
     /// Which load of the file the rows were resolved against.
     wave_gen: u64,
 }
 
 impl Weight for Snapshot {
     fn weight(&self) -> usize {
-        self.rows.len() + self.markers.len() + 1
+        self.rows.len() + self.markers.len() + self.maps.len() + 1
     }
 }
 
@@ -214,6 +254,8 @@ pub enum DocumentEvent {
     /// The file changed on disk, and the signals that were just fetched got
     /// no data because of it.
     SourceChanged,
+    /// A value map file could not be read, or has lines that were skipped.
+    MapProblems { name: String, problems: Vec<String> },
 }
 
 pub struct Document {
@@ -236,6 +278,14 @@ pub struct Document {
     pub default_radix: Radix,
     /// Saved view file, if the view came from or was saved to one.
     pub view_path: Option<PathBuf>,
+    /// Value map files loaded into the view, by canonical path, in load order.
+    pub maps: Vec<PathBuf>,
+    /// What each map file held when last read. It is not part of undo, so
+    /// an undo never brings back an older version of an edited map.
+    map_store: HashMap<PathBuf, MapState>,
+    /// The maps `sync_maps` has taken in, each with the watcher that reads
+    /// it again when the file changes. `None` where watching is not possible.
+    map_watchers: HashMap<PathBuf, Option<(FileWatcher, Task<()>)>>,
     fit_pending: bool,
     /// A range to show and a time to reveal, asked for before the waveform
     /// area had a width. The first width applies them.
@@ -282,6 +332,9 @@ impl Document {
             markers: Vec::new(),
             default_radix,
             view_path: None,
+            maps: Vec::new(),
+            map_store: HashMap::new(),
+            map_watchers: HashMap::new(),
             fit_pending: true,
             pending_range: None,
             pending_reveal: None,
@@ -332,6 +385,7 @@ impl Document {
     pub fn format_context<'a>(&self, row: &'a SignalRow) -> FormatContext<'a> {
         FormatContext {
             enum_map: row.enum_map.as_deref(),
+            value_map: row.value_map.0.as_deref(),
             time: Some(self.time_format()),
         }
     }
@@ -509,6 +563,7 @@ impl Document {
         self.anchor = Some(new_rows[0].id);
         self.lead = None;
         self.rows.splice(at..at, new_rows);
+        self.resolve_maps();
         self.load_signals(cx);
         cx.notify();
     }
@@ -541,6 +596,8 @@ impl Document {
                 path: h.var_path(var),
                 encoding: v.encoding,
                 enum_map: v.enum_map.clone(),
+                map_choice: MapChoice::Auto,
+                value_map: ResolvedMap::default(),
                 format,
                 height: 1,
                 analog: None,
@@ -1273,6 +1330,7 @@ impl Document {
         v.viewport = settled.then_some(self.viewport);
         v.cursor = self.cursor;
         v.baseline = self.baseline;
+        v.maps = self.maps.clone();
         v.signals = self
             .rows
             .iter()
@@ -1289,6 +1347,11 @@ impl Document {
                         entry.height = (s.height > 1).then_some(s.height);
                         entry.analog = s.analog;
                         entry.set_format(&s.format);
+                        match &s.map_choice {
+                            MapChoice::Auto => {}
+                            MapChoice::Off => entry.map_off = true,
+                            MapChoice::File(p) => entry.map = Some(p.clone()),
+                        }
                     }
                     RowKind::Group => {
                         entry.group = Some(r.name.to_string());
@@ -1330,6 +1393,11 @@ impl Document {
                 if let Some(s) = row.as_signal_mut() {
                     s.height = entry.height.unwrap_or(1).clamp(1, MAX_UNITS);
                     s.analog = entry.analog;
+                    s.map_choice = match &entry.map {
+                        _ if entry.map_off => MapChoice::Off,
+                        Some(p) => MapChoice::File(p.clone()),
+                        None => MapChoice::Auto,
+                    };
                 }
                 row
             };
@@ -1348,6 +1416,14 @@ impl Document {
         }
         self.cursor = view.cursor;
         self.baseline = view.baseline;
+        // A row may name a map the list lost, as in a hand edited view.
+        self.maps = view.maps.clone();
+        for p in view.signals.iter().filter_map(|e| e.map.as_ref()) {
+            if !self.maps.contains(p) {
+                self.maps.push(p.clone());
+            }
+        }
+        self.sync_maps(cx);
         if let Some(vp) = view.viewport {
             self.viewport = vp;
             self.fit_pending = false;
@@ -1379,6 +1455,8 @@ impl Document {
                 path,
                 encoding: Encoding::Bits(1),
                 enum_map: None,
+                map_choice: MapChoice::Auto,
+                value_map: ResolvedMap::default(),
                 format,
                 height: 1,
                 analog: None,
@@ -1394,6 +1472,7 @@ impl Document {
         self.envelope_tasks.clear();
         let old = std::mem::take(&mut self.rows);
         self.rows = self.resolve_rows(old);
+        self.resolve_maps();
         self.relayout();
         if self.wave_width > 0.0 {
             let span = self.span();
@@ -1408,6 +1487,214 @@ impl Document {
 }
 
 impl Document {
+    // Value maps ---------------------------------------------------------
+
+    /// Reads a map file and adds it to the view, or reads it again when it
+    /// is in already. `then` runs in the same undo step once the map is in,
+    /// with the map's canonical path, for example to point rows at it. When
+    /// it returns false, a map that was not in the view before stays out.
+    /// Problems with the file go out as `DocumentEvent::MapProblems`, and the
+    /// task ends with the lines that were skipped.
+    pub fn load_map(
+        &mut self,
+        path: PathBuf,
+        then: impl FnOnce(&mut Self, &Path, &mut Context<Self>) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<Warning>>> {
+        let name = map_name(&path);
+        let read = cx.background_spawn(async move {
+            let path = dunce::canonicalize(&path).with_context(|| format!("could not find {}", path.display()))?;
+            let (map, warnings) = ValueMap::load(&path)?;
+            anyhow::Ok((path, map, warnings))
+        });
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            this.update(cx, |d, cx| match read {
+                Ok((path, map, warnings)) => {
+                    d.map_store.insert(path.clone(), MapState::Ready(Arc::new(map)));
+                    d.report_map_problems(name, &warnings, cx);
+                    d.undoable(|d| {
+                        let added = !d.maps.contains(&path);
+                        if added {
+                            d.maps.push(path.clone());
+                        }
+                        if !then(d, &path, cx) && added {
+                            d.maps.retain(|p| *p != path);
+                        }
+                    });
+                    // Just read, so `sync_maps` need not read it again.
+                    if d.maps.contains(&path) && !d.map_watchers.contains_key(&path) {
+                        let watcher = Self::watch_map(&path, cx);
+                        d.map_watchers.insert(path, watcher);
+                    }
+                    d.sync_maps(cx);
+                    cx.notify();
+                    Ok(warnings)
+                }
+                Err(e) => {
+                    cx.emit(DocumentEvent::MapProblems {
+                        name,
+                        problems: vec![format!("{e:#}")],
+                    });
+                    Err(e)
+                }
+            })?
+        })
+    }
+
+    /// Takes a map out of the view. Rows that asked for it go back to
+    /// automatic.
+    pub fn unload_map(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.undoable(|d| {
+            d.maps.retain(|p| p != path);
+            for row in &mut d.rows {
+                if let Some(s) = row.as_signal_mut()
+                    && matches!(&s.map_choice, MapChoice::File(p) if p == path)
+                {
+                    s.map_choice = MapChoice::Auto;
+                }
+            }
+        });
+        self.sync_maps(cx);
+        cx.notify();
+    }
+
+    /// Sets the map choice of `row`, or of the selection it is part of.
+    pub fn set_map_choice(&mut self, row: RowId, choice: MapChoice) {
+        self.edit_signals(row, |s| s.map_choice = choice.clone());
+        self.resolve_maps();
+    }
+
+    /// Why the map a row asked for shows no names, when it failed to load.
+    pub fn map_error(&self, row: &SignalRow) -> Option<&str> {
+        let MapChoice::File(p) = &row.map_choice else {
+            return None;
+        };
+        match self.map_store.get(p) {
+            Some(MapState::Failed(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Brings the store and the watchers in line with `maps`, reading the
+    /// maps that are new to the store, then resolves every row again.
+    fn sync_maps(&mut self, cx: &mut Context<Self>) {
+        for path in self.maps.clone() {
+            if self.map_watchers.contains_key(&path) {
+                continue;
+            }
+            // New to the view, or back after an undo or an unload. The file
+            // may have changed while nothing watched it, so read it again.
+            // Rows show what the store has until then.
+            self.map_store.entry(path.clone()).or_insert(MapState::Loading);
+            self.reread_map(path.clone(), cx);
+            let watcher = Self::watch_map(&path, cx);
+            self.map_watchers.insert(path, watcher);
+        }
+        self.map_watchers.retain(|p, _| self.maps.contains(p));
+        self.resolve_maps();
+    }
+
+    /// Reads a map file into the store again, outside of undo.
+    fn reread_map(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let read = {
+            let path = path.clone();
+            cx.background_spawn(async move { ValueMap::load(&path) })
+        };
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            this.update(cx, |d, cx| {
+                let name = map_name(&path);
+                let state = match read {
+                    Ok((map, warnings)) => {
+                        d.report_map_problems(name, &warnings, cx);
+                        MapState::Ready(Arc::new(map))
+                    }
+                    Err(e) => {
+                        let e = format!("{e:#}");
+                        cx.emit(DocumentEvent::MapProblems {
+                            name,
+                            problems: vec![e.clone()],
+                        });
+                        MapState::Failed(e)
+                    }
+                };
+                d.map_store.insert(path, state);
+                d.resolve_maps();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn watch_map(path: &Path, cx: &mut Context<Self>) -> Option<(FileWatcher, Task<()>)> {
+        // gpui's test scheduler fails a test on activity from the watcher's
+        // thread. Tests read maps again themselves.
+        if cfg!(test) {
+            return None;
+        }
+        let (watcher, mut rx) = match FileWatcher::new(path) {
+            Ok(w) => w,
+            Err(e) => {
+                log::warn!("not watching {}: {e:#}", path.display());
+                return None;
+            }
+        };
+        let watched = path.to_path_buf();
+        let task = cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while rx.next().await.is_some() {
+                if this.update(cx, |d, cx| d.reread_map(watched.clone(), cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        Some((watcher, task))
+    }
+
+    fn report_map_problems(&self, name: String, warnings: &[Warning], cx: &mut Context<Self>) {
+        if !warnings.is_empty() {
+            let problems = warnings.iter().map(Warning::to_string).collect();
+            cx.emit(DocumentEvent::MapProblems { name, problems });
+        }
+    }
+
+    /// Works out every row's value map from its choice and the loaded maps.
+    /// Only buses pick a map up on their own.
+    fn resolve_maps(&mut self) {
+        let store = &self.map_store;
+        let ready = |p: &PathBuf| match store.get(p) {
+            Some(MapState::Ready(m)) => Some(m.clone()),
+            _ => None,
+        };
+        let loaded: Vec<Arc<ValueMap>> = self.maps.iter().filter_map(ready).collect();
+        for row in &mut self.rows {
+            let Some(s) = row.as_signal_mut() else {
+                continue;
+            };
+            let map = match &s.map_choice {
+                MapChoice::Off => None,
+                MapChoice::File(p) => ready(p),
+                MapChoice::Auto if s.width().is_some_and(|w| w > 1) => {
+                    loaded.iter().find(|m| m.applies_to(&s.path)).cloned()
+                }
+                MapChoice::Auto => None,
+            };
+            s.value_map = ResolvedMap(map);
+        }
+    }
+}
+
+/// A map's name for menus and messages: its file stem.
+pub fn map_name(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+impl Document {
     // Undo ---------------------------------------------------------------
 
     fn snapshot(&self) -> Snapshot {
@@ -1416,6 +1703,7 @@ impl Document {
             markers: self.markers.clone(),
             baseline: self.baseline,
             next_color: self.next_color,
+            maps: self.maps.clone(),
             wave_gen: self.wave_gen,
         }
     }
@@ -1488,6 +1776,8 @@ impl Document {
         self.markers = s.markers;
         self.baseline = s.baseline;
         self.next_color = s.next_color;
+        self.maps = s.maps;
+        self.sync_maps(cx);
         // Nothing selected may hide in a folded group. Inner groups go
         // first, so a selection lifts to the outermost one.
         for ix in (0..self.rows.len()).rev() {
@@ -1521,6 +1811,7 @@ impl Document {
                 if let Some(new) = row.as_signal_mut() {
                     new.height = s.height;
                     new.analog = s.analog;
+                    new.map_choice = s.map_choice.clone();
                 }
                 row.id = r.id;
                 row.depth = r.depth;
@@ -1541,7 +1832,7 @@ fn span_of(wave: &Waveform) -> Span {
 #[cfg(test)]
 mod tests {
     // Not `super::*` together with a gpui glob: that would shadow `#[test]`.
-    use super::{Document, DocumentEvent, SelectMode, Slot};
+    use super::{Document, DocumentEvent, MapChoice, SelectMode, Slot};
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use std::cell::Cell;
     use std::path::Path;
@@ -2031,6 +2322,178 @@ mod tests {
         doc.update(cx, |d, cx| d.replace_wave(fresh, cx));
         cx.run_until_parked();
         assert_eq!(reports.get(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The name a row's value map gives `value`, if it has a map.
+    fn mapped(d: &Document, ix: usize, value: u128) -> Option<String> {
+        let map = d.rows[ix].as_signal()?.value_map.0.clone()?;
+        Some(map.get(value).map_or("?".into(), |l| l.text.to_string()))
+    }
+
+    #[gpui_kit::test]
+    fn value_maps_attach_survive_reloads_and_undo(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-maps", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("count.txt");
+        std::fs::write(&path, "# signals: top.count\n1 ONE\n2 ?red?TWO\n").unwrap();
+        let path = dunce::canonicalize(path).unwrap();
+        let (doc, vars) = open(cx);
+        let problems = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let problems = problems.clone();
+            cx.subscribe(&doc, move |_, event, _| {
+                if matches!(event, DocumentEvent::MapProblems { .. }) {
+                    problems.set(problems.get() + 1);
+                }
+            })
+            .detach();
+        });
+        // clk, count[7:0] and bus[3:0].
+        doc.update(cx, |d, cx| d.add_vars(&vars[..3], None, cx));
+        let task = doc.update(cx, |d, cx| d.load_map(path.clone(), |_, _, _| true, cx));
+        cx.run_until_parked();
+        assert_eq!(futures::executor::block_on(task).unwrap(), []);
+        doc.update(cx, |d, cx| {
+            assert_eq!(d.maps, std::slice::from_ref(&path));
+            // Only the row its glob names picks it up.
+            assert_eq!(mapped(d, 1, 2).as_deref(), Some("TWO"));
+            assert_eq!(mapped(d, 0, 1), None);
+            assert_eq!(mapped(d, 2, 1), None);
+
+            // Loading it was one step.
+            assert!(d.undo(cx));
+            assert!(d.maps.is_empty());
+            assert_eq!(mapped(d, 1, 2), None);
+            assert!(d.redo(cx));
+            assert_eq!(mapped(d, 1, 2).as_deref(), Some("TWO"));
+
+            // A reload of the waveform keeps it, and rows added later get it too.
+            d.replace_wave(load(), cx);
+            assert_eq!(mapped(d, 1, 1).as_deref(), Some("ONE"));
+            d.remove_row(d.rows[1].id);
+            assert!(d.undo(cx));
+            assert_eq!(mapped(d, 1, 1).as_deref(), Some("ONE"));
+        });
+        // The redo read the file again, as it came back into the view.
+        cx.run_until_parked();
+
+        // An edit of the file shows without an undo step of its own.
+        std::fs::write(&path, "# signals: top.count\n1 UNO\nnot a number\n").unwrap();
+        doc.update(cx, |d, cx| d.reread_map(path.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(problems.get(), 1, "the bad line is reported");
+        doc.update(cx, |d, cx| {
+            assert_eq!(mapped(d, 1, 1).as_deref(), Some("UNO"));
+            assert!(d.undo(cx), "undoes the load");
+            assert!(d.maps.is_empty());
+            assert!(d.redo(cx));
+            assert_eq!(
+                mapped(d, 1, 1).as_deref(),
+                Some("UNO"),
+                "undo never brings old contents back"
+            );
+
+            // Choices by hand, saved and applied again. Edits of an
+            // unselected row reach only that row.
+            d.select_row(0, SelectMode::Replace);
+            let (count, bus) = (d.rows[1].id, d.rows[2].id);
+            d.set_map_choice(count, MapChoice::Off);
+            d.set_map_choice(bus, MapChoice::File(path.clone()));
+            assert_eq!(mapped(d, 1, 1), None);
+            assert_eq!(mapped(d, 2, 1).as_deref(), Some("UNO"));
+            let view = d.to_view_file();
+            assert_eq!(view.maps, std::slice::from_ref(&path));
+            assert!(view.signals[1].map_off);
+            assert_eq!(view.signals[2].map.as_ref(), Some(&path));
+            let text = view.to_toml().unwrap();
+            d.apply_view(&weft_core::view_file::ViewFile::from_toml(&text).unwrap(), cx);
+            assert_eq!(mapped(d, 1, 1), None);
+            assert_eq!(mapped(d, 2, 1).as_deref(), Some("UNO"));
+
+            // Unloading sends the rows that asked for it back to automatic.
+            let bus = d.rows[2].id;
+            d.unload_map(&path, cx);
+            assert!(d.maps.is_empty());
+            let choice = d
+                .rows
+                .iter()
+                .find(|r| r.id == bus)
+                .unwrap()
+                .as_signal()
+                .unwrap()
+                .map_choice
+                .clone();
+            assert_eq!(choice, MapChoice::Auto);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_missing_map_is_an_error(cx: &mut TestAppContext) {
+        let (doc, _) = open(cx);
+        let task = doc.update(cx, |d, cx| d.load_map("/no/such/map.txt".into(), |_, _, _| true, cx));
+        cx.run_until_parked();
+        let result = futures::executor::block_on(task);
+        assert!(result.is_err());
+        doc.update(cx, |d, _| assert!(d.maps.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_map_coming_back_is_read_again(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-map-back", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("count.txt");
+        std::fs::write(&path, "# signals: top.count\n1 A\n").unwrap();
+        let path = dunce::canonicalize(path).unwrap();
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| d.add_vars(&vars[1..2], None, cx));
+        let task = doc.update(cx, |d, cx| d.load_map(path.clone(), |_, _, _| true, cx));
+        cx.run_until_parked();
+        drop(task);
+        doc.update(cx, |d, _| assert_eq!(mapped(d, 0, 1).as_deref(), Some("A")));
+
+        // Edited while out of the view, after an undo.
+        doc.update(cx, |d, cx| assert!(d.undo(cx)));
+        std::fs::write(&path, "# signals: top.count\n1 B\n").unwrap();
+        doc.update(cx, |d, cx| assert!(d.redo(cx)));
+        cx.run_until_parked();
+        doc.update(cx, |d, _| assert_eq!(mapped(d, 0, 1).as_deref(), Some("B")));
+
+        // And after an unload.
+        doc.update(cx, |d, cx| d.unload_map(&path, cx));
+        std::fs::write(&path, "# signals: top.count\n1 C\n").unwrap();
+        doc.update(cx, |d, cx| assert!(d.undo(cx)));
+        cx.run_until_parked();
+        doc.update(cx, |d, _| assert_eq!(mapped(d, 0, 1).as_deref(), Some("C")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_load_can_leave_the_map_out(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-map-out", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kept, refused) = (dir.join("kept.txt"), dir.join("refused.txt"));
+        std::fs::write(&kept, "1 A\nnot a number\n").unwrap();
+        std::fs::write(&refused, "1 B\n").unwrap();
+        let (doc, _) = open(cx);
+        let task = doc.update(cx, |d, cx| d.load_map(refused.clone(), |_, _, _| false, cx));
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(task).is_ok());
+        doc.update(cx, |d, cx| {
+            assert!(d.maps.is_empty());
+            assert!(!d.undo(cx), "nothing changed, so there is no step");
+        });
+
+        // A map in the view already stays when a later load refuses it.
+        let task = doc.update(cx, |d, cx| d.load_map(kept.clone(), |_, _, _| true, cx));
+        cx.run_until_parked();
+        let warnings = futures::executor::block_on(task).unwrap();
+        assert_eq!(warnings.len(), 1, "the skipped line comes back to the caller");
+        let task = doc.update(cx, |d, cx| d.load_map(kept.clone(), |_, _, _| false, cx));
+        cx.run_until_parked();
+        drop(task);
+        doc.update(cx, |d, _| assert_eq!(d.maps.len(), 1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

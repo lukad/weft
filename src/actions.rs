@@ -12,6 +12,7 @@ actions!(
         Reload,
         SaveView,
         SaveViewAs,
+        LoadValueMap,
         CloseFile,
         OpenPreferences,
         ToggleTheme,
