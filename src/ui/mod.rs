@@ -1,3 +1,4 @@
+pub mod filter_dialog;
 pub mod hierarchy;
 pub mod markers;
 pub mod paint;

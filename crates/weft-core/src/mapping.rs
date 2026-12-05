@@ -124,12 +124,7 @@ impl ValueMap {
                     continue;
                 };
                 match key.trim().to_ascii_lowercase().as_str() {
-                    "signals" => map.signals.extend(
-                        value
-                            .split(|c: char| c == ',' || c.is_whitespace())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
-                    ),
+                    "signals" => map.signals.extend(split_globs(value)),
                     "radix" => match radix_named(value.trim()) {
                         Some(r) => radix = r,
                         None => warn(format!("unknown radix \"{}\", use hex, bin, oct or dec", value.trim())),
@@ -192,6 +187,15 @@ impl ValueMap {
     }
 }
 
+/// The signal paths and globs in a list like `top.**.state, top.cpu.fsm_q`,
+/// separated by commas or whitespace.
+pub fn split_globs(text: &str) -> Vec<String> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn radix_named(name: &str) -> Option<u32> {
     match name.to_ascii_lowercase().as_str() {
         "hex" => Some(16),
@@ -229,7 +233,7 @@ fn parse_key(key: &str, radix: u32) -> Option<u128> {
 }
 
 /// Splits `?name?text` into the color name and the text.
-fn split_color(label: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_color(label: &str) -> Option<(&str, &str)> {
     let rest = label.strip_prefix('?')?;
     let (name, text) = rest.split_once('?')?;
     (!name.is_empty()).then(|| (name, text.trim()))
@@ -317,6 +321,7 @@ mod tests {
         assert!(!map.applies_to("top.cpu.pc"));
         let (none, _) = ValueMap::parse("0 a\n", "m");
         assert!(!none.applies_to("top.state"));
+        assert_eq!(split_globs(" top.a,top.b  top.c ,,"), ["top.a", "top.b", "top.c"]);
     }
 
     #[test]

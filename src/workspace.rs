@@ -20,16 +20,16 @@ use gpui_kit::*;
 use weft_core::control::{Instance, PROTOCOL};
 use weft_core::source::FileStamp;
 use weft_core::view_file::{self, ViewFile};
-use weft_core::{OpenOptions, Progress, Waveform};
+use weft_core::{FilterSpec, OpenOptions, Progress, Waveform};
 
 use crate::actions::*;
 use crate::control::server::{SharedInstance, lock};
 use crate::control::{ControlRequest, now_ms};
-use crate::document::{Document, DocumentEvent};
+use crate::document::{Document, DocumentEvent, NamesChoice};
 use crate::settings::{Settings, Store, ThemePreference};
 use crate::ui::hierarchy::HierarchyPanel;
 use crate::ui::markers::markers_button;
-use crate::ui::wave_view::{WaveView, load_map_dialog};
+use crate::ui::wave_view::{WaveView, load_filter_dialog, load_map_dialog};
 use crate::watch::FileWatcher;
 use crate::{menus, theme};
 
@@ -46,8 +46,13 @@ struct ReloadToast;
 
 /// What to do with a waveform once it has loaded.
 enum OpenIntent {
-    /// A new file, optionally with an explicit view to apply.
-    Fresh { view: Option<(ViewFile, PathBuf)> },
+    /// A new file, optionally with an explicit view to apply. Without one,
+    /// the load reads the view Weft remembers for the file into
+    /// `remembered`.
+    Fresh {
+        view: Option<Box<(ViewFile, PathBuf)>>,
+        remembered: Option<Box<ViewFile>>,
+    },
     /// The open file changed on disk.
     Reload,
 }
@@ -77,6 +82,8 @@ pub struct Workspace {
     load_waiters: Vec<ControlRequest>,
     /// Remote commands that arrived during a load, run after it.
     queued: Vec<ControlRequest>,
+    /// The user is being asked whether to run value filters.
+    asking_filters: bool,
     _doc_subscriptions: Vec<Subscription>,
     _ticker: Option<Task<()>>,
 }
@@ -135,6 +142,7 @@ impl Workspace {
             })),
             load_waiters: Vec::new(),
             queued: Vec::new(),
+            asking_filters: false,
             _doc_subscriptions: Vec::new(),
             _ticker: None,
         }
@@ -201,15 +209,21 @@ impl Workspace {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case(view_file::EXTENSION));
         if !is_view {
-            self.start_load(path, OpenIntent::Fresh { view: None }, window, cx);
+            let intent = OpenIntent::Fresh {
+                view: None,
+                remembered: None,
+            };
+            self.start_load(path, intent, window, cx);
             return Ok(());
         }
-        let view = ViewFile::load(&path).map_err(|e| format!("{e:#}"))?;
+        // Its programs are looked up along with the load, off the UI thread.
+        let view = ViewFile::read(&path).map_err(|e| format!("{e:#}"))?;
         let wave_path = view
             .waveform_path(&path)
             .ok_or("This view file does not name a waveform.")?;
         let intent = OpenIntent::Fresh {
-            view: Some((view, path)),
+            view: Some(Box::new((view, path))),
+            remembered: None,
         };
         self.start_load(wave_path, intent, window, cx);
         Ok(())
@@ -246,13 +260,36 @@ impl Workspace {
         let options = OpenOptions {
             snapshot_dir: Store::snapshot_dir(cx),
         };
+        let remembered = match &intent {
+            OpenIntent::Fresh { view: None, .. } if Store::settings(cx).restore_views => {
+                Store::global(cx).paths.as_ref().map(|p| p.auto_view(&path))
+            }
+            _ => None,
+        };
         let task = {
             let progress = progress.clone();
             let path = path.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let load_path = path.clone();
-                let result = cx
-                    .background_spawn(async move { Waveform::open(&load_path, &options, &progress) })
+                let mut intent = intent;
+                // Views name programs that are looked up on the PATH, which
+                // may wait for the shell's at startup, so they are read here
+                // too.
+                let (result, intent) = cx
+                    .background_spawn(async move {
+                        let result = Waveform::open(&load_path, &options, &progress);
+                        if let OpenIntent::Fresh {
+                            view,
+                            remembered: found,
+                        } = &mut intent
+                        {
+                            match view {
+                                Some(view) => view.0.resolve_files(&view.1),
+                                None => *found = remembered.and_then(|p| ViewFile::load(&p).ok()).map(Box::new),
+                            }
+                        }
+                        (result, intent)
+                    })
                     .await;
                 this.update_in(cx, |this, window, cx| {
                     this.loading = None;
@@ -337,24 +374,18 @@ impl Workspace {
                     );
                 }
             }
-            OpenIntent::Fresh { view } => {
+            OpenIntent::Fresh { view, remembered } => {
                 self.autosave_view(cx);
                 let radix = Store::settings(cx).default_radix;
                 let doc = cx.new(|cx| Document::new(path.clone(), wave, radix, cx));
-                match view {
-                    Some((view, view_path)) => doc.update(cx, |d, cx| {
+                doc.update(cx, |d, cx| match (view.map(|v| *v), remembered) {
+                    (Some((view, view_path)), _) => {
                         d.apply_view(&view, cx);
-                        d.view_path = Some(view_path.clone());
-                    }),
-                    None => {
-                        if Store::settings(cx).restore_views
-                            && let Some(paths) = &Store::global(cx).paths
-                            && let Ok(view) = ViewFile::load(&paths.auto_view(&path))
-                        {
-                            doc.update(cx, |d, cx| d.apply_view(&view, cx));
-                        }
+                        d.view_path = Some(view_path);
                     }
-                }
+                    (None, Some(view)) => d.apply_view(&view, cx),
+                    (None, None) => {}
+                });
                 self._doc_subscriptions = vec![
                     cx.subscribe_in(&doc, window, Self::on_document_event),
                     // The status bar shows cursor and baseline.
@@ -363,6 +394,9 @@ impl Workspace {
                 self.hierarchy = Some(cx.new(|cx| HierarchyPanel::new(doc.clone(), window, cx)));
                 self.waves = Some(cx.new(|cx| WaveView::new(doc.clone(), window, cx)));
                 self.doc = Some(doc);
+                // The view applied above may bring filters, before anyone
+                // listened to the document.
+                self.ask_to_run_filters(window, cx);
                 Store::add_recent(cx, &path);
                 menus::set(cx);
                 self.watch(&path, window, cx);
@@ -387,8 +421,64 @@ impl Workspace {
             DocumentEvent::Reloaded => self.ensure_ticker(cx),
             DocumentEvent::SourceChanged => self.source_changed(window, cx),
             DocumentEvent::MapProblems { name, problems } => map_problems(name, problems, window, cx),
+            DocumentEvent::FilterProblem { message } => {
+                window.push_notification(Notification::warning(message.clone()), cx);
+            }
+            DocumentEvent::FiltersBlocked => self.ask_to_run_filters(window, cx),
             DocumentEvent::SearchReady => {}
         }
+    }
+
+    /// Asks whether to run the value filters a view brought that the user
+    /// has not allowed yet. One question at a time, and each filter once.
+    /// Filters that may run are remembered, so the same view later opens
+    /// without asking.
+    fn ask_to_run_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking_filters {
+            return;
+        }
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        let specs = doc.update(cx, |d, _| d.filters_to_ask());
+        if specs.is_empty() {
+            return;
+        }
+        let message = match specs.as_slice() {
+            [one] => format!("Run the value filter {}?", one.name()),
+            many => format!("Run {} value filters?", many.len()),
+        };
+        let commands: Vec<String> = specs.iter().map(|s| s.command_line()).collect();
+        let detail = format!(
+            "The view names {} to turn values into names:\n\n{}\n\nOnly run programs you trust. Once allowed, \
+             a program runs without asking.",
+            if specs.len() == 1 { "a program" } else { "programs" },
+            commands.join("\n")
+        );
+        self.asking_filters = true;
+        let answers = [PromptButton::ok("Run"), PromptButton::cancel("Don't Run")];
+        let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &answers, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let run = answer.await == Ok(0);
+            this.update_in(cx, |this, window, cx| {
+                this.asking_filters = false;
+                if run {
+                    for spec in &specs {
+                        Store::allow_filter(cx, spec);
+                    }
+                    doc.update(cx, |d, cx| d.allow_filters(&specs, cx));
+                } else {
+                    // Not asked again, also when the view opens next time.
+                    for spec in &specs {
+                        Store::deny_filter(cx, spec);
+                    }
+                }
+                // More may have come while the question was open.
+                this.ask_to_run_filters(window, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A signal fetch found the file rewritten or gone, so the rows it was
@@ -546,17 +636,31 @@ impl Workspace {
     fn write_view(&mut self, doc: &Entity<Document>, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let mut view = doc.read(cx).to_view_file();
         view.set_waveform(&doc.read(cx).path, &path);
-        view.relative_maps(&path);
-        match view.save(&path) {
-            Ok(()) => {
-                doc.update(cx, |d, _| d.view_path = Some(path.clone()));
-                window.push_notification(
-                    Notification::success(format!("Saved view {}", file_name(&path))).autohide(true),
-                    cx,
-                );
-            }
-            Err(e) => self.error(format!("{e:#}"), window, cx),
-        }
+        // Off the UI thread: keeping a program by its name looks it up on
+        // the PATH.
+        let save = {
+            let path = path.clone();
+            cx.background_spawn(async move {
+                view.relative_files(&path);
+                view.save(&path)
+            })
+        };
+        let doc = doc.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = save.await;
+            this.update_in(cx, |this, window, cx| match saved {
+                Ok(()) => {
+                    doc.update(cx, |d, _| d.view_path = Some(path.clone())).ok();
+                    window.push_notification(
+                        Notification::success(format!("Saved view {}", file_name(&path))).autohide(true),
+                        cx,
+                    );
+                }
+                Err(e) => this.error(format!("{e:#}"), window, cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn set_sidebar_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -942,6 +1046,22 @@ impl Render for Workspace {
                 if let Some(doc) = &this.doc {
                     load_map_dialog(doc.clone(), |_, _, _| true, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &LoadValueFilter, window, cx| {
+                let Some(doc) = this.doc.clone() else {
+                    return;
+                };
+                // The filter names the values of the selected rows, as a map
+                // file chosen from a row's menu does. With none selected, it
+                // names the signals it is for.
+                let row = doc.read(cx).rows.iter().find(|r| r.selected).map(|r| r.id);
+                let then = move |d: &mut Document, spec: FilterSpec, _: &mut Context<Document>| {
+                    if let Some(row) = row {
+                        d.set_names_choice(row, NamesChoice::Filter(spec));
+                    }
+                    true
+                };
+                load_filter_dialog(doc, row.is_none(), then, window, cx);
             }))
             .on_action(cx.listener(|_, _: &ClearRecent, _, cx| {
                 Store::update_state(cx, |s| s.recent.clear());

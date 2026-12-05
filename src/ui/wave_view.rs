@@ -17,17 +17,18 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::analog::{Analog, Interpolation, Scale};
 use weft_core::format::{Gray, MAX_FRAC_BITS};
-use weft_core::format::{format_value, mapped_label};
+use weft_core::format::{format_value, value_label};
 use weft_core::model::{Encoding, Time};
 use weft_core::value::Unknown;
-use weft_core::{Format, Radix};
+use weft_core::{FilterSpec, Format, Radix};
 
 use crate::actions::*;
-use crate::document::{Document, EditStart, MapChoice, RowId, SelectMode, map_name};
+use crate::document::{Document, EditStart, FilterState, NamesChoice, RowId, SelectMode, map_name};
 use crate::layout::Line;
 use crate::outline::Slot;
 use crate::settings::Store;
 use crate::theme::{SIGNAL_COLOR_NAMES, WaveColors};
+use crate::ui::filter_dialog;
 use crate::ui::hierarchy::VarDrag;
 use crate::ui::paint::{self, AnalogLane, Frame, GroupLane, MAX_ACTIVITY, RULER_HEIGHT, RowPaint};
 use crate::ui::scroll_gesture::{ScrollGesture, ScrollMode};
@@ -648,7 +649,7 @@ impl WaveView {
                 encoding: r.as_signal().map_or(Encoding::Bits(1), |s| s.encoding),
                 format: r.as_signal().map(|s| s.format).unwrap_or_default(),
                 enum_map: r.as_signal().and_then(|s| s.enum_map.clone()),
-                value_map: r.as_signal().and_then(|s| s.value_map.0.clone()),
+                names: r.as_signal().and_then(|s| s.names.0.clone()),
                 color: colors.signal(r.color),
                 selected: r.selected,
                 group: r.is_group().then(|| GroupLane {
@@ -818,18 +819,22 @@ impl WaveView {
                         label: label.clone(),
                     }
                 };
-                // A row showing value map names is badged with the map's name.
+                // A row showing value names is badged with the map's or
+                // filter's name.
                 let badge = row.as_signal().and_then(|s| {
                     let w = s.width()?;
-                    match &s.value_map.0 {
-                        Some(m) if s.format.shows_names(w) => Some(m.name.clone()),
+                    match &s.names.0 {
+                        Some(n) if s.format.shows_names(w) => Some(n.name().to_string()),
                         _ => s.format.badge(w),
                     }
                 });
-                let map_error = row
-                    .as_signal()
-                    .and_then(|s| doc.map_error(s))
-                    .map(|e| SharedString::from(e.to_string()));
+                let names_error = row.as_signal().and_then(|s| {
+                    let mark = match s.names_choice {
+                        NamesChoice::Filter(_) => "filter?",
+                        _ => "map?",
+                    };
+                    doc.names_error(s).map(|e| (mark, SharedString::from(e)))
+                });
                 let id = row.id;
                 // A tall row keeps its name in its first unit.
                 let content = h_flex()
@@ -887,14 +892,14 @@ impl WaveView {
                         .when(missing, |r| {
                             r.child(div().flex_none().text_xs().text_color(colors.x).child("missing"))
                         })
-                        .when_some(map_error, |r, e| {
+                        .when_some(names_error, |r, (mark, e)| {
                             r.child(
                                 div()
-                                    .id(("map-error", id.0))
+                                    .id(("names-error", id.0))
                                     .flex_none()
                                     .text_xs()
                                     .text_color(colors.x)
-                                    .child("map?")
+                                    .child(mark)
                                     .tooltip(move |window, cx| Tooltip::new(e.clone()).build(window, cx)),
                             )
                         })
@@ -1009,7 +1014,7 @@ impl WaveView {
                     let color = match v.unknown() {
                         Some(Unknown::X) => colors.x,
                         Some(Unknown::HighZ) => colors.z,
-                        None => mapped_label(&v, &sig.format, &ctx)
+                        None => value_label(&v, &sig.format, &ctx)
                             .and_then(|l| l.color)
                             .map_or(theme.foreground, |c| colors.map_color(c)),
                     };
@@ -1113,6 +1118,8 @@ fn row_menu(
     let width = row.width().unwrap_or(0);
     let format = row.as_signal().map(|s| s.format).unwrap_or_default();
     let loaded = doc.maps.clone();
+    let blocked = |f: &FilterSpec| matches!(doc.filter_state(f), Some(FilterState::Blocked { .. }));
+    let filters: Vec<(FilterSpec, bool)> = doc.filters.iter().map(|f| (f.clone(), blocked(f))).collect();
     let mut menu = menu;
     if row.is_group() {
         let folded = doc.is_collapsed(id);
@@ -1153,7 +1160,12 @@ fn row_menu(
                     PopupMenuItem::new(label)
                         .checked(checked)
                         .on_click(move |_, window, cx| {
-                            view.update(cx, |this, cx| this.fixed_point_dialog(id, signed, window, cx));
+                            // After the menu closes, so the dialog gives focus
+                            // back to the view, see `filter_dialog::open`.
+                            let view = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                view.update(cx, |this, cx| this.fixed_point_dialog(id, signed, window, cx));
+                            });
                         }),
                 );
             }
@@ -1210,39 +1222,93 @@ fn row_menu(
         });
         let map_doc = doc_entity.clone();
         let sig = row.as_signal();
-        let choice = sig.map(|s| s.map_choice.clone()).unwrap_or_default();
+        let choice = sig.map(|s| s.names_choice.clone()).unwrap_or_default();
         // Which map automatic picked, to name it in the menu.
         let auto_map = sig
-            .and_then(|s| s.value_map.0.as_ref())
-            .filter(|_| choice == MapChoice::Auto)
-            .map(|m| m.name.clone());
+            .and_then(|s| s.names.0.as_ref())
+            .filter(|_| choice == NamesChoice::Auto)
+            .map(|m| m.name().to_string());
         menu = menu.submenu("Value Names", window, cx, move |mut menu, _, _| {
             let auto = match &auto_map {
                 Some(name) => format!("Automatic ({name})"),
                 None => "Automatic".to_string(),
             };
             menu = menu
-                .item(map_item(auto, choice == MapChoice::Auto, &map_doc, id, MapChoice::Auto))
-                .item(map_item("None", choice == MapChoice::Off, &map_doc, id, MapChoice::Off));
-            if !loaded.is_empty() {
+                .item(names_item(
+                    auto,
+                    choice == NamesChoice::Auto,
+                    &map_doc,
+                    id,
+                    NamesChoice::Auto,
+                ))
+                .item(names_item(
+                    "None",
+                    choice == NamesChoice::Off,
+                    &map_doc,
+                    id,
+                    NamesChoice::Off,
+                ));
+            if !loaded.is_empty() || !filters.is_empty() {
                 menu = menu.separator();
             }
             for path in &loaded {
-                let file = MapChoice::File(path.clone());
-                menu = menu.item(map_item(map_name(path), choice == file, &map_doc, id, file));
+                let file = NamesChoice::File(path.clone());
+                menu = menu.item(names_item(map_name(path), choice == file, &map_doc, id, file));
             }
-            let load_doc = map_doc.clone();
+            for (spec, _) in &filters {
+                let filter = NamesChoice::Filter(spec.clone());
+                menu = menu.item(names_item(spec.name(), choice == filter, &map_doc, id, filter));
+            }
+            let (map_load_doc, filter_load_doc) = (map_doc.clone(), map_doc.clone());
             menu = menu
                 .separator()
                 .item(PopupMenuItem::new("Load File...").on_click(move |_, _, cx| {
                     let then = move |d: &mut Document, p: &std::path::Path, _: &mut Context<Document>| {
-                        d.set_map_choice(id, MapChoice::File(p.to_path_buf()));
+                        d.set_names_choice(id, NamesChoice::File(p.to_path_buf()));
                         true
                     };
-                    load_map_dialog(load_doc.clone(), then, cx);
+                    load_map_dialog(map_load_doc.clone(), then, cx);
+                }))
+                .item(PopupMenuItem::new("Load Filter...").on_click(move |_, window, cx| {
+                    let then = move |d: &mut Document, spec: FilterSpec, _: &mut Context<Document>| {
+                        d.set_names_choice(id, NamesChoice::Filter(spec));
+                        true
+                    };
+                    load_filter_dialog(filter_load_doc.clone(), false, then, window, cx);
                 }));
-            // Every loaded map can leave the view from here, also one that
-            // applies only on its own or that failed to load.
+            for (spec, _) in &filters {
+                let edit_doc = map_doc.clone();
+                let spec = spec.clone();
+                menu = menu.item(PopupMenuItem::new(format!("Edit {}...", spec.name())).on_click(
+                    move |_, window, cx| {
+                        edit_filter_dialog(edit_doc.clone(), spec.clone(), window, cx);
+                    },
+                ));
+            }
+            // A filter that came with a view runs once the user allows it.
+            for (spec, _) in filters.iter().filter(|(_, blocked)| *blocked) {
+                let allow_doc = map_doc.clone();
+                let spec = spec.clone();
+                menu = menu.item(PopupMenuItem::new(format!("Allow {} to Run", spec.name())).on_click(
+                    move |_, _, cx| {
+                        Store::allow_filter(cx, &spec);
+                        allow_doc.update(cx, |d, cx| d.allow_filters(std::slice::from_ref(&spec), cx));
+                    },
+                ));
+            }
+            // A filter that stopped, or reads a file that changed, starts
+            // over from here.
+            for (spec, _) in filters.iter().filter(|(_, blocked)| !*blocked) {
+                let restart_doc = map_doc.clone();
+                let spec = spec.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("Restart {}", spec.name())).on_click(move |_, _, cx| {
+                        restart_doc.update(cx, |d, cx| d.restart_filter(&spec, cx));
+                    }),
+                );
+            }
+            // Every map and filter of the view can leave it from here, also
+            // a map that applies only on its own or one that failed.
             for path in &loaded {
                 let unload_doc = map_doc.clone();
                 let path = path.clone();
@@ -1251,6 +1317,15 @@ fn row_menu(
                         unload_doc.update(cx, |d, cx| d.unload_map(&path, cx));
                     },
                 ));
+            }
+            for (spec, _) in &filters {
+                let unload_doc = map_doc.clone();
+                let spec = spec.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("Unload {}", spec.name())).on_click(move |_, _, cx| {
+                        unload_doc.update(cx, |d, cx| d.unload_filter(&spec, cx));
+                    }),
+                );
             }
             menu
         });
@@ -1442,19 +1517,19 @@ fn format_item(
     })
 }
 
-/// A menu item that picks the value map of a row, and of the rows selected
-/// with it when it is part of the selection.
-fn map_item(
+/// A menu item that picks where a row gets value names, and the rows
+/// selected with it when it is part of the selection.
+fn names_item(
     label: impl Into<SharedString>,
     checked: bool,
     doc: &Entity<Document>,
     id: RowId,
-    choice: MapChoice,
+    choice: NamesChoice,
 ) -> PopupMenuItem {
     let doc = doc.clone();
     PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
         doc.update(cx, |d, cx| {
-            d.set_map_choice(id, choice.clone());
+            d.choose_names(id, choice.clone(), cx);
             cx.notify();
         });
     })
@@ -1487,6 +1562,58 @@ pub fn load_map_dialog(
     .detach();
 }
 
+/// Asks for a filter and starts it in the document's view. Loading it
+/// allows it to run in views that bring it later. `then` runs in the same
+/// undo step once the filter is in, and says whether to keep the filter, as
+/// in `Document::load_filter`. With `needs_signals`, the filter has to name
+/// the signals it is for, as no rows are.
+pub fn load_filter_dialog(
+    doc: Entity<Document>,
+    needs_signals: bool,
+    then: impl FnOnce(&mut Document, FilterSpec, &mut Context<Document>) -> bool + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let target = filter_target(&doc, needs_signals, cx);
+    let done = move |spec: FilterSpec, cx: &mut App| {
+        Store::allow_filter(cx, &spec);
+        // Problems with the program reach the user as a notification.
+        doc.update(cx, |d, cx| {
+            let given = spec.clone();
+            d.load_filter(spec, move |d, cx| then(d, given, cx), cx).detach();
+        });
+    };
+    filter_dialog::open(None, target, done, window, cx);
+}
+
+/// Asks for changes to a filter of the view, which then takes its place.
+fn edit_filter_dialog(doc: Entity<Document>, old: FilterSpec, window: &mut Window, cx: &mut App) {
+    let target = filter_target(&doc, false, cx);
+    let editing = old.clone();
+    let done = move |spec: FilterSpec, cx: &mut App| {
+        Store::allow_filter(cx, &spec);
+        doc.update(cx, |d, cx| d.replace_filter(&old, spec, cx));
+    };
+    filter_dialog::open(Some(editing), target, done, window, cx);
+}
+
+/// What the filter dialog needs to know about the document.
+fn filter_target(doc: &Entity<Document>, needs_signals: bool, cx: &App) -> filter_dialog::Target {
+    let doc = doc.read(cx);
+    let buses = doc
+        .rows
+        .iter()
+        .filter_map(|r| r.as_signal())
+        .filter(|s| s.names_choice == NamesChoice::Auto && s.width().is_some_and(|w| w > 1))
+        .map(|s| s.path.clone())
+        .collect();
+    filter_dialog::Target {
+        base: doc.path.parent().map(std::path::Path::to_path_buf).unwrap_or_default(),
+        buses,
+        needs_signals,
+    }
+}
+
 /// A menu item that sets how a row draws as a trace, given its current
 /// setting. It applies to the rows selected with it as well, where they can
 /// be drawn so.
@@ -1511,7 +1638,7 @@ fn analog_item(
 /// to it when the dialog closes. Focusing the input first would make the
 /// dialog hand focus back to the input, and the wave view would stop
 /// hearing keys.
-fn focus_field(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+pub(crate) fn focus_field(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
     input.update(cx, |i, cx| {
         i.focus(window, cx);
         i.select_all(window, cx);

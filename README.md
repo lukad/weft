@@ -71,6 +71,67 @@ row's menu. Maps are part of the view, so saved views and the view Weft remember
 them. Weft reads a map again when the file changes. Lines it cannot use show in a notification, and
 `weft map` prints them and exits with 1.
 
+### Value filters
+
+A value filter is a program that names values, such as a disassembler for an instruction bus. It works
+like a GTKWave translate filter process: Weft starts it once and keeps it running, writes each value it
+needs a name for as one line to the program's stdin, and shows the line the program answers. An empty
+line leaves the value as a number, and `?color?` works as in a map. A small filter in Python:
+
+```python
+#!/usr/bin/env python3
+import sys
+
+for line in sys.stdin:
+    v = int(line, 16)
+    if v & 0x707F == 0x13:  # addi
+        imm = (v >> 20) - (0x1000 if v >> 31 else 0)
+        print(f"addi x{v >> 7 & 31}, x{v >> 15 & 31}, {imm}", flush=True)
+    else:
+        print(flush=True)  # no name, the value shows as a number
+```
+
+- Values go out in hex unless the filter was started with another radix (`bin`, `oct` or `dec`), with
+  GTKWave's digits: uppercase, and one digit for each four bits, leading zeros included. The row's own
+  format does not change what the filter reads, and as with maps the binary format shows the bits.
+  Values with `x` or `z` bits are not sent.
+- Names show once the answers are in, and Weft keeps them, so each value is asked for once. A filter
+  has to answer each line right away, so it must flush its output after each answer. Weft sets
+  `PYTHONUNBUFFERED` for Python. A filter that stops, or takes over 10 seconds to answer, shows as
+  `filter?` on its rows with the reason.
+- The filter runs in its program's folder, or for an interpreter like `python3`, in its script's folder.
+  `WEFT_WAVEFORM` holds the path of the waveform, to find files a simulation left next to it.
+- Weft starts the filter again when the program or the script changes, when the waveform reloads, and
+  with Restart under Value Names. Stopping a filter also stops the programs it started.
+- Programs are found on the PATH of your login shell, also when Weft was started from the Finder or a
+  desktop launcher, so `python3` is the one your terminal runs. Filters run with that PATH too.
+
+File > Load Value Filter... starts a filter for the selected rows, as Value Names in a row's menu does.
+It asks for the command, with its arguments: type it, or pick the program with Choose.... A script that
+is not executable runs through its interpreter, such as `python3` for `.py`, `node` for `.js` or `pwsh`
+for `.ps1`. A program named bare, like `python3`, comes from the PATH as in a shell, never from the
+waveform's folder, which may hold files from anyone: write `./name` for a program there. Relative paths
+start at the waveform's folder: an argument that names a file there, or starts with `./` or `../` for
+a file that is not there yet, goes to the filter as an absolute path. The
+dialog also sets the radix of the values the filter reads, the name it shows under, and its signals:
+paths or globs of the buses it is for, as a map's `# signals:` line has them. The dialog says how many
+of the buses shown match. With no rows selected, the filter needs signals. Edit under Value Names
+brings the dialog back to change a loaded filter.
+
+A row uses a filter when it asks for it, by its name under Value Names or with
+`weft filter PROGRAM ROWS`, and a bus on Automatic uses it when the filter runs and the bus is among
+its signals. Such a bus takes its names from the first of the view's maps that has it among its
+signals, or else from the first running filter that does.
+
+Filters are part of the view like maps. A view keeps the program and the files in its arguments
+relative to itself when they are near it, so a view kept with its project works on other machines. A
+program found on the PATH is kept by its name, as `python3`, and found on the PATH again where the view
+opens.
+
+As a view can come from anyone, a filter it brings runs only once you allow it: Weft asks when the
+view opens and remembers your answer. A filter you turned down can still be allowed under Value Names.
+Filters you start yourself are allowed from then on.
+
 ## Controlling Weft from other tools
 
 Scripts, Makefiles, editors and test runners can drive a running Weft from the command line:
@@ -91,6 +152,11 @@ weft map fsm.txt                 # loads a value map, see Value names
 weft map opcodes.txt top.cpu.op  # and shows these rows with it
 weft add top.cpu.state --map fsm.txt
 weft sim.fst --map fsm.txt --add 'top.**.state'  # rows the map's # signals: lines name
+weft filter ./rv-disasm top.cpu.instr            # starts a value filter for these rows
+weft filter python3 'top.**.ir' --name rv -- disasm.py  # a script and its arguments
+weft filter ./fsm-names --radix bin top.fsm.state       # writes values to it in binary
+weft filter ./rv-disasm --signals 'top.**.instr_q'      # for buses on Automatic, see Value filters
+weft add top.cpu.instr --filter ./rv-disasm
 weft list
 ```
 
@@ -101,7 +167,8 @@ starts another window.
 
 Opening a file that is already shown reloads it if it changed and keeps the view. A script can repeat
 its commands after every run: `add` skips signals that are already on screen, a named marker moves
-to its new time instead of adding a second one, and `map` reads a map that is loaded already again. With several windows
+to its new time instead of adding a second one, `map` reads a map that is loaded already again, and
+`filter` starts a running filter over. With several windows
 open, `weft FILE` goes to the window that shows FILE and other commands go to the window used last.
 `-w PID` or `-w FILE` (or `WEFT_WINDOW`) picks one, and `--new` starts another window. A command exits
 with 1 when it failed or something did not match, and with 2 when its arguments were wrong or no Weft window
@@ -118,9 +185,11 @@ named pipes. Each request and each reply is one line of JSON, so any language ca
 {"id":1,"ok":true,"count":1}
 ```
 
-The commands are `open {path}`, `add {paths, recursive, all, map}`, `remove {paths}`, `goto {time}`,
-`zoom {start, end}`, `zoom_fit`, `marker {time, name}`, `reload`, `view {path}`, `map {path, rows}` and
-`hello`, which describes the window. Times are tick counts or strings like `"1.5us"`.
+The commands are `open {path}`, `add {paths, recursive, all, map, filter}`, `remove {paths}`,
+`goto {time}`, `zoom {start, end}`, `zoom_fit`, `marker {time, name}`, `reload`, `view {path}`,
+`map {path, rows}`, `filter {filter, rows}` and `hello`, which describes the window. Times are tick
+counts or strings like `"1.5us"`. A filter is `{program, args, radix, name, signals}`, where only
+`program`, an absolute path, is required.
 
 ## Building from source
 

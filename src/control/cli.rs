@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use weft_core::control::{Command, Instance, PROTOCOL, Reply};
+use weft_core::filter::find_in_path;
+use weft_core::{FilterRadix, FilterSpec};
 
 use super::client::{Connection, Found, PickError, Selector, discover, normalize, pick};
 use super::{entry_path, instance_dir, now_ms};
@@ -72,6 +74,10 @@ pub enum Verb {
         /// Load this value map file and show the added signals' values with its names.
         #[arg(long, value_name = "MAP")]
         map: Option<PathBuf>,
+        /// Start this value filter program and show the added signals' values with its
+        /// names. 'weft filter' takes arguments and a radix for it.
+        #[arg(long, value_name = "PROGRAM", conflicts_with = "map")]
+        filter: Option<String>,
     },
     /// Remove signal rows by path or glob.
     Remove {
@@ -112,6 +118,30 @@ pub enum Verb {
         /// signals its '# signals:' lines name.
         #[arg(value_name = "ROWS")]
         rows: Vec<String>,
+    },
+    /// Start a value filter: a program that names bus values, as GTKWave's translate filter
+    /// processes do. Weft writes each value as a line to its stdin and shows the line it
+    /// answers. Run again, it starts the program over.
+    Filter {
+        /// The program, by path or by name on PATH. Its arguments go after --.
+        program: String,
+        /// Rows to show with this filter, by path or glob.
+        #[arg(value_name = "ROWS")]
+        rows: Vec<String>,
+        /// How values are written to the program: hex, bin, oct or dec.
+        #[arg(long, default_value = "hex", value_parser = parse_radix)]
+        radix: FilterRadix,
+        /// The name for menus and badges, in place of the program's.
+        #[arg(long)]
+        name: Option<String>,
+        /// Signals whose rows on Automatic use the filter, by path or glob. Separate several
+        /// with commas or give it again.
+        #[arg(long, value_name = "GLOBS", value_delimiter = ',')]
+        signals: Vec<String>,
+        /// Arguments for the program. Those that start with ./ or ../, and others that are files
+        /// here, are passed as absolute paths, since the program runs in its own folder.
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<String>,
     },
     /// List the running Weft windows.
     List {
@@ -268,11 +298,13 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
             recursive,
             all,
             map,
+            filter,
         } => vec![Command::Add {
             paths,
             recursive,
             all,
             map: map.map(absolute),
+            filter: filter.map(|p| filter_command(&[p])).transpose()?,
         }],
         Verb::Remove { paths } => vec![Command::Remove { paths }],
         Verb::Goto { time } => vec![Command::Goto { time: time.into() }],
@@ -287,6 +319,24 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
             path: absolute(file),
             rows,
         }],
+        Verb::Filter {
+            program,
+            rows,
+            radix,
+            name,
+            signals,
+            args,
+        } => {
+            let mut filter = filter_command(&[vec![program], args].concat())?;
+            filter.radix = radix;
+            filter.name = name;
+            filter.signals = signals
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            vec![Command::Filter { filter, rows }]
+        }
     };
     let mut found = running();
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
@@ -320,6 +370,7 @@ fn launch_commands(args: &Args) -> Result<Vec<Command>, String> {
             recursive: false,
             all: false,
             map: None,
+            filter: None,
         });
     }
     if let Some(range) = &args.range {
@@ -350,6 +401,19 @@ fn launch_commands(args: &Args) -> Result<Vec<Command>, String> {
 /// A path the window can read: it runs in another directory.
 fn absolute(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
+}
+
+/// The filter for a command typed in this shell. Files are found from
+/// here and programs on this shell's PATH, which may differ from the
+/// window's. The program goes over as an absolute path, which is how the
+/// window asks the user about it. Links stay, see `absolute_path`.
+fn filter_command(words: &[String]) -> Result<FilterSpec, String> {
+    let here = std::env::current_dir().map_err(|e| format!("no current folder: {e}"))?;
+    FilterSpec::from_command(words, &here, |name| find_in_path(name, &std::env::var_os("PATH")?))
+}
+
+fn parse_radix(s: &str) -> Result<FilterRadix, String> {
+    FilterRadix::from_key(s).ok_or_else(|| format!("\"{s}\" is not hex, bin, oct or dec"))
 }
 
 fn zoom(range: &[String]) -> Result<Command, String> {
@@ -497,7 +561,8 @@ mod tests {
                     paths: vec!["a".into(), "b.*".into()],
                     recursive: false,
                     all: false,
-                    map: None
+                    map: None,
+                    filter: None
                 },
                 Command::Zoom {
                     start: TimeArg::from("1us"),
@@ -522,6 +587,92 @@ mod tests {
         assert!(absolute(file).is_absolute());
         let args = parse(&["add", "top.state", "--map", "fsm.txt"]);
         assert!(matches!(args.command, Some(Verb::Add { map: Some(ref m), .. }) if m == Path::new("fsm.txt")));
+    }
+
+    #[test]
+    fn filters_take_rows_a_radix_and_arguments() {
+        let args = parse(&[
+            "filter",
+            "rv-disasm",
+            "top.cpu.instr",
+            "top.**.ir",
+            "--radix",
+            "bin",
+            "--signals",
+            "top.cpu.**.instr_q, top.dbg.ir",
+            "--signals=top.x",
+            "--",
+            "--xlen",
+            "32",
+        ]);
+        let Some(Verb::Filter {
+            program,
+            rows,
+            radix,
+            name,
+            signals,
+            args,
+        }) = args.command
+        else {
+            panic!("not a filter command");
+        };
+        assert_eq!(program, "rv-disasm");
+        assert_eq!(rows, ["top.cpu.instr", "top.**.ir"]);
+        assert_eq!(radix, FilterRadix::Bin);
+        assert_eq!(name, None);
+        assert_eq!(signals, ["top.cpu.**.instr_q", " top.dbg.ir", "top.x"]);
+        assert_eq!(args, ["--xlen", "32"]);
+        let args = parse(&["filter", "./rv.py"]);
+        assert!(
+            matches!(args.command, Some(Verb::Filter { radix: FilterRadix::Hex, ref rows, .. }) if rows.is_empty())
+        );
+        assert!(Args::try_parse_from(["weft", "filter", "f", "--radix", "b64"]).is_err());
+        assert!(Args::try_parse_from(["weft", "add", "x", "--map", "m", "--filter", "f"]).is_err());
+    }
+
+    /// An empty file the system takes for a program.
+    fn program_file(path: &Path) {
+        std::fs::write(path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn filter_programs_resolve_to_absolute_paths() {
+        let dir = std::env::temp_dir().join(format!("weft-cli-{}-filter", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join(if cfg!(windows) { "my-filter.exe" } else { "my-filter" });
+        program_file(&program);
+        let abs = program.to_string_lossy().into_owned();
+        let words: Vec<String> = [&*abs, "--xlen", "32", "--elf=no-such.elf", &*abs]
+            .map(String::from)
+            .to_vec();
+        let spec = filter_command(&words).unwrap();
+        assert_eq!(spec.program, program);
+        // Options and paths that are not files here pass as they are.
+        assert_eq!(spec.args, ["--xlen", "32", "--elf=no-such.elf", &*abs]);
+        let err = |program: &str| filter_command(&[program.to_string()]).unwrap_err();
+        assert!(err("weft-surely-no-such-program").contains("on PATH"));
+        assert!(err(&dir.join("gone").to_string_lossy()).starts_with("no program at"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filter_programs_keep_their_links() {
+        let dir = std::env::temp_dir().join(format!("weft-cli-{}-link", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("python3.12");
+        program_file(&real);
+        let link = dir.join("python");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // A virtual environment's Python only works started as itself.
+        let spec = filter_command(&[link.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(spec.program, link);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -15,13 +15,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::filter::FilterSpec;
 use crate::model::{Hierarchy, ScopeId, Time, VarId};
 use crate::timefmt::TimeFormat;
 use crate::viewport::Span;
 
 /// Bumped on every change a client or server of the previous version would
 /// misread.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -50,7 +51,8 @@ pub enum Command {
     /// Adds signals by exact path, scope path or glob, see [`match_paths`].
     /// Scopes come in as groups, with their submodules when `recursive`.
     /// `all` allows imports larger than the app's usual limit. With `map`,
-    /// the value map file is loaded first and the added rows use it.
+    /// the value map file is loaded first and the added rows use it, and so
+    /// with `filter`, which also counts as allowed to run.
     Add {
         paths: Vec<String>,
         #[serde(default)]
@@ -59,6 +61,8 @@ pub enum Command {
         all: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         map: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<FilterSpec>,
     },
     /// Removes the signal rows whose path matches, see [`path_matches`].
     Remove {
@@ -90,6 +94,14 @@ pub enum Command {
     /// when its own `signals` globs take them in.
     Map {
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rows: Vec<String>,
+    },
+    /// Starts a value filter in the view, or starts it again. The signal
+    /// rows whose path matches `rows` use it from then on. A filter asked for
+    /// here counts as allowed to run.
+    Filter {
+        filter: FilterSpec,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rows: Vec<String>,
     },
@@ -450,6 +462,7 @@ mod tests {
                 recursive: true,
                 all: false,
                 map: None,
+                filter: None,
             },
         };
         let line = encode(&request);
@@ -490,8 +503,27 @@ mod tests {
             recursive: false,
             all: false,
             map: Some("/p/fsm.txt".into()),
+            filter: None,
         });
         assert_eq!(decode::<Request>(&encode(&add_map)).unwrap(), add_map);
+        let filter: Request = decode(r#"{"cmd":"filter","filter":{"program":"/p/rv.py","args":["-x"]}}"#).unwrap();
+        let mut spec = FilterSpec::new("/p/rv.py");
+        spec.args = vec!["-x".into()];
+        assert_eq!(
+            filter.command,
+            Command::Filter {
+                filter: spec.clone(),
+                rows: vec![]
+            }
+        );
+        let add_filter = Request::new(Command::Add {
+            paths: vec!["top.cpu.instr".into()],
+            recursive: false,
+            all: false,
+            map: None,
+            filter: Some(spec),
+        });
+        assert_eq!(decode::<Request>(&encode(&add_filter)).unwrap(), add_filter);
     }
 
     #[test]

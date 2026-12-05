@@ -5,19 +5,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
+use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 use weft_core::analog::{Analog, Envelope};
+use weft_core::filter::{Filter, FilterEvent, FilterSpec, StartOptions};
 use weft_core::mapping::{ValueMap, Warning};
 use weft_core::model::{Encoding, EnumMap, Time, VarId};
 use weft_core::query::{next_edge, prev_edge};
 use weft_core::search::SearchIndex;
 use weft_core::timefmt::TimeFormat;
 use weft_core::view_file::{MarkerEntry, SignalEntry, ViewFile};
-use weft_core::{Format, FormatContext, Radix, SignalData, SignalId, Span, Viewport, Waveform};
+use weft_core::{Format, FormatContext, Radix, SignalData, SignalId, Span, ValueNames, Viewport, Waveform};
 
 use crate::history::{History, Weight};
 use crate::layout::{Layout, MAX_UNITS};
 use crate::outline::{self, Node, Slot};
+use crate::settings::Store;
 use crate::watch::FileWatcher;
 
 /// Undo keeps at most this many steps.
@@ -58,11 +61,11 @@ pub struct SignalRow {
     pub path: String,
     pub encoding: Encoding,
     pub enum_map: Option<Arc<EnumMap>>,
-    /// Which value map the row asked for.
-    pub map_choice: MapChoice,
-    /// The value map in effect, worked out from `map_choice` and the maps
-    /// loaded into the view.
-    pub value_map: ResolvedMap,
+    /// Where the row asked to get value names from.
+    pub names_choice: NamesChoice,
+    /// The value names in effect, worked out from `names_choice` and the
+    /// maps and filters in the view.
+    pub names: ResolvedNames,
     pub format: Format,
     /// Height in row units, 1 to `MAX_UNITS`.
     pub height: u8,
@@ -70,24 +73,27 @@ pub struct SignalRow {
     pub analog: Option<Analog>,
 }
 
-/// Which value map a row uses.
+/// Where a row gets its value names from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum MapChoice {
-    /// The first loaded map whose signals take the row in.
+pub enum NamesChoice {
+    /// The first map, or else the first running filter, of the view whose
+    /// signals take the row in.
     #[default]
     Auto,
-    /// No map, even when one would apply.
+    /// No names, even when a map would apply.
     Off,
     /// This map file, by its canonical path.
     File(PathBuf),
+    /// This value filter.
+    Filter(FilterSpec),
 }
 
-/// The map a row resolved to. It follows from the row's choice and the
-/// loaded maps, so it never counts as a change for undo.
+/// The names a row resolved to. They follow from the row's choice and the
+/// loaded maps and filters, so they never count as a change for undo.
 #[derive(Clone, Debug, Default)]
-pub struct ResolvedMap(pub Option<Arc<ValueMap>>);
+pub struct ResolvedNames(pub Option<ValueNames>);
 
-impl PartialEq for ResolvedMap {
+impl PartialEq for ResolvedNames {
     fn eq(&self, _: &Self) -> bool {
         true
     }
@@ -99,6 +105,43 @@ pub enum MapState {
     Loading,
     Ready(Arc<ValueMap>),
     Failed(String),
+}
+
+/// How a value filter in the view is doing.
+#[derive(Clone, Debug)]
+pub enum FilterState {
+    /// The program is being started.
+    Starting,
+    /// It runs, or ran and stopped, which its `error` tells.
+    Running(Arc<Filter>),
+    /// It came with a view and the user has not allowed it to run. `asked`
+    /// once they were asked.
+    Blocked { asked: bool },
+    /// The program could not be started.
+    Failed(String),
+}
+
+/// A value filter `sync_filters` has taken in.
+struct FilterEntry {
+    state: FilterState,
+    /// Counts starts, so a start that a newer one overtook is let go.
+    generation: u64,
+    /// Turns the filter's events into repaints and problem reports.
+    _events: Option<Task<()>>,
+    /// The problem last reported, which a start over for a reload does
+    /// not report again. A restart the user or a changed file asks for does.
+    reported: Option<String>,
+    /// Restart the filter when its program or script changes.
+    _watchers: Vec<(FileWatcher, Task<()>)>,
+}
+
+impl Drop for FilterEntry {
+    fn drop(&mut self) {
+        // Rows and undo steps may still hold the filter, so stop it here.
+        if let FilterState::Running(f) = &self.state {
+            f.stop();
+        }
+    }
 }
 
 /// The height a one unit row grows to when it turns analog.
@@ -113,7 +156,7 @@ impl SignalRow {
         }
     }
 
-    /// Whether the values read as numbers worth plotting: buses and reals.
+    /// Whether the values can be drawn as an analog trace: buses and reals.
     pub fn can_be_analog(&self) -> bool {
         matches!(self.encoding, Encoding::Bits(w) if w > 1) || self.encoding == Encoding::Real
     }
@@ -232,13 +275,14 @@ struct Snapshot {
     baseline: Option<Time>,
     next_color: u8,
     maps: Vec<PathBuf>,
+    filters: Vec<FilterSpec>,
     /// Which load of the file the rows were resolved against.
     wave_gen: u64,
 }
 
 impl Weight for Snapshot {
     fn weight(&self) -> usize {
-        self.rows.len() + self.markers.len() + self.maps.len() + 1
+        self.rows.len() + self.markers.len() + self.maps.len() + self.filters.len() + 1
     }
 }
 
@@ -256,6 +300,12 @@ pub enum DocumentEvent {
     SourceChanged,
     /// A value map file could not be read, or has lines that were skipped.
     MapProblems { name: String, problems: Vec<String> },
+    /// A value filter could not start, or stopped. The message says which
+    /// and why.
+    FilterProblem { message: String },
+    /// A view brought value filters the user has not allowed to run. See
+    /// `Document::filters_to_ask`.
+    FiltersBlocked,
 }
 
 pub struct Document {
@@ -286,6 +336,11 @@ pub struct Document {
     /// The maps `sync_maps` has taken in, each with the watcher that reads
     /// it again when the file changes. `None` where watching is not possible.
     map_watchers: HashMap<PathBuf, Option<(FileWatcher, Task<()>)>>,
+    /// Value filters in the view, in load order.
+    pub filters: Vec<FilterSpec>,
+    /// The filters `sync_filters` has taken in: those in `filters` and any
+    /// a row asks for. Leaving it stops a filter's program.
+    filter_entries: HashMap<FilterSpec, FilterEntry>,
     fit_pending: bool,
     /// A range to show and a time to reveal, asked for before the waveform
     /// area had a width. The first width applies them.
@@ -335,6 +390,8 @@ impl Document {
             maps: Vec::new(),
             map_store: HashMap::new(),
             map_watchers: HashMap::new(),
+            filters: Vec::new(),
+            filter_entries: HashMap::new(),
             fit_pending: true,
             pending_range: None,
             pending_reveal: None,
@@ -385,7 +442,7 @@ impl Document {
     pub fn format_context<'a>(&self, row: &'a SignalRow) -> FormatContext<'a> {
         FormatContext {
             enum_map: row.enum_map.as_deref(),
-            value_map: row.value_map.0.as_deref(),
+            names: row.names.0.as_ref(),
             time: Some(self.time_format()),
         }
     }
@@ -563,7 +620,7 @@ impl Document {
         self.anchor = Some(new_rows[0].id);
         self.lead = None;
         self.rows.splice(at..at, new_rows);
-        self.resolve_maps();
+        self.resolve_names();
         self.load_signals(cx);
         cx.notify();
     }
@@ -596,8 +653,8 @@ impl Document {
                 path: h.var_path(var),
                 encoding: v.encoding,
                 enum_map: v.enum_map.clone(),
-                map_choice: MapChoice::Auto,
-                value_map: ResolvedMap::default(),
+                names_choice: NamesChoice::Auto,
+                names: ResolvedNames::default(),
                 format,
                 height: 1,
                 analog: None,
@@ -1331,6 +1388,7 @@ impl Document {
         v.cursor = self.cursor;
         v.baseline = self.baseline;
         v.maps = self.maps.clone();
+        v.filters = self.filters.clone();
         v.signals = self
             .rows
             .iter()
@@ -1347,10 +1405,11 @@ impl Document {
                         entry.height = (s.height > 1).then_some(s.height);
                         entry.analog = s.analog;
                         entry.set_format(&s.format);
-                        match &s.map_choice {
-                            MapChoice::Auto => {}
-                            MapChoice::Off => entry.map_off = true,
-                            MapChoice::File(p) => entry.map = Some(p.clone()),
+                        match &s.names_choice {
+                            NamesChoice::Auto => {}
+                            NamesChoice::Off => entry.map_off = true,
+                            NamesChoice::File(p) => entry.map = Some(p.clone()),
+                            NamesChoice::Filter(f) => entry.filter = Some(f.clone()),
                         }
                     }
                     RowKind::Group => {
@@ -1393,10 +1452,11 @@ impl Document {
                 if let Some(s) = row.as_signal_mut() {
                     s.height = entry.height.unwrap_or(1).clamp(1, MAX_UNITS);
                     s.analog = entry.analog;
-                    s.map_choice = match &entry.map {
-                        _ if entry.map_off => MapChoice::Off,
-                        Some(p) => MapChoice::File(p.clone()),
-                        None => MapChoice::Auto,
+                    s.names_choice = match (&entry.map, &entry.filter) {
+                        _ if entry.map_off => NamesChoice::Off,
+                        (_, Some(f)) => NamesChoice::Filter(f.clone()),
+                        (Some(p), None) => NamesChoice::File(p.clone()),
+                        (None, None) => NamesChoice::Auto,
                     };
                 }
                 row
@@ -1416,14 +1476,22 @@ impl Document {
         }
         self.cursor = view.cursor;
         self.baseline = view.baseline;
-        // A row may name a map the list lost, as in a hand edited view.
+        // A row may name a map or filter the lists lost, as in a hand edited
+        // view.
         self.maps = view.maps.clone();
         for p in view.signals.iter().filter_map(|e| e.map.as_ref()) {
             if !self.maps.contains(p) {
                 self.maps.push(p.clone());
             }
         }
+        self.filters = view.filters.clone();
+        for f in view.signals.iter().filter_map(|e| e.filter.as_ref()) {
+            if !self.filters.contains(f) {
+                self.filters.push(f.clone());
+            }
+        }
         self.sync_maps(cx);
+        self.sync_filters(cx);
         if let Some(vp) = view.viewport {
             self.viewport = vp;
             self.fit_pending = false;
@@ -1455,8 +1523,8 @@ impl Document {
                 path,
                 encoding: Encoding::Bits(1),
                 enum_map: None,
-                map_choice: MapChoice::Auto,
-                value_map: ResolvedMap::default(),
+                names_choice: NamesChoice::Auto,
+                names: ResolvedNames::default(),
                 format,
                 height: 1,
                 analog: None,
@@ -1472,7 +1540,7 @@ impl Document {
         self.envelope_tasks.clear();
         let old = std::mem::take(&mut self.rows);
         self.rows = self.resolve_rows(old);
-        self.resolve_maps();
+        self.resolve_names();
         self.relayout();
         if self.wave_width > 0.0 {
             let span = self.span();
@@ -1481,6 +1549,12 @@ impl Document {
         self.search = None;
         self.build_search(cx);
         self.load_signals(cx);
+        // A new simulation run often comes with new files for its filters,
+        // such as the firmware a disassembler reads, so they start over.
+        let started: Vec<FilterSpec> = self.filter_entries.keys().cloned().collect();
+        for spec in &started {
+            self.start_over(spec, cx);
+        }
         cx.emit(DocumentEvent::Reloaded);
         cx.notify();
     }
@@ -1549,9 +1623,9 @@ impl Document {
             d.maps.retain(|p| p != path);
             for row in &mut d.rows {
                 if let Some(s) = row.as_signal_mut()
-                    && matches!(&s.map_choice, MapChoice::File(p) if p == path)
+                    && matches!(&s.names_choice, NamesChoice::File(p) if p == path)
                 {
-                    s.map_choice = MapChoice::Auto;
+                    s.names_choice = NamesChoice::Auto;
                 }
             }
         });
@@ -1559,27 +1633,68 @@ impl Document {
         cx.notify();
     }
 
-    /// Sets the map choice of `row`, or of the selection it is part of.
-    pub fn set_map_choice(&mut self, row: RowId, choice: MapChoice) {
-        self.edit_signals(row, |s| s.map_choice = choice.clone());
-        self.resolve_maps();
+    /// Sets where `row`, or the selection it is part of, gets value names.
+    /// For a map or filter in the view, as when loading one.
+    pub fn set_names_choice(&mut self, row: RowId, choice: NamesChoice) {
+        self.edit_signals(row, |s| s.names_choice = choice.clone());
+        self.resolve_names();
     }
 
-    /// Why the map a row asked for shows no names, when it failed to load.
-    pub fn map_error(&self, row: &SignalRow) -> Option<&str> {
-        let MapChoice::File(p) = &row.map_choice else {
-            return None;
+    /// Sets where `row`, or the selection it is part of, gets value names,
+    /// and reads the map or starts the filter it asks for when that is not
+    /// in use yet.
+    pub fn choose_names(&mut self, row: RowId, choice: NamesChoice, cx: &mut Context<Self>) {
+        self.edit_signals(row, |s| s.names_choice = choice.clone());
+        self.sync_maps(cx);
+        self.sync_filters(cx);
+    }
+
+    /// Why the map or filter a row asked for shows no names, when it failed
+    /// to load, stopped or is not allowed to run.
+    pub fn names_error(&self, row: &SignalRow) -> Option<String> {
+        let spec = match &row.names_choice {
+            NamesChoice::File(p) => {
+                return match self.map_store.get(p) {
+                    Some(MapState::Failed(e)) => Some(e.clone()),
+                    _ => None,
+                };
+            }
+            NamesChoice::Filter(spec) => spec,
+            NamesChoice::Auto | NamesChoice::Off => return None,
         };
-        match self.map_store.get(p) {
-            Some(MapState::Failed(e)) => Some(e),
-            _ => None,
+        match &self.filter_entries.get(spec)?.state {
+            FilterState::Failed(e) => Some(e.clone()),
+            FilterState::Running(f) => f.error().map(|e| format!("{} {e}", f.name())),
+            FilterState::Blocked { .. } => Some(format!(
+                "{} is not allowed to run. Allow it under Value Names.",
+                spec.name()
+            )),
+            FilterState::Starting => None,
         }
     }
 
-    /// Brings the store and the watchers in line with `maps`, reading the
-    /// maps that are new to the store, then resolves every row again.
+    /// The map files in use: the view's, and any a row asks for that the
+    /// view does not have.
+    fn map_paths(&self) -> Vec<PathBuf> {
+        let mut out = self.maps.clone();
+        let asked = self.rows.iter().filter_map(|r| match &r.as_signal()?.names_choice {
+            NamesChoice::File(p) => Some(p),
+            _ => None,
+        });
+        for path in asked {
+            if !out.contains(path) {
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+
+    /// Brings the store and the watchers in line with the maps in use,
+    /// reading the maps that are new to the store, then resolves every row
+    /// again.
     fn sync_maps(&mut self, cx: &mut Context<Self>) {
-        for path in self.maps.clone() {
+        let paths = self.map_paths();
+        for path in paths.clone() {
             if self.map_watchers.contains_key(&path) {
                 continue;
             }
@@ -1591,8 +1706,8 @@ impl Document {
             let watcher = Self::watch_map(&path, cx);
             self.map_watchers.insert(path, watcher);
         }
-        self.map_watchers.retain(|p, _| self.maps.contains(p));
-        self.resolve_maps();
+        self.map_watchers.retain(|p, _| paths.contains(p));
+        self.resolve_names();
     }
 
     /// Reads a map file into the store again, outside of undo.
@@ -1620,7 +1735,7 @@ impl Document {
                     }
                 };
                 d.map_store.insert(path, state);
-                d.resolve_maps();
+                d.resolve_names();
                 cx.notify();
             })
             .ok();
@@ -1660,29 +1775,436 @@ impl Document {
         }
     }
 
-    /// Works out every row's value map from its choice and the loaded maps.
-    /// Only buses pick a map up on their own.
-    fn resolve_maps(&mut self) {
+    /// Works out every row's value names from its choice and the maps and
+    /// filters in use. Only buses pick one up on their own: the first map,
+    /// or else the first running filter, whose signals take them in.
+    fn resolve_names(&mut self) {
         let store = &self.map_store;
         let ready = |p: &PathBuf| match store.get(p) {
             Some(MapState::Ready(m)) => Some(m.clone()),
             _ => None,
         };
-        let loaded: Vec<Arc<ValueMap>> = self.maps.iter().filter_map(ready).collect();
+        let filters = &self.filter_entries;
+        // A filter that stopped names nothing, so a row on automatic passes
+        // it over like one that does not run.
+        let running = |spec: &FilterSpec| match filters.get(spec).map(|e| &e.state) {
+            Some(FilterState::Running(f)) if f.error().is_none() => Some(f.clone()),
+            _ => None,
+        };
+        // What a row on automatic may take, in order.
+        let mut auto: Vec<ValueNames> = self.maps.iter().filter_map(ready).map(ValueNames::Map).collect();
+        auto.extend(self.filters.iter().filter_map(running).map(ValueNames::Filter));
+        // A filter a row asked for by hand names its values while it runs,
+        // and the row says why it stopped.
+        let chosen = |spec: &FilterSpec| match filters.get(spec).map(|e| &e.state) {
+            Some(FilterState::Running(f)) => Some(ValueNames::Filter(f.clone())),
+            _ => None,
+        };
+        let takes = |names: &ValueNames, path: &str| match names {
+            ValueNames::Map(m) => m.applies_to(path),
+            ValueNames::Filter(f) => f.spec().applies_to(path),
+        };
         for row in &mut self.rows {
             let Some(s) = row.as_signal_mut() else {
                 continue;
             };
-            let map = match &s.map_choice {
-                MapChoice::Off => None,
-                MapChoice::File(p) => ready(p),
-                MapChoice::Auto if s.width().is_some_and(|w| w > 1) => {
-                    loaded.iter().find(|m| m.applies_to(&s.path)).cloned()
+            let names = match &s.names_choice {
+                NamesChoice::Off => None,
+                NamesChoice::File(p) => ready(p).map(ValueNames::Map),
+                NamesChoice::Filter(spec) => chosen(spec),
+                NamesChoice::Auto if s.width().is_some_and(|w| w > 1) => {
+                    auto.iter().find(|names| takes(names, &s.path)).cloned()
                 }
-                MapChoice::Auto => None,
+                NamesChoice::Auto => None,
             };
-            s.value_map = ResolvedMap(map);
+            s.names = ResolvedNames(names);
         }
+    }
+}
+
+impl Document {
+    // Value filters ------------------------------------------------------
+
+    /// Starts a value filter and adds it to the view, or starts it again
+    /// when it is in already. The caller has made sure the user wants it to
+    /// run. `then` runs in the same undo step once the filter is in, for
+    /// example to point rows at it. When it returns false, a filter that
+    /// was not in the view before stays out. A failed start also goes out as
+    /// `DocumentEvent::FilterProblem`.
+    pub fn load_filter(
+        &mut self,
+        spec: FilterSpec,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let (start, events) = self.spawn_filter(&spec, cx);
+        cx.spawn(async move |this, cx| {
+            let started = start.await;
+            this.update(cx, |d, cx| match started {
+                Ok(filter) => {
+                    // In its entry before `then` runs, so rows that adds find
+                    // it running and start no second one. One that runs
+                    // already makes way for it.
+                    d.filter_entries.remove(&spec);
+                    let entry = d.new_filter_entry(&spec, FilterState::Starting, cx);
+                    d.filter_entries.insert(spec.clone(), entry);
+                    d.install_filter(&spec, filter, events, 0, cx);
+                    d.undoable(|d| {
+                        let added = !d.filters.contains(&spec);
+                        if added {
+                            d.filters.push(spec.clone());
+                        }
+                        if !then(d, cx) && added {
+                            d.filters.retain(|f| *f != spec);
+                        }
+                    });
+                    // Stops it again when it stayed out and nothing else
+                    // needs it.
+                    d.sync_filters(cx);
+                    cx.notify();
+                    Ok(())
+                }
+                Err(e) => {
+                    cx.emit(DocumentEvent::FilterProblem {
+                        message: format!("Value filter {}: {e:#}", spec.name()),
+                    });
+                    Err(e)
+                }
+            })?
+        })
+    }
+
+    /// Takes a filter out of the view and stops it. Rows that asked for it
+    /// go back to automatic.
+    pub fn unload_filter(&mut self, spec: &FilterSpec, cx: &mut Context<Self>) {
+        self.undoable(|d| {
+            d.filters.retain(|f| f != spec);
+            for row in &mut d.rows {
+                if let Some(s) = row.as_signal_mut()
+                    && matches!(&s.names_choice, NamesChoice::Filter(f) if f == spec)
+                {
+                    s.names_choice = NamesChoice::Auto;
+                }
+            }
+        });
+        self.sync_filters(cx);
+        cx.notify();
+    }
+
+    /// Puts `new` in the place of the filter `old`, in one undo step. Rows
+    /// that asked for `old` ask for `new`, which starts where it may run.
+    /// When `new` is in the view already, the two become one.
+    pub fn replace_filter(&mut self, old: &FilterSpec, new: FilterSpec, cx: &mut Context<Self>) {
+        if *old == new || !self.filters.contains(old) {
+            return;
+        }
+        self.undoable(|d| {
+            let had_new = d.filters.contains(&new);
+            for f in &mut d.filters {
+                if f == old {
+                    *f = new.clone();
+                }
+            }
+            if had_new {
+                let mut seen = false;
+                d.filters.retain(|f| *f != new || !std::mem::replace(&mut seen, true));
+            }
+            for row in &mut d.rows {
+                if let Some(s) = row.as_signal_mut()
+                    && matches!(&s.names_choice, NamesChoice::Filter(f) if f == old)
+                {
+                    s.names_choice = NamesChoice::Filter(new.clone());
+                }
+            }
+        });
+        self.sync_filters(cx);
+        cx.notify();
+    }
+
+    pub fn filter_state(&self, spec: &FilterSpec) -> Option<&FilterState> {
+        self.filter_entries.get(spec).map(|e| &e.state)
+    }
+
+    /// The blocked filters the user was not asked about yet. They count as
+    /// asked from now on.
+    pub fn filters_to_ask(&mut self) -> Vec<FilterSpec> {
+        let mut out = Vec::new();
+        for spec in self.wanted_filters() {
+            if let Some(FilterEntry {
+                state: FilterState::Blocked { asked },
+                ..
+            }) = self.filter_entries.get_mut(&spec)
+                && !*asked
+            {
+                *asked = true;
+                out.push(spec);
+            }
+        }
+        out
+    }
+
+    /// The filters in use, in order: the view's, then any other a row asks
+    /// for.
+    fn wanted_filters(&self) -> Vec<FilterSpec> {
+        let mut out = self.filters.clone();
+        for s in self.rows.iter().filter_map(Row::as_signal) {
+            if let NamesChoice::Filter(spec) = &s.names_choice
+                && !out.contains(spec)
+            {
+                out.push(spec.clone());
+            }
+        }
+        out
+    }
+
+    /// Starts a filter again, as the user asks or as a file it reads
+    /// changed. One that is not allowed to run stays blocked. A problem it
+    /// runs into is reported even when it is the one reported before.
+    pub fn restart_filter(&mut self, spec: &FilterSpec, cx: &mut Context<Self>) {
+        if let Some(entry) = self.filter_entries.get_mut(spec) {
+            entry.reported = None;
+        }
+        self.start_over(spec, cx);
+    }
+
+    /// Starts a filter again, unless it is not allowed to run.
+    fn start_over(&mut self, spec: &FilterSpec, cx: &mut Context<Self>) {
+        let runs = self
+            .filter_state(spec)
+            .is_some_and(|s| !matches!(s, FilterState::Blocked { .. }));
+        if runs {
+            self.start_filter(spec, cx);
+            cx.notify();
+        }
+    }
+
+    /// Tells the user about a filter's problem, unless it is the one told
+    /// last, as a reload that starts a broken filter over would repeat it.
+    fn report_filter_problem(&mut self, spec: &FilterSpec, message: String, cx: &mut Context<Self>) {
+        if let Some(entry) = self.filter_entries.get_mut(spec) {
+            if entry.reported.as_ref() == Some(&message) {
+                return;
+            }
+            entry.reported = Some(message.clone());
+        }
+        cx.emit(DocumentEvent::FilterProblem { message });
+    }
+
+    /// Starts blocked filters the user allowed to run.
+    pub fn allow_filters(&mut self, specs: &[FilterSpec], cx: &mut Context<Self>) {
+        for spec in specs {
+            if let Some(FilterEntry {
+                state: FilterState::Blocked { .. },
+                ..
+            }) = self.filter_entries.get(spec)
+            {
+                self.start_filter(spec, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Brings `filter_entries` in line with the filters in use: starts the
+    /// filters that are new to it where they may run and blocks the others,
+    /// and stops those that left. Then resolves every row again.
+    fn sync_filters(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.wanted_filters();
+        let new: Vec<FilterSpec> = wanted
+            .iter()
+            .filter(|s| !self.filter_entries.contains_key(*s))
+            .cloned()
+            .collect();
+        let blocked = self.take_in_filters(&new, cx);
+        self.filter_entries.retain(|spec, _| wanted.contains(spec));
+        if blocked {
+            cx.emit(DocumentEvent::FiltersBlocked);
+        }
+        self.resolve_names();
+    }
+
+    /// Gives filters new to `filter_entries` an entry, and starts those
+    /// that may run. Returns whether one waits to be allowed.
+    fn take_in_filters(&mut self, specs: &[FilterSpec], cx: &mut Context<Self>) -> bool {
+        let mut blocked = false;
+        for spec in specs {
+            let state = cx.try_global::<Store>().map(|s| &s.state);
+            let allowed = state.is_some_and(|s| s.allows_filter(spec));
+            // One the user chose not to run before is not asked about again.
+            let denied = state.is_some_and(|s| s.denies_filter(spec));
+            let state = if allowed {
+                FilterState::Starting
+            } else {
+                blocked |= !denied;
+                FilterState::Blocked { asked: denied }
+            };
+            let entry = self.new_filter_entry(spec, state, cx);
+            self.filter_entries.insert(spec.clone(), entry);
+            if allowed {
+                self.start_filter(spec, cx);
+            }
+        }
+        blocked
+    }
+
+    fn new_filter_entry(&self, spec: &FilterSpec, state: FilterState, cx: &mut Context<Self>) -> FilterEntry {
+        FilterEntry {
+            state,
+            generation: 0,
+            _events: None,
+            reported: None,
+            _watchers: Self::watch_filter(spec, cx),
+        }
+    }
+
+    /// Starts the program of a filter in `filter_entries`, in place of any
+    /// that runs.
+    fn start_filter(&mut self, spec: &FilterSpec, cx: &mut Context<Self>) {
+        if !self.filter_entries.contains_key(spec) {
+            return;
+        }
+        let (start, events) = self.spawn_filter(spec, cx);
+        let Some(entry) = self.filter_entries.get_mut(spec) else {
+            return;
+        };
+        if let FilterState::Running(old) = &entry.state {
+            old.stop();
+        }
+        entry.state = FilterState::Starting;
+        entry._events = None;
+        entry.generation += 1;
+        let generation = entry.generation;
+        let spec = spec.clone();
+        cx.spawn(async move |this, cx| {
+            let started = start.await;
+            this.update(cx, |d, cx| {
+                let current = d.filter_entries.get(&spec).is_some_and(|e| e.generation == generation);
+                match started {
+                    Ok(filter) if current => d.install_filter(&spec, filter, events, generation, cx),
+                    Ok(filter) => filter.stop(),
+                    Err(e) if current => {
+                        let message = format!("{e:#}");
+                        d.report_filter_problem(&spec, format!("Value filter {}: {message}", spec.name()), cx);
+                        if let Some(entry) = d.filter_entries.get_mut(&spec) {
+                            entry.state = FilterState::Failed(message);
+                        }
+                    }
+                    Err(_) => {}
+                }
+                d.resolve_names();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        self.resolve_names();
+    }
+
+    /// Starts a filter's program off the UI thread. The receiver gets the
+    /// filter's events. Tests get a filter that runs nothing.
+    fn spawn_filter(
+        &self,
+        spec: &FilterSpec,
+        cx: &mut Context<Self>,
+    ) -> (Task<Result<Filter>>, UnboundedReceiver<FilterEvent>) {
+        let (tx, rx) = unbounded();
+        if cfg!(test) {
+            let filter = Filter::inert(spec, move |event| {
+                let _ = tx.unbounded_send(event);
+            });
+            return (Task::ready(Ok(filter)), rx);
+        }
+        // Filters find files next to the waveform through it, as a
+        // simulation run leaves its outputs together.
+        let options = StartOptions {
+            waveform: Some(self.path.clone()),
+            ..Default::default()
+        };
+        let spec = spec.clone();
+        let task = cx.background_spawn(async move {
+            Filter::start(&spec, &options, move |event| {
+                let _ = tx.unbounded_send(event);
+            })
+        });
+        (task, rx)
+    }
+
+    /// Puts a started filter in its entry, unless the entry moved on to a
+    /// newer start, and listens to its events.
+    fn install_filter(
+        &mut self,
+        spec: &FilterSpec,
+        filter: Filter,
+        mut events: UnboundedReceiver<FilterEvent>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.filter_entries.get_mut(spec).filter(|e| e.generation == generation) else {
+            filter.stop();
+            return;
+        };
+        let filter = Arc::new(filter);
+        entry.state = FilterState::Running(filter.clone());
+        let weak = Arc::downgrade(&filter);
+        let spec = spec.clone();
+        entry._events = Some(cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while let Some(first) = events.next().await {
+                // A burst of answers is one repaint.
+                let mut stopped = first == FilterEvent::Stopped;
+                while let Ok(event) = events.try_recv() {
+                    stopped |= event == FilterEvent::Stopped;
+                }
+                let reported = this.update(cx, |d, cx| {
+                    if stopped {
+                        let problem = weak
+                            .upgrade()
+                            .and_then(|f| Some(format!("Value filter {} {}", f.name(), f.error()?)));
+                        if let Some(problem) = problem {
+                            d.report_filter_problem(&spec, problem, cx);
+                        }
+                        // Rows on automatic pass it over from now on, to the
+                        // next map or filter.
+                        d.resolve_names();
+                    }
+                    cx.notify();
+                });
+                if reported.is_err() {
+                    break;
+                }
+            }
+        }));
+        self.resolve_names();
+    }
+
+    /// Watches the files of a filter and starts it again when one changes,
+    /// so an edited filter script takes effect.
+    fn watch_filter(spec: &FilterSpec, cx: &mut Context<Self>) -> Vec<(FileWatcher, Task<()>)> {
+        // See `watch_map`.
+        if cfg!(test) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for file in spec.files() {
+            let (watcher, mut rx) = match FileWatcher::new(&file) {
+                Ok(w) => w,
+                Err(e) => {
+                    log::warn!("not watching {}: {e:#}", file.display());
+                    continue;
+                }
+            };
+            let spec = spec.clone();
+            let task = cx.spawn(async move |this, cx| {
+                use futures::StreamExt as _;
+                while rx.next().await.is_some() {
+                    let restarted = this.update(cx, |d, cx| d.restart_filter(&spec, cx));
+                    if restarted.is_err() {
+                        break;
+                    }
+                }
+            });
+            out.push((watcher, task));
+        }
+        out
     }
 }
 
@@ -1698,12 +2220,19 @@ impl Document {
     // Undo ---------------------------------------------------------------
 
     fn snapshot(&self) -> Snapshot {
+        // Names follow from the rest when a step comes back. Holding them
+        // would keep stopped filters and old maps around.
+        let mut rows = self.rows.clone();
+        for s in rows.iter_mut().filter_map(Row::as_signal_mut) {
+            s.names = ResolvedNames::default();
+        }
         Snapshot {
-            rows: self.rows.clone(),
+            rows,
             markers: self.markers.clone(),
             baseline: self.baseline,
             next_color: self.next_color,
             maps: self.maps.clone(),
+            filters: self.filters.clone(),
             wave_gen: self.wave_gen,
         }
     }
@@ -1777,7 +2306,9 @@ impl Document {
         self.baseline = s.baseline;
         self.next_color = s.next_color;
         self.maps = s.maps;
+        self.filters = s.filters;
         self.sync_maps(cx);
+        self.sync_filters(cx);
         // Nothing selected may hide in a folded group. Inner groups go
         // first, so a selection lifts to the outermost one.
         for ix in (0..self.rows.len()).rev() {
@@ -1811,7 +2342,7 @@ impl Document {
                 if let Some(new) = row.as_signal_mut() {
                     new.height = s.height;
                     new.analog = s.analog;
-                    new.map_choice = s.map_choice.clone();
+                    new.names_choice = s.names_choice.clone();
                 }
                 row.id = r.id;
                 row.depth = r.depth;
@@ -1832,7 +2363,7 @@ fn span_of(wave: &Waveform) -> Span {
 #[cfg(test)]
 mod tests {
     // Not `super::*` together with a gpui glob: that would shadow `#[test]`.
-    use super::{Document, DocumentEvent, MapChoice, SelectMode, Slot};
+    use super::{Document, DocumentEvent, FilterState, NamesChoice, SelectMode, Slot};
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use std::cell::Cell;
     use std::path::Path;
@@ -2327,7 +2858,9 @@ mod tests {
 
     /// The name a row's value map gives `value`, if it has a map.
     fn mapped(d: &Document, ix: usize, value: u128) -> Option<String> {
-        let map = d.rows[ix].as_signal()?.value_map.0.clone()?;
+        let Some(weft_core::ValueNames::Map(map)) = d.rows[ix].as_signal()?.names.0.clone() else {
+            return None;
+        };
         Some(map.get(value).map_or("?".into(), |l| l.text.to_string()))
     }
 
@@ -2398,8 +2931,8 @@ mod tests {
             // unselected row reach only that row.
             d.select_row(0, SelectMode::Replace);
             let (count, bus) = (d.rows[1].id, d.rows[2].id);
-            d.set_map_choice(count, MapChoice::Off);
-            d.set_map_choice(bus, MapChoice::File(path.clone()));
+            d.set_names_choice(count, NamesChoice::Off);
+            d.set_names_choice(bus, NamesChoice::File(path.clone()));
             assert_eq!(mapped(d, 1, 1), None);
             assert_eq!(mapped(d, 2, 1).as_deref(), Some("UNO"));
             let view = d.to_view_file();
@@ -2422,9 +2955,9 @@ mod tests {
                 .unwrap()
                 .as_signal()
                 .unwrap()
-                .map_choice
+                .names_choice
                 .clone();
-            assert_eq!(choice, MapChoice::Auto);
+            assert_eq!(choice, NamesChoice::Auto);
         });
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2495,5 +3028,395 @@ mod tests {
         drop(task);
         doc.update(cx, |d, _| assert_eq!(d.maps.len(), 1));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The name of the filter a row's names come from, if a filter runs for it.
+    fn filtered(d: &Document, ix: usize) -> Option<String> {
+        match d.rows[ix].as_signal()?.names.0.as_ref()? {
+            weft_core::ValueNames::Filter(f) => Some(f.name().to_string()),
+            weft_core::ValueNames::Map(_) => None,
+        }
+    }
+
+    fn filter_spec() -> weft_core::FilterSpec {
+        let mut spec = weft_core::FilterSpec::new(if cfg!(windows) { "C:/tools/rv.exe" } else { "/tools/rv" });
+        spec.args = vec!["--xlen".into(), "32".into()];
+        spec
+    }
+
+    /// Counts the times the document says filters wait to be allowed.
+    fn count_blocked(doc: &Entity<Document>, cx: &mut TestAppContext) -> Rc<Cell<usize>> {
+        let blocked = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let blocked = blocked.clone();
+            cx.subscribe(doc, move |_, event, _| {
+                if matches!(event, DocumentEvent::FiltersBlocked) {
+                    blocked.set(blocked.get() + 1);
+                }
+            })
+            .detach();
+        });
+        blocked
+    }
+
+    #[gpui_kit::test]
+    fn filters_from_a_view_run_once_allowed(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
+        let (doc, vars) = open(cx);
+        let blocked = count_blocked(&doc, cx);
+        let spec = filter_spec();
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[1..2], None, cx);
+            let mut view = d.to_view_file();
+            view.signals[0].filter = Some(spec.clone());
+            d.apply_view(&view, cx);
+            // The row names the filter, which comes into the view with it.
+            assert_eq!(d.filters, std::slice::from_ref(&spec));
+            assert!(matches!(
+                d.filter_state(&spec),
+                Some(FilterState::Blocked { asked: false })
+            ));
+            assert_eq!(filtered(d, 0), None);
+            let error = d.names_error(d.rows[0].as_signal().unwrap()).unwrap();
+            assert!(error.contains("not allowed"), "{error}");
+            // Each blocked filter is asked about once.
+            assert_eq!(d.filters_to_ask(), std::slice::from_ref(&spec));
+            assert!(d.filters_to_ask().is_empty());
+        });
+        assert_eq!(blocked.get(), 1);
+
+        cx.update(|cx| crate::settings::Store::allow_filter(cx, &spec));
+        doc.update(cx, |d, cx| d.allow_filters(std::slice::from_ref(&spec), cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            assert!(matches!(d.filter_state(&spec), Some(FilterState::Running(_))));
+            assert_eq!(filtered(d, 0).as_deref(), Some("rv"));
+            assert_eq!(d.names_error(d.rows[0].as_signal().unwrap()), None);
+
+            // Saved, the view lists the filter and the row names it.
+            let view = d.to_view_file();
+            assert_eq!(view.filters, std::slice::from_ref(&spec));
+            assert_eq!(view.signals[0].filter.as_ref(), Some(&spec));
+
+            // Allowed now, a view with it starts it without asking.
+            d.apply_view(&view, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(blocked.get(), 1);
+        doc.update(cx, |d, _| assert_eq!(filtered(d, 0).as_deref(), Some("rv")));
+    }
+
+    #[gpui_kit::test]
+    fn reloads_start_filters_over_and_denied_ones_stay_quiet(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
+        let (doc, vars) = open(cx);
+        let spec = filter_spec();
+        let mut denied = filter_spec();
+        denied.args.push("--other".into());
+        cx.update(|cx| {
+            crate::settings::Store::allow_filter(cx, &spec);
+            crate::settings::Store::deny_filter(cx, &denied);
+        });
+        let blocked = count_blocked(&doc, cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[1..3], None, cx);
+            let mut view = d.to_view_file();
+            view.signals[0].filter = Some(spec.clone());
+            view.signals[1].filter = Some(denied.clone());
+            d.apply_view(&view, cx);
+            // The user said no to this one before, so it is not asked about.
+            assert!(matches!(
+                d.filter_state(&denied),
+                Some(FilterState::Blocked { asked: true })
+            ));
+            assert!(d.filters_to_ask().is_empty());
+        });
+        assert_eq!(blocked.get(), 0);
+        cx.run_until_parked();
+        let running = |d: &Document| match d.filter_state(&spec) {
+            Some(FilterState::Running(f)) => f.clone(),
+            _ => panic!("the allowed filter does not run"),
+        };
+        let before = doc.update(cx, |d, _| running(d));
+        doc.update(cx, |d, cx| d.replace_wave(load(), cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert!(!Arc::ptr_eq(&before, &running(d)), "a reload starts it over");
+            assert!(matches!(d.filter_state(&denied), Some(FilterState::Blocked { .. })));
+            assert_eq!(filtered(d, 0).as_deref(), Some("rv"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_edited_filter_takes_over_its_rows_in_one_step(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
+        let (doc, vars) = open(cx);
+        let old = filter_spec();
+        let mut new = filter_spec();
+        new.args = vec!["--xlen".into(), "64".into()];
+        new.name = Some("rv64".into());
+        cx.update(|cx| {
+            crate::settings::Store::allow_filter(cx, &old);
+            crate::settings::Store::allow_filter(cx, &new);
+        });
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[1..3], None, cx);
+            let mut view = d.to_view_file();
+            view.signals[0].filter = Some(old.clone());
+            view.signals[1].filter = Some(old.clone());
+            d.apply_view(&view, cx);
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            assert_eq!(filtered(d, 1).as_deref(), Some("rv"));
+            d.replace_filter(&old, new.clone(), cx);
+            assert_eq!(d.filters, std::slice::from_ref(&new));
+            assert_eq!(d.filter_state(&old).map(|_| ()), None, "the old one stops");
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            assert_eq!(filtered(d, 0).as_deref(), Some("rv64"));
+            assert_eq!(filtered(d, 1).as_deref(), Some("rv64"));
+
+            // One undo brings the old one back, rows and all.
+            assert!(d.undo(cx));
+            assert_eq!(d.filters, std::slice::from_ref(&old));
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            assert_eq!(filtered(d, 0).as_deref(), Some("rv"));
+
+            // Edited into one the view has already, the two become one.
+            let mut view = d.to_view_file();
+            view.signals[1].filter = Some(new.clone());
+            d.apply_view(&view, cx);
+            d.replace_filter(&old, new.clone(), cx);
+            assert_eq!(d.filters, std::slice::from_ref(&new));
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert_eq!(filtered(d, 0).as_deref(), Some("rv64"));
+            assert_eq!(filtered(d, 1).as_deref(), Some("rv64"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn loading_a_filter_is_one_step_and_unloading_frees_its_rows(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        let spec = filter_spec();
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[1..3], None, cx);
+            // A choice reaches the whole selection, so only the first row.
+            d.select_row(0, SelectMode::Replace);
+        });
+        let choice = NamesChoice::Filter(spec.clone());
+        let task = doc.update(cx, |d, cx| {
+            let id = d.rows[0].id;
+            d.load_filter(
+                spec.clone(),
+                move |d, _| {
+                    d.set_names_choice(id, choice);
+                    true
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        futures::executor::block_on(task).unwrap();
+        doc.update(cx, |d, cx| {
+            // Loaded by hand, it runs without a store that allows it.
+            assert_eq!(filtered(d, 0).as_deref(), Some("rv"));
+            assert_eq!(filtered(d, 1), None, "only the row that asked for it");
+
+            assert!(d.undo(cx));
+            assert!(d.filters.is_empty());
+            assert_eq!(filtered(d, 0), None);
+            assert_eq!(d.filter_state(&spec).map(|_| ()), None, "out of the view, it stops");
+        });
+        // Back with a redo, it needs allowing like one from a view, as
+        // nothing remembers it here.
+        let blocked = count_blocked(&doc, cx);
+        doc.update(cx, |d, cx| {
+            assert!(d.redo(cx));
+            assert!(matches!(d.filter_state(&spec), Some(FilterState::Blocked { .. })));
+        });
+        assert_eq!(blocked.get(), 1);
+        doc.update(cx, |d, cx| d.allow_filters(std::slice::from_ref(&spec), cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            assert_eq!(filtered(d, 0).as_deref(), Some("rv"));
+            let id = d.rows[0].id;
+            d.unload_filter(&spec, cx);
+            assert!(d.filters.is_empty());
+            let choice = d
+                .rows
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .as_signal()
+                .unwrap()
+                .names_choice
+                .clone();
+            assert_eq!(choice, NamesChoice::Auto);
+        });
+
+        // A load whose follow up refuses leaves no filter and no step.
+        let task = doc.update(cx, |d, cx| d.load_filter(spec.clone(), |_, _| false, cx));
+        cx.run_until_parked();
+        futures::executor::block_on(task).unwrap();
+        doc.update(cx, |d, cx| {
+            assert!(d.filters.is_empty());
+            assert!(d.filter_state(&spec).is_none());
+            assert!(d.undo(cx), "the unload is the step before");
+            assert_eq!(d.filters, std::slice::from_ref(&spec));
+        });
+    }
+
+    /// The filter of `filter_spec` for the signals `globs`.
+    fn filter_for(globs: &[&str]) -> weft_core::FilterSpec {
+        let mut spec = filter_spec();
+        spec.signals = globs.iter().map(|g| g.to_string()).collect();
+        spec
+    }
+
+    #[gpui_kit::test]
+    fn buses_on_automatic_take_the_running_filter_for_them(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-auto", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("count.txt");
+        std::fs::write(&map, "# signals: top.count\n1 ONE\n").unwrap();
+        let map = dunce::canonicalize(map).unwrap();
+        let (doc, vars) = open(cx);
+        let spec = filter_for(&["top.c*", "top.clk"]);
+        doc.update(cx, |d, cx| d.add_vars(&vars[..3], None, cx));
+        let task = doc.update(cx, |d, cx| d.load_filter(spec.clone(), |_, _| true, cx));
+        cx.run_until_parked();
+        futures::executor::block_on(task).unwrap();
+        doc.update(cx, |d, cx| {
+            assert_eq!(filtered(d, 1).as_deref(), Some("rv"), "count is among its signals");
+            assert_eq!(filtered(d, 0), None, "a single bit has no value names");
+            assert_eq!(filtered(d, 2), None, "bus is not among its signals");
+
+            // A stopped filter names nothing, and the row says nothing
+            // either, as it did not ask for this filter.
+            let Some(FilterState::Running(f)) = d.filter_state(&spec) else {
+                panic!("not running");
+            };
+            f.stop();
+            d.filter_entries.get_mut(&spec).unwrap().state = FilterState::Failed("gone".into());
+            d.resolve_names();
+            assert_eq!(filtered(d, 1), None);
+            assert_eq!(d.names_error(d.rows[1].as_signal().unwrap()), None);
+            d.restart_filter(&spec, cx);
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, _| assert_eq!(filtered(d, 1).as_deref(), Some("rv")));
+
+        // A map of the view comes before a filter of the view.
+        let task = doc.update(cx, |d, cx| d.load_map(map.clone(), |_, _, _| true, cx));
+        cx.run_until_parked();
+        futures::executor::block_on(task).unwrap();
+        doc.update(cx, |d, cx| {
+            assert_eq!(mapped(d, 1, 1).as_deref(), Some("ONE"));
+            assert_eq!(filtered(d, 1), None);
+
+            // A row's own choice comes before both.
+            let count = d.rows[1].id;
+            d.choose_names(count, NamesChoice::Filter(spec.clone()), cx);
+            assert_eq!(filtered(d, 1).as_deref(), Some("rv"));
+            assert!(d.undo(cx));
+            assert_eq!(mapped(d, 1, 1).as_deref(), Some("ONE"));
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn rows_a_filter_adds_while_it_loads_start_no_second_one(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        let spec = filter_for(&["top.count"]);
+        let task = doc.update(cx, |d, cx| {
+            let count = vars[1];
+            d.load_filter(
+                spec.clone(),
+                move |d, cx| {
+                    d.add_vars(&[count], None, cx);
+                    true
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        futures::executor::block_on(task).unwrap();
+        doc.update(cx, |d, _| {
+            assert_eq!(filtered(d, 0).as_deref(), Some("rv"));
+            assert_eq!(d.filter_entries[&spec].generation, 0, "started once");
+        });
+    }
+
+    /// Counts the problems the document reports with its filters.
+    fn count_filter_problems(doc: &Entity<Document>, cx: &mut TestAppContext) -> Rc<Cell<usize>> {
+        let problems = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let problems = problems.clone();
+            cx.subscribe(doc, move |_, event, _| {
+                if matches!(event, DocumentEvent::FilterProblem { .. }) {
+                    problems.set(problems.get() + 1);
+                }
+            })
+            .detach();
+        });
+        problems
+    }
+
+    fn running(
+        doc: &Entity<Document>,
+        spec: &weft_core::FilterSpec,
+        cx: &mut TestAppContext,
+    ) -> Arc<weft_core::Filter> {
+        doc.update(cx, |d, _| match d.filter_state(spec) {
+            Some(FilterState::Running(f)) => f.clone(),
+            other => panic!("not running: {other:?}"),
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_stopped_filter_hands_its_buses_on_and_says_so_once(cx: &mut TestAppContext) {
+        let spec = filter_for(&["top.bus"]);
+        let mut next = filter_for(&["top.bus"]);
+        next.name = Some("next".into());
+        let (doc, vars) = open(cx);
+        let problems = count_filter_problems(&doc, cx);
+        doc.update(cx, |d, cx| d.add_vars(&vars[..3], None, cx));
+        for f in [&spec, &next] {
+            let task = doc.update(cx, |d, cx| d.load_filter(f.clone(), |_, _| true, cx));
+            cx.run_until_parked();
+            futures::executor::block_on(task).unwrap();
+        }
+        doc.update(cx, |d, _| {
+            assert_eq!(filtered(d, 2).as_deref(), Some("rv"), "the first filter comes first")
+        });
+
+        // It stops on its own, and the bus goes on to the next filter.
+        running(&doc, &spec, cx).fail("crashed");
+        cx.run_until_parked();
+        assert_eq!(problems.get(), 1);
+        doc.update(cx, |d, cx| {
+            assert_eq!(filtered(d, 2).as_deref(), Some("next"));
+            // A reload starts it over.
+            d.replace_wave(load(), cx);
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, _| assert_eq!(filtered(d, 2).as_deref(), Some("rv")));
+        // The same problem again goes unsaid, after a reload.
+        running(&doc, &spec, cx).fail("crashed");
+        cx.run_until_parked();
+        assert_eq!(problems.get(), 1);
+        doc.update(cx, |d, _| assert_eq!(filtered(d, 2).as_deref(), Some("next")));
+        // Another one, or one after a restart the user asked for, is said.
+        doc.update(cx, |d, cx| d.restart_filter(&spec, cx));
+        cx.run_until_parked();
+        running(&doc, &spec, cx).fail("crashed");
+        cx.run_until_parked();
+        assert_eq!(problems.get(), 2);
     }
 }

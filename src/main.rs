@@ -18,6 +18,7 @@ mod menus;
 mod outline;
 mod preferences;
 mod settings;
+mod shell_path;
 mod theme;
 mod ui;
 mod watch;
@@ -47,6 +48,7 @@ fn main() {
     console::release();
     #[cfg(target_os = "linux")]
     appimage::integrate();
+    shell_path::read();
     let store = Store::load();
     // Before anything opens, so no load of ours is between copy and parse.
     // Only a Weft that was killed during a load leaves anything here.

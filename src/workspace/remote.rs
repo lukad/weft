@@ -12,12 +12,13 @@ use weft_core::control::{self, Command, Match, Reply};
 use weft_core::mapping::Warning;
 use weft_core::model::Hierarchy;
 use weft_core::view_file::{self, ViewFile};
-use weft_core::{Time, VarId, Waveform};
+use weft_core::{FilterSpec, Time, VarId, Waveform};
 
 use super::{Workspace, group_thousands};
 use crate::control::ControlRequest;
 use crate::control::server::lock;
-use crate::document::{Document, MapChoice, OutlineItem, Row, map_name};
+use crate::document::{Document, NamesChoice, OutlineItem, Row, map_name};
+use crate::settings::Store;
 use crate::ui::hierarchy::{LARGE_IMPORT, scope_outline};
 
 impl Workspace {
@@ -81,21 +82,39 @@ impl Workspace {
                 recursive,
                 all,
                 map,
+                filter,
             } => {
-                let (paths, recursive, all, map) = (paths.clone(), *recursive, *all, map.clone());
-                add(doc, paths, recursive, all, map, request, cx);
+                let names = match (map, filter) {
+                    (None, None) => None,
+                    (Some(map), None) => Some(Names::Map(map.clone())),
+                    (None, Some(filter)) => Some(Names::Filter(filter.clone())),
+                    (Some(_), Some(_)) => {
+                        request.answer(Reply::error("add takes a value map or a filter, not both"));
+                        return;
+                    }
+                };
+                let (paths, recursive, all) = (paths.clone(), *recursive, *all);
+                add(doc, paths, recursive, all, names, request, cx);
             }
             Command::Map { path, rows } => {
                 let (path, rows) = (path.clone(), rows.clone());
                 load_map(doc, path, rows, request, cx);
             }
+            Command::Filter { filter, rows } => {
+                let (filter, rows) = (filter.clone(), rows.clone());
+                load_filter(doc, filter, rows, request, cx);
+            }
             Command::Reload => {
                 self.reload(window, cx);
                 self.load_waiters.push(request);
             }
+            Command::View { path } => {
+                let path = path.clone();
+                apply_view(doc, path, request, cx);
+            }
             command => {
                 let reply = doc.update(cx, |d, cx| {
-                    let reply = apply(d, command, cx);
+                    let reply = apply(d, command);
                     cx.notify();
                     reply
                 });
@@ -146,7 +165,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The commands that finish right away.
-fn apply(d: &mut Document, command: &Command, cx: &mut Context<Document>) -> Result<Reply, String> {
+fn apply(d: &mut Document, command: &Command) -> Result<Reply, String> {
     let mut warnings = Vec::new();
     match command {
         Command::Goto { time } => {
@@ -180,12 +199,13 @@ fn apply(d: &mut Document, command: &Command, cx: &mut Context<Document>) -> Res
             d.place_marker(t, name.clone().map(Into::into));
         }
         Command::Remove { paths } => return Ok(remove(d, paths)),
-        Command::View { path } => {
-            let view = ViewFile::load(path).map_err(|e| format!("{e:#}"))?;
-            d.apply_view(&view, cx);
-            d.view_path = Some(path.clone());
-        }
-        Command::Hello | Command::Open { .. } | Command::Add { .. } | Command::Map { .. } | Command::Reload => {
+        Command::Hello
+        | Command::Open { .. }
+        | Command::Add { .. }
+        | Command::Map { .. }
+        | Command::Filter { .. }
+        | Command::View { .. }
+        | Command::Reload => {
             return Err("this command is handled elsewhere".into());
         }
     }
@@ -237,15 +257,22 @@ fn remove(d: &mut Document, paths: &[String]) -> Reply {
     }
 }
 
+/// Where `add` points the rows it adds for value names.
+enum Names {
+    Map(PathBuf),
+    Filter(FilterSpec),
+}
+
 /// Matches the patterns off the UI thread, then adds what they found. With
-/// a map, the map is loaded and the rows use it, in one undo step. When the
-/// add fails, the map stays out.
+/// a map or filter, it is loaded and the rows use it, in one undo step.
+/// When the add fails, the map or filter stays out. A filter asked for here
+/// counts as allowed to run.
 fn add(
     doc: Entity<Document>,
     paths: Vec<String>,
     recursive: bool,
     all: bool,
-    map: Option<PathBuf>,
+    names: Option<Names>,
     request: ControlRequest,
     cx: &mut App,
 ) {
@@ -257,7 +284,7 @@ fn add(
             cx.background_spawn(async move { find(&wave.hierarchy, &paths, recursive) })
                 .await
         };
-        let Some(map) = map else {
+        let Some(names) = names else {
             let reply = doc
                 .update(cx, |d, cx| {
                     let reply = insert(d, &wave, found, all, cx);
@@ -268,10 +295,9 @@ fn add(
             request.answer(reply);
             return;
         };
-        let name = map_name(&map);
         let reply = Rc::new(RefCell::new(Reply::ok()));
         let out = reply.clone();
-        let then = move |d: &mut Document, map: &Path, cx: &mut Context<Document>| {
+        let then = move |d: &mut Document, choice: NamesChoice, cx: &mut Context<Document>| {
             let vars: HashSet<VarId> = found
                 .items
                 .iter()
@@ -283,26 +309,45 @@ fn add(
             let reply = insert(d, &wave, found, all, cx);
             let ok = reply.ok;
             if ok {
-                // Rows that were shown already take the map too.
+                // Rows that were shown already take the names too.
                 for row in &mut d.rows {
                     if let Some(s) = row.as_signal_mut()
                         && s.var.is_some_and(|v| vars.contains(&v))
                     {
-                        s.map_choice = MapChoice::File(map.to_path_buf());
+                        s.names_choice = choice.clone();
                     }
                 }
             }
             *out.borrow_mut() = reply;
             ok
         };
-        let Ok(task) = doc.update(cx, |d, cx| d.load_map(map, then, cx)) else {
-            request.answer(Reply::error("the file was closed"));
-            return;
+        let answer = match names {
+            Names::Map(map) => {
+                let name = map_name(&map);
+                let then = move |d: &mut Document, map: &Path, cx: &mut Context<Document>| {
+                    then(d, NamesChoice::File(map.to_path_buf()), cx)
+                };
+                let Ok(task) = doc.update(cx, |d, cx| d.load_map(map, then, cx)) else {
+                    request.answer(Reply::error("the file was closed"));
+                    return;
+                };
+                task.await
+                    .map(|warnings| with_map_warnings(reply.take(), &name, &warnings))
+            }
+            Names::Filter(spec) => {
+                let task = cx.update(|cx| {
+                    Store::allow_filter(cx, &spec);
+                    let choice = NamesChoice::Filter(spec.clone());
+                    doc.update(cx, |d, cx| d.load_filter(spec, move |d, cx| then(d, choice, cx), cx))
+                });
+                let Ok(task) = task else {
+                    request.answer(Reply::error("the file was closed"));
+                    return;
+                };
+                task.await.map(|()| reply.take())
+            }
         };
-        request.answer(match task.await {
-            Ok(warnings) => with_map_warnings(reply.take(), &name, &warnings),
-            Err(e) => Reply::error(format!("{e:#}")),
-        });
+        request.answer(answer.unwrap_or_else(|e| Reply::error(format!("{e:#}"))));
     })
     .detach();
 }
@@ -314,13 +359,59 @@ fn load_map(doc: Entity<Document>, path: PathBuf, rows: Vec<String>, request: Co
     let reply = Rc::new(RefCell::new(Reply::ok()));
     let out = reply.clone();
     let then = move |d: &mut Document, map: &Path, _: &mut Context<Document>| {
-        *out.borrow_mut() = point_rows(d, &rows, map);
+        *out.borrow_mut() = point_rows(d, &rows, NamesChoice::File(map.to_path_buf()));
         true
     };
     let task = doc.update(cx, |d, cx| d.load_map(path, then, cx));
     cx.spawn(async move |_| {
         request.answer(match task.await {
             Ok(warnings) => with_map_warnings(reply.take(), &name, &warnings),
+            Err(e) => Reply::error(format!("{e:#}")),
+        });
+    })
+    .detach();
+}
+
+/// Applies a view file to the open waveform. It is read off the UI thread,
+/// as its programs are looked up on the PATH, which may wait for the shell's.
+fn apply_view(doc: Entity<Document>, path: PathBuf, request: ControlRequest, cx: &mut App) {
+    let read = {
+        let path = path.clone();
+        cx.background_spawn(async move { ViewFile::load(&path) })
+    };
+    let doc = doc.downgrade();
+    cx.spawn(async move |cx| {
+        let reply = match read.await {
+            Ok(view) => doc
+                .update(cx, |d, cx| {
+                    d.apply_view(&view, cx);
+                    d.view_path = Some(path);
+                    cx.notify();
+                    Reply::ok()
+                })
+                .unwrap_or_else(|_| Reply::error("the file was closed")),
+            Err(e) => Reply::error(format!("{e:#}")),
+        };
+        request.answer(reply);
+    })
+    .detach();
+}
+
+/// Starts a value filter, points the rows matching `rows` at it, and
+/// answers once it runs. A filter asked for here counts as allowed to run.
+fn load_filter(doc: Entity<Document>, spec: FilterSpec, rows: Vec<String>, request: ControlRequest, cx: &mut App) {
+    Store::allow_filter(cx, &spec);
+    let reply = Rc::new(RefCell::new(Reply::ok()));
+    let out = reply.clone();
+    let choice = NamesChoice::Filter(spec.clone());
+    let then = move |d: &mut Document, _: &mut Context<Document>| {
+        *out.borrow_mut() = point_rows(d, &rows, choice);
+        true
+    };
+    let task = doc.update(cx, |d, cx| d.load_filter(spec, then, cx));
+    cx.spawn(async move |_| {
+        request.answer(match task.await {
+            Ok(()) => reply.take(),
             Err(e) => Reply::error(format!("{e:#}")),
         });
     })
@@ -336,8 +427,8 @@ fn with_map_warnings(mut reply: Reply, name: &str, warnings: &[Warning]) -> Repl
     reply
 }
 
-/// Sets the signal rows matching `patterns` to use `map`.
-fn point_rows(d: &mut Document, patterns: &[String], map: &Path) -> Reply {
+/// Sets where the signal rows matching `patterns` get value names.
+fn point_rows(d: &mut Document, patterns: &[String], choice: NamesChoice) -> Reply {
     if patterns.is_empty() {
         return Reply::ok();
     }
@@ -355,7 +446,7 @@ fn point_rows(d: &mut Document, patterns: &[String], map: &Path) -> Reply {
             }
         }
         if hit {
-            s.map_choice = MapChoice::File(map.to_path_buf());
+            s.names_choice = choice.clone();
             count += 1;
         }
     }

@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 use weft_core::analog::{self, Analog, Envelope, Interpolation, Scale, to_f64};
-use weft_core::format::{format_value, mapped_label};
+use weft_core::format::{format_value, value_label};
 use weft_core::model::{Encoding, EnumMap, Time};
 use weft_core::query::{Segment, change_at_from, change_at_near, segments};
 use weft_core::timefmt::TimeFormat;
 use weft_core::value::{Logic, Unknown, format_real};
-use weft_core::{Format, FormatContext, SignalData, Span, ValueMap, Viewport};
+use weft_core::{Format, FormatContext, SignalData, Span, ValueNames, Viewport};
 
 use crate::document::Marker;
 use crate::theme::WaveColors;
@@ -32,7 +32,7 @@ pub struct RowPaint {
     pub encoding: Encoding,
     pub format: Format,
     pub enum_map: Option<Arc<EnumMap>>,
-    pub value_map: Option<Arc<ValueMap>>,
+    pub names: Option<ValueNames>,
     pub color: Hsla,
     pub selected: bool,
     /// Set for a group header.
@@ -729,7 +729,7 @@ fn paint_bus<'a>(
     let text_h = text_size.as_f32() * 1.25;
     let ctx = FormatContext {
         enum_map: row.enum_map.as_deref(),
-        value_map: row.value_map.as_deref(),
+        names: row.names.as_ref(),
         time: Some(c.f.time_format),
     };
     for seg in segs {
@@ -762,7 +762,7 @@ fn paint_bus<'a>(
                         colors.x
                     }
                     None => {
-                        match mapped_label(&value, &row.format, &ctx).and_then(|l| l.color) {
+                        match value_label(&value, &row.format, &ctx).and_then(|l| l.color) {
                             Some(mc) => {
                                 let tint = colors.map_color(mc);
                                 match tinted.iter_mut().find(|(t, _)| *t == tint) {
@@ -937,7 +937,7 @@ fn paint_analog(
     let column_dt = c.f.viewport.ticks_per_px;
     let ctx = FormatContext {
         enum_map: row.enum_map.as_deref(),
-        value_map: row.value_map.as_deref(),
+        names: row.names.as_ref(),
         time: Some(c.f.time_format),
     };
     // An x label is centered on its band. A z is a line through the

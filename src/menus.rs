@@ -63,6 +63,7 @@ fn menus(cx: &App) -> Vec<Menu> {
         MenuItem::action("Save View As...", SaveViewAs),
         MenuItem::separator(),
         MenuItem::action("Load Value Map...", LoadValueMap),
+        MenuItem::action("Load Value Filter...", LoadValueFilter),
         MenuItem::separator(),
         MenuItem::action("Close File", CloseFile),
     ];

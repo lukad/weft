@@ -4,6 +4,7 @@
 
 pub mod analog;
 pub mod control;
+pub mod filter;
 pub mod format;
 pub mod formats;
 pub mod mapping;
@@ -17,7 +18,8 @@ pub mod view_file;
 pub mod viewport;
 
 pub use analog::{Analog, Envelope, Interpolation, Scale};
-pub use format::{Format, FormatContext, Gray};
+pub use filter::{Filter, FilterRadix, FilterSpec};
+pub use format::{Format, FormatContext, Gray, ValueNames};
 pub use mapping::{Label, MapColor, ValueMap};
 pub use model::{Encoding, Hierarchy, ScopeId, SignalId, Time, Timescale, Var, VarId};
 pub use source::{OpenOptions, Progress, SignalData, Waveform};

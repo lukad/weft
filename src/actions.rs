@@ -13,6 +13,7 @@ actions!(
         SaveView,
         SaveViewAs,
         LoadValueMap,
+        LoadValueFilter,
         CloseFile,
         OpenPreferences,
         ToggleTheme,

@@ -8,14 +8,16 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::analog::Analog;
+use crate::filter::{FilterSpec, absolute_path, find_program, is_bare, is_marked_relative, map_arg_path};
 use crate::format::{Format, Gray};
 use crate::model::Time;
 use crate::value::Radix;
 use crate::viewport::Viewport;
 
 pub const EXTENSION: &str = "weft";
-/// 2 added groups, row heights and analog rows. 3 added value maps.
-pub const VERSION: u32 = 3;
+/// 2 added groups, row heights and analog rows. 3 added value maps. 4 added
+/// value filters.
+pub const VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewFile {
@@ -33,6 +35,10 @@ pub struct ViewFile {
     /// view file when saved next to it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub maps: Vec<PathBuf>,
+    /// Value filters loaded into the view, in load order. A program near the
+    /// view file is stored relative to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<FilterSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signals: Vec<SignalEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -76,11 +82,15 @@ pub struct SignalEntry {
     /// How the signal is drawn as a trace, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analog: Option<Analog>,
-    /// The value map file the row asked for. Without one, the row uses the
-    /// first map in `ViewFile::maps` whose signals take it in.
+    /// The value map file the row asked for. Without one or a filter, the
+    /// row uses the first map in `ViewFile::maps` whose signals take it in,
+    /// or else the first running filter in `ViewFile::filters`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map: Option<PathBuf>,
-    /// The row shows no value map names, even when a map would apply.
+    /// The value filter the row asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterSpec>,
+    /// The row shows no value names, even when a map would apply.
     #[serde(default, skip_serializing_if = "is_default")]
     pub map_off: bool,
 }
@@ -140,12 +150,20 @@ impl ViewFile {
         Ok(toml::to_string_pretty(self)?)
     }
 
-    /// Reads a view file. Its value map paths come back absolute.
+    /// Reads a view file. Its value map and filter paths come back absolute.
+    /// That may wait a moment for the shell's PATH, see `resolve_files`, so
+    /// call it off the UI thread.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-        let mut view = Self::from_toml(&text)?;
-        view.resolve_maps(path);
+        let mut view = Self::read(path)?;
+        view.resolve_files(path);
         Ok(view)
+    }
+
+    /// Reads a view file as it is written, with its paths relative to it
+    /// where they are. `resolve_files` makes them absolute.
+    pub fn read(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        Self::from_toml(&text)
     }
 
     /// Writes atomically, so a crash never leaves half a file behind.
@@ -163,29 +181,115 @@ impl ViewFile {
         Some(resolve(self.waveform.as_ref()?, view_path))
     }
 
-    /// Makes the value map paths relative to `view_path`'s directory where
-    /// they are near it, for a view saved there.
-    pub fn relative_maps(&mut self, view_path: &Path) {
-        self.map_paths(|p| relativize(p, view_path));
+    /// Makes the paths of value maps, filter programs and the files in filter
+    /// arguments relative to `view_path`'s directory where they are near it,
+    /// for a view saved there.
+    pub fn relative_files(&mut self, view_path: &Path) {
+        let find = |name: &str| find_program(name, false);
+        self.file_paths(|p| relativize(p, view_path), |f| relative_filter(f, view_path, &find));
     }
 
-    /// Makes the value map paths of a view loaded from `view_path` absolute,
-    /// and real where the files exist, so one file always has one path.
-    pub fn resolve_maps(&mut self, view_path: &Path) {
-        self.map_paths(|p| {
-            let p = resolve(p, view_path);
-            dunce::canonicalize(&p).unwrap_or(p)
+    /// Makes the paths of value maps, filter programs and filter arguments of
+    /// a view loaded from `view_path` absolute. Maps get their real paths,
+    /// so one file always has one path. Programs keep theirs, see
+    /// [`absolute_path`], and one named bare is looked up on the PATH, which
+    /// may wait a moment for the shell's at startup.
+    pub fn resolve_files(&mut self, view_path: &Path) {
+        let find = |name: &str| find_program(name, true);
+        self.file_paths(
+            |p| {
+                let p = resolve(p, view_path);
+                dunce::canonicalize(&p).unwrap_or(p)
+            },
+            |f| resolve_filter(f, view_path, &find),
+        );
+    }
+
+    fn file_paths(&mut self, mut map: impl FnMut(&Path) -> PathBuf, mut filter: impl FnMut(&mut FilterSpec)) {
+        for p in &mut self.maps {
+            *p = map(p);
+        }
+        self.filters.iter_mut().for_each(&mut filter);
+        for e in &mut self.signals {
+            if let Some(p) = &mut e.map {
+                *p = map(p);
+            }
+            if let Some(spec) = &mut e.filter {
+                filter(spec);
+            }
+        }
+    }
+}
+
+/// Program lookup on the PATH, `find_program` outside of tests.
+type Find<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
+
+/// Makes a filter's program and the files in its arguments relative to
+/// `view_path`'s directory where they are near it, so a view shared with its
+/// project finds them on other machines. Arguments become `./x` or `../x`,
+/// which tells them from other arguments when the view is read. A program
+/// that the PATH finds by its name, such as `python3`, keeps only the name.
+fn relative_filter(spec: &mut FilterSpec, view_path: &Path, find: Find) {
+    if let Some(p) = relativize_link(&spec.program, view_path) {
+        // A bare name is for the PATH, so one next to the view says `./`.
+        spec.program = if is_bare(&p) { Path::new(".").join(p) } else { p };
+    } else if let Some(name) = spec.program.file_name().and_then(|n| n.to_str())
+        && find(name).as_deref() == Some(spec.program.as_path())
+    {
+        spec.program = PathBuf::from(name);
+    }
+    for arg in &mut spec.args {
+        *arg = map_arg_path(arg, |p| {
+            let rel = relativize_link(Path::new(p), view_path)?;
+            let rel = rel.to_str()?;
+            Some(if rel.starts_with("../") {
+                rel.to_string()
+            } else {
+                format!("./{rel}")
+            })
         });
     }
+}
 
-    fn map_paths(&mut self, mut f: impl FnMut(&Path) -> PathBuf) {
-        for p in &mut self.maps {
-            *p = f(p);
-        }
-        for p in self.signals.iter_mut().filter_map(|e| e.map.as_mut()) {
-            *p = f(p);
-        }
+/// Undoes `relative_filter` for a view loaded from `view_path`. An argument
+/// is a path when it starts with `./` or `../`, or names a file next to the
+/// view, as one written by hand may.
+fn resolve_filter(spec: &mut FilterSpec, view_path: &Path, find: Find) {
+    let dir = view_path.parent().unwrap_or(Path::new("."));
+    spec.program = if is_bare(&spec.program) {
+        let name = spec.program.to_string_lossy().into_owned();
+        // A hand-written view may name a program next to it so. Not found
+        // either way, the name stays and starting the filter says so.
+        find(&name)
+            .or_else(|| Some(dir.join(&name)).filter(|p| p.is_file()))
+            .unwrap_or_else(|| spec.program.clone())
+    } else {
+        absolute_path(&spec.program, dir)
+    };
+    for arg in &mut spec.args {
+        *arg = map_arg_path(arg, |p| {
+            let path = Path::new(p);
+            if p.is_empty() || path.is_absolute() {
+                return None;
+            }
+            (is_marked_relative(p) || dir.join(path).is_file())
+                .then(|| absolute_path(path, dir).to_string_lossy().into_owned())
+        });
     }
+}
+
+/// Like `relativize`, for a path whose own name matters because it may be
+/// a link, as a program often is: only its folder is compared as a real
+/// path. `None` when it is not near the view.
+fn relativize_link(path: &Path, view_path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let dir = view_path.parent()?;
+    relative_path(path, dir).or_else(|| {
+        let real = |p: &Path| dunce::canonicalize(p).ok();
+        relative_path(&real(path.parent()?)?.join(path.file_name()?), &real(dir)?)
+    })
 }
 
 /// `path` relative to `view_path`'s directory when it is near it, else the
@@ -354,7 +458,7 @@ mod tests {
             map_off: true,
             ..Default::default()
         });
-        v.relative_maps(&view);
+        v.relative_files(&view);
         assert_eq!(v.maps[0], PathBuf::from("../maps/fsm.txt"));
         assert_eq!(v.maps[1], abs("/elsewhere/far/away/x.txt"));
         assert_eq!(v.signals[0].map, Some(PathBuf::from("../maps/fsm.txt")));
@@ -362,9 +466,112 @@ mod tests {
         assert!(text.contains("map_off = true"), "{text}");
         let mut back = ViewFile::from_toml(&text).unwrap();
         assert_eq!(back, v);
-        back.resolve_maps(&view);
+        back.resolve_files(&view);
         assert_eq!(back.maps[0], abs("/proj/views/../maps/fsm.txt"));
         assert_eq!(back.signals[0].map, Some(abs("/proj/views/../maps/fsm.txt")));
         assert_eq!(back.signals[1].map, None);
+    }
+
+    #[test]
+    fn filters_and_their_files_go_relative_and_back() {
+        let view = abs("/proj/views/a.weft");
+        let path = |p: &str| abs(p).to_string_lossy().into_owned();
+        let mut spec = FilterSpec::new(abs("/proj/tools/rv.py"));
+        spec.args = vec![
+            path("/proj/tools/table.txt"),
+            "--xlen".into(),
+            "32".into(),
+            format!("--elf={}", path("/proj/views/fw.elf")),
+        ];
+        spec.radix = crate::filter::FilterRadix::Bin;
+        spec.signals = vec!["top.cpu.**.instr".into()];
+        let mut far = FilterSpec::new(abs("/usr/local/bin/weft-test-no-such-python"));
+        far.args = vec![path("/opt/disasm.py")];
+        let mut v = ViewFile::new();
+        v.filters = vec![spec.clone(), far.clone()];
+        v.signals.push(SignalEntry {
+            path: "top.cpu.instr".into(),
+            filter: Some(spec.clone()),
+            ..Default::default()
+        });
+        v.relative_files(&view);
+        assert_eq!(v.filters[0].program, PathBuf::from("../tools/rv.py"));
+        assert_eq!(
+            v.filters[0].args,
+            ["../tools/table.txt", "--xlen", "32", "--elf=./fw.elf"]
+        );
+        assert_eq!(v.filters[1], far, "far from the view, paths stay absolute");
+        assert_eq!(v.signals[0].filter.as_ref(), Some(&v.filters[0]));
+        let text = v.to_toml().unwrap();
+        assert!(text.contains("radix = \"bin\""), "{text}");
+        assert!(text.contains("signals = [\"top.cpu.**.instr\"]"), "{text}");
+        let mut back = ViewFile::from_toml(&text).unwrap();
+        assert_eq!(back, v);
+        back.resolve_files(&view);
+        let resolved = &back.filters[0];
+        assert_eq!(resolved.program, abs("/proj/tools/rv.py"));
+        assert_eq!(Path::new(&resolved.args[0]), abs("/proj/tools/table.txt"));
+        assert_eq!(resolved.args[1..3], ["--xlen", "32"]);
+        let elf = resolved.args[3].strip_prefix("--elf=").unwrap();
+        assert_eq!(Path::new(elf), abs("/proj/views/fw.elf"));
+        assert_eq!(back.signals[0].filter.as_ref(), Some(resolved));
+        assert_eq!(back.filters[1], far);
+    }
+
+    #[test]
+    fn programs_on_the_path_go_by_name() {
+        let view = abs("/proj/views/a.weft");
+        let bin = abs("/opt/homebrew/bin");
+        let find = |name: &str| Some(bin.join(name));
+        let mut python = FilterSpec::new(bin.join("python3"));
+        python.args = vec![abs("/proj/tools/disasm.py").to_string_lossy().into_owned()];
+        // One the PATH would not find under its name keeps its full path,
+        // as a Python in a virtual environment.
+        let venv = FilterSpec::new(abs("/home/me/venv/bin/python3"));
+        // Next to the view, a program says so, as a bare name is looked up.
+        let local = FilterSpec::new(abs("/proj/views/rv-disasm"));
+        let mut saved = [python.clone(), venv.clone(), local];
+        for spec in &mut saved {
+            relative_filter(spec, &view, &find);
+        }
+        assert_eq!(saved[0].program, PathBuf::from("python3"));
+        assert_eq!(saved[0].args, ["../tools/disasm.py"]);
+        assert_eq!(saved[1], venv);
+        assert_eq!(saved[2].program, Path::new(".").join("rv-disasm"));
+
+        // On another machine the name finds that machine's Python.
+        let elsewhere = abs("/usr/bin");
+        let find = |name: &str| Some(elsewhere.join(name));
+        let mut loaded = saved.clone();
+        for spec in &mut loaded {
+            resolve_filter(spec, &view, &find);
+        }
+        assert_eq!(loaded[0].program, elsewhere.join("python3"));
+        assert_eq!(Path::new(&loaded[0].args[0]), abs("/proj/tools/disasm.py"));
+        assert_eq!(loaded[1], venv);
+        assert_eq!(loaded[2].program, abs("/proj/views/rv-disasm"));
+
+        // A name the PATH does not have stays, for starting to report.
+        let mut missing = FilterSpec::new("rv-disasm");
+        resolve_filter(&mut missing, &view, &|_: &str| None);
+        assert_eq!(missing.program, PathBuf::from("rv-disasm"));
+    }
+
+    #[test]
+    fn hand_written_filter_arguments_find_files_next_to_the_view() {
+        let dir = std::env::temp_dir().join(format!("weft-view-{}-args", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("table.txt"), "").unwrap();
+        std::fs::write(dir.join("disasm.py"), "").unwrap();
+        let mut v = ViewFile::new();
+        let mut spec = FilterSpec::new("disasm.py");
+        spec.args = vec!["table.txt".into(), "rv32".into()];
+        v.filters = vec![spec];
+        v.resolve_files(&dir.join("a.weft"));
+        let spec = &v.filters[0];
+        assert_eq!(spec.program, dir.join("disasm.py"));
+        assert_eq!(Path::new(&spec.args[0]), dir.join("table.txt"));
+        assert_eq!(spec.args[1], "rv32");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

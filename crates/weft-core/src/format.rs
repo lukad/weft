@@ -4,9 +4,11 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::filter::Filter;
 use crate::mapping::{Label, ValueMap};
 use crate::model::EnumMap;
 use crate::timefmt::TimeFormat;
@@ -30,6 +32,32 @@ pub enum Gray {
     Encode,
 }
 
+/// Where a row's value names come from.
+#[derive(Clone, Debug)]
+pub enum ValueNames {
+    Map(Arc<ValueMap>),
+    Filter(Arc<Filter>),
+}
+
+impl ValueNames {
+    /// The map's or the filter's name, for badges and menus.
+    pub fn name(&self) -> &str {
+        match self {
+            ValueNames::Map(m) => &m.name,
+            ValueNames::Filter(f) => f.name(),
+        }
+    }
+
+    /// The name for `bits`. A filter asks its program when it has no answer
+    /// yet, and has one later.
+    pub fn label(&self, bits: &Bits) -> Option<Label> {
+        match self {
+            ValueNames::Map(m) => m.get(bits.to_u128()?).cloned(),
+            ValueNames::Filter(f) => f.label(bits),
+        }
+    }
+}
+
 /// How one row shows its values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Format {
@@ -46,8 +74,8 @@ pub struct Format {
 pub struct FormatContext<'a> {
     /// Names for the values of an enum typed variable.
     pub enum_map: Option<&'a EnumMap>,
-    /// Names from a value map file. They win over the enum's.
-    pub value_map: Option<&'a ValueMap>,
+    /// Names from a value map file or a filter. They win over the enum's.
+    pub names: Option<&'a ValueNames>,
     /// The waveform's timescale, for values shown as a time.
     pub time: Option<TimeFormat>,
 }
@@ -204,26 +232,27 @@ impl Format {
     }
 }
 
-/// The label a value map gives this value, when the row's format shows names.
-/// Unknown bits and values wider than 128 bits have none.
-pub fn mapped_label<'a>(value: &Value, format: &Format, ctx: &FormatContext<'a>) -> Option<&'a Label> {
-    let (Value::Bits(bits), Some(map)) = (value, ctx.value_map) else {
+/// The label a value map or filter gives this value, when the row's format
+/// shows names. Unknown bits have none, and so do values wider than 128 bits
+/// in a map.
+pub fn value_label(value: &Value, format: &Format, ctx: &FormatContext) -> Option<Label> {
+    let (Value::Bits(bits), Some(names)) = (value, ctx.names) else {
         return None;
     };
     if !format.shows_names(bits.width()) {
         return None;
     }
-    map.get(bits.to_u128()?)
+    names.label(bits)
 }
 
-/// Formats a value for display. A value map's label wins over an enum
-/// literal, which wins over the number.
+/// Formats a value for display. A value map's or filter's label wins over
+/// an enum literal, which wins over the number.
 pub fn format_value(value: &Value, format: &Format, ctx: &FormatContext) -> String {
     match value {
         Value::Bits(bits) => {
             let transformed = format.transform(bits);
             let bits = transformed.as_ref().unwrap_or(bits);
-            if let Some(label) = mapped_label(value, format, ctx) {
+            if let Some(label) = value_label(value, format, ctx) {
                 return label.text.to_string();
             }
             if let Some(map) = ctx.enum_map
@@ -471,9 +500,10 @@ mod tests {
             literals: vec![("00".into(), "IDLE".into()), ("01".into(), "RUN".into())],
         };
         let (map, _) = ValueMap::parse("1 ?red?Running\n2 Stop\n", "fsm");
+        let names = ValueNames::Map(Arc::new(map));
         let ctx = FormatContext {
             enum_map: Some(&enums),
-            value_map: Some(&map),
+            names: Some(&names),
             ..Default::default()
         };
         let hex = Format::new(Radix::Hex);
@@ -486,7 +516,7 @@ mod tests {
         // Binary shows the bits, and unknown bits are never mapped.
         assert_eq!(show("01", &Format::new(Radix::Bin)), "01");
         assert_eq!(show("0x", &hex), "x");
-        let label = mapped_label(&Value::Bits(b("01")), &hex, &ctx).unwrap();
+        let label = value_label(&Value::Bits(b("01")), &hex, &ctx).unwrap();
         assert_eq!(label.color, Some(crate::mapping::MapColor::Red));
     }
 
