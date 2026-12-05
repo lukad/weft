@@ -53,8 +53,11 @@ The pictures of Weft are not screenshots: they are HTML and SVG drawn at build t
 simulated SoC test bench in `src/data/sim.ts` (an RV32I core writing a string over AXI4-Lite to a
 UART, an ADC sampling a tone, an SPI flash read). `src/lib/wave.ts` draws the lanes, markers, cursor
 and baseline the way Weft's `src/ui/paint.rs` does, and `src/components/WeftWindow.astro` and its
-siblings draw the window, search, Format menu and terminal. `src/data/views.ts` holds the rows and
-markers each picture shows.
+siblings draw the window (its browser shows the scope tree, or the hits of a search from
+`src/lib/search.ts`), the Format menu and the terminal. `src/data/views.ts` holds the rows and
+markers each picture shows. Each picture holds more rows than a laptop screen shows, so a tall screen
+gets signals all the way down instead of an empty window; the frames stop under the last row on a
+screen taller still.
 
 Every colour is a CSS variable from `themeCss()` in `wave.ts`, filled from Weft's light and dark
 themes (`src/theme.rs`), so the pictures follow the page's light or dark mode with no second copy.

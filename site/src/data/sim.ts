@@ -148,6 +148,9 @@ function simulate(): Map<string, Signal> {
   r.add(`${D}.uart0.tx_busy`, 1, 0);
   r.add(`${D}.uart0.state`, 2, 0, UART_STATES);
   r.add(`${D}.uart0.shift`, 8, 'x');
+  // the TX FIFO's pointers, Gray-coded as an async FIFO crosses them between clocks
+  r.add(`${D}.uart0.wptr`, 3, 0);
+  r.add(`${D}.uart0.rptr`, 3, 0);
   r.add(`${D}.adc0.dout`, 12, 'x');
   r.add(`${D}.adc0.valid`, 1, 0);
   r.add(`${D}.spi0.cs_n`, 1, 1);
@@ -168,6 +171,8 @@ function simulate(): Map<string, Signal> {
   const regs = new Array(32).fill(0);
   let busPhase: 'idle' | 'addr' | 'resp' = 'idle';
   const fifo: number[] = [];
+  let wptr = 0, rptr = 0;
+  const gray = (n: number) => (n ^ (n >> 1)) & 7;
   let uState = 0, uBit = 0, uCount = 0, shift = 0;
   // the ADC samples a 625 kHz tone every 2 clocks (25 MS/s) at 12 bits
   let adcPhase = 0;
@@ -244,7 +249,10 @@ function simulate(): Map<string, Signal> {
             r.set(`${D}.axi.wready`, t, 0);
             r.set(`${D}.axi.bvalid`, t, 1);
             r.set(`${D}.axi.bvalid`, t + CLK_PERIOD, 0);
-            if (fifo.length < FIFO_DEPTH) fifo.push(regs[op.rs2] & 0xff);
+            if (fifo.length < FIFO_DEPTH) {
+              fifo.push(regs[op.rs2] & 0xff);
+              r.set(`${D}.uart0.wptr`, t, gray(++wptr));
+            }
             else overflowAt ??= t; // the byte is lost, and the RTL's assertion fires
             busPhase = 'idle';
             state = 3;
@@ -295,6 +303,7 @@ function simulate(): Map<string, Signal> {
       if (uState === 0) {
         if (fifo.length) {
           shift = fifo.shift()!;
+          r.set(`${D}.uart0.rptr`, t, gray(++rptr));
           r.set(`${D}.uart0.shift`, t, shift);
           uState = 1;
           uCount = 0;

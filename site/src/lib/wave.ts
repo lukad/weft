@@ -9,7 +9,7 @@
 // (src/theme.rs), so the pictures follow the page between light and dark.
 import { signal, valueAt, type Signal, type Val } from '../data/sim';
 
-export type Radix = 'hex' | 'bin' | 'dec' | 'signed' | 'ascii' | 'enum';
+export type Radix = 'hex' | 'bin' | 'oct' | 'dec' | 'signed' | 'ascii' | 'pop' | 'enum';
 
 export interface Row {
   path: string;
@@ -20,6 +20,10 @@ export interface Row {
   units?: number; // row height in row units
   indent?: number;
   group?: boolean; // a group header row: name only, no lane
+  frac?: number; // fixed point: fraction bits under 'dec' or 'signed'
+  invert?: boolean; // the bit transforms, applied in Weft's order: reverse, invert, Gray decode
+  reverse?: boolean;
+  gray?: boolean;
 }
 
 export interface Marker {
@@ -196,9 +200,29 @@ export function rowName(row: Row): string {
 export function badge(row: Row): string {
   if (row.group) return '';
   const s = signal(row.path);
-  if (s.width <= 1) return '';
-  const short: Record<Radix, string> = { hex: 'hex', bin: 'bin', dec: 'dec', signed: 'sdec', ascii: 'ascii', enum: 'hex' };
-  return short[row.radix ?? 'hex'];
+  if (s.width <= 1) return row.invert ? '~' : '';
+  const short: Record<Radix, string> = { hex: 'hex', bin: 'bin', oct: 'oct', dec: 'dec', signed: 'sdec', ascii: 'ascii', pop: 'pop', enum: 'hex' };
+  const radix = row.radix ?? 'hex';
+  const core = row.frac && (radix === 'dec' || radix === 'signed')
+    ? `${radix === 'signed' ? 's' : 'u'}q${s.width - row.frac}.${row.frac}`
+    : short[radix];
+  return `${row.reverse ? 'rev ' : ''}${row.gray ? 'g2b ' : ''}${row.invert ? '~' : ''}${core}`;
+}
+
+/** A value after the row's bit transforms (format.rs Format::transform): reverse, invert, then
+ *  Gray decode. Unknown values and reals pass through. */
+export function transformed(row: Row, s: Signal, v: Val): Val {
+  if (typeof v !== 'number' || s.width === 0 || !(row.invert || row.reverse || row.gray)) return v;
+  const w = s.width;
+  let n = v;
+  if (row.reverse) {
+    let r = 0;
+    for (let i = 0; i < w; i++) if ((n >> i) & 1) r |= 1 << (w - 1 - i);
+    n = r >>> 0;
+  }
+  if (row.invert) n = (~n & (2 ** w - 1)) >>> 0;
+  if (row.gray) for (let sh = 1; sh < w; sh <<= 1) n ^= n >>> sh;
+  return n >>> 0;
 }
 
 export function namesWidth(rows: Row[], opts: { tags?: boolean; min?: number } = {}): number {
@@ -215,19 +239,44 @@ export function namesWidth(rows: Row[], opts: { tags?: boolean; min?: number } =
   return w;
 }
 
-export function formatValue(s: Signal, v: Val, radix: Radix = 'hex'): string {
+export function formatValue(s: Signal, v: Val, radix: Radix = 'hex', frac = 0): string {
   if (s.width === 0) return typeof v === 'number' ? v.toFixed(4).replace(/0+$/, '').replace(/\.$/, '') : String(v);
-  const digits = radix === 'bin' ? s.width : Math.ceil(s.width / 4);
-  if (v === 'x' || v === 'z') return s.width === 1 ? v : v.repeat(radix === 'dec' || radix === 'signed' ? 1 : digits);
+  const digits = radix === 'bin' ? s.width : radix === 'oct' ? Math.ceil(s.width / 3) : Math.ceil(s.width / 4);
+  if (v === 'x' || v === 'z')
+    return s.width === 1 ? v : v.repeat(radix === 'dec' || radix === 'signed' || radix === 'pop' ? 1 : digits);
   if (s.width === 1) return String(v);
+  if (frac && (radix === 'dec' || radix === 'signed')) return fixed(v, s.width, frac, radix === 'signed');
   switch (radix) {
     case 'bin': return v.toString(2).padStart(s.width, '0');
+    case 'oct': return v.toString(8).padStart(digits, '0');
+    case 'pop': return String([...v.toString(2)].filter((c) => c === '1').length);
     case 'dec': return String(v);
     case 'signed': return String(v >= 2 ** (s.width - 1) ? v - 2 ** s.width : v);
     case 'ascii': return v >= 32 && v < 127 ? `'${String.fromCharCode(v)}'` : v === 10 ? "'\\n'" : `0x${v.toString(16)}`;
     case 'enum': return s.enumNames?.[v] ?? String(v);
     default: return v.toString(16).padStart(digits, '0');
   }
+}
+
+/** A fixed point value as format.rs `fixed` writes it: exact, up to 20 fraction digits. */
+function fixed(v: number, width: number, frac: number, signed: boolean): string {
+  const raw = BigInt(v);
+  const negative = signed && ((raw >> BigInt(width - 1)) & 1n) === 1n;
+  const mask = (1n << BigInt(width)) - 1n;
+  const mag = negative ? (~raw + 1n) & mask : raw;
+  const fm = (1n << BigInt(frac)) - 1n;
+  let out = (negative ? '-' : '') + String(mag >> BigInt(frac));
+  let f = mag & fm;
+  if (f) {
+    out += '.';
+    for (let i = 0; i < 20 && f; i++) {
+      f *= 10n;
+      out += String(f >> BigInt(frac));
+      f &= fm;
+    }
+    if (f) out += '\u2026';
+  }
+  return out;
 }
 
 /** Weft's label fit: the whole text, or cut with an ellipsis, or nothing. */
@@ -337,7 +386,7 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
     const top = y + pad, bottom = y + h - pad, mid = (top + bottom) / 2;
     const s = signal(row.path);
     const segs = s.changes
-      .map(([t, val], i) => ({ t0: t, t1: s.changes[i + 1]?.[0] ?? Infinity, val }))
+      .map(([t, val], i) => ({ t0: t, t1: s.changes[i + 1]?.[0] ?? Infinity, val: transformed(row, s, val) }))
       .filter((g) => g.t1 > v.t0 && g.t0 < v.t1);
 
     if (row.analog) {
@@ -369,7 +418,7 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
       out.push(`<path d="${area}" ${paint({ fill: col, 'fill-opacity': V.fill })}/>`);
       out.push(`<path d="${d}" ${paint({ fill: 'none', stroke: col, 'stroke-width': 1.5, 'stroke-linejoin': 'round' })}/>`);
       if (units >= 2) {
-        const fmt = (n: number) => formatValue(s, n, row.radix ?? 'dec');
+        const fmt = (n: number) => formatValue(s, n, row.radix ?? 'dec', row.frac);
         out.push(`<text x="4" y="${y + 11}" class="wv-scale">${esc(fmt(hi))}</text>`);
         out.push(`<text x="4" y="${y + h - 3}" class="wv-scale">${esc(fmt(lo))}</text>`);
       }
@@ -457,7 +506,7 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
         else norm += p;
         const vx0 = Math.max(x0 + sl, 0) + 3, vx1 = Math.min(x1 - sl, W) - 3;
         if (vx1 - vx0 < CHAR_W) continue;
-        const f = fit(formatValue(s, g.val, row.radix), vx0, vx1);
+        const f = fit(formatValue(s, g.val, row.radix, row.frac), vx0, vx1);
         // a value takes the text colour from weft-window.css, an x or a z its own
         const tint = color === V.text ? '' : ` ${paint({ fill: color })}`;
         if (f) labels.push(`<text x="${r1(f[1])}" y="${r1(mid + 4.2)}"${tint}>${esc(f[0])}</text>`);
@@ -572,7 +621,7 @@ export function valuesAt(rows: Row[], t: number) {
   return rows.map((row) => {
     if (row.group) return { text: '', unknown: false, z: false };
     const s = signal(row.path);
-    const val = valueAt(s, t);
-    return { text: formatValue(s, val, row.radix), unknown: val === 'x' || val === 'z', z: val === 'z' };
+    const val = transformed(row, s, valueAt(s, t));
+    return { text: formatValue(s, val, row.radix, row.frac), unknown: val === 'x' || val === 'z', z: val === 'z' };
   });
 }

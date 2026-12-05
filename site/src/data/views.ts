@@ -16,7 +16,9 @@ function colour(specs: Spec[]): Row[] {
   });
 }
 
-/** The whole bench: the CPU fetching, an AXI write to the UART, the byte going out on tx. */
+/** The whole bench: the CPU fetching, an AXI write to the UART, the byte going out on tx. Below the
+ *  fold of a laptop screen the rest of the bus and the FIFO's pointers, so a tall screen shows rows
+ *  all the way down. */
 export const BENCH: Row[] = colour([
   { path: `${T}.clk` },
   { path: `${T}.rst_n` },
@@ -43,25 +45,60 @@ export const BENCH: Row[] = colour([
   { path: `${D}.spi0.mosi` },
   { path: `${D}.spi0.miso` },
   { path: `${T}.vdd_sense`, analog: true, units: 2 },
+  { path: `${D}.axi`, label: 'axi handshake', group: true, color: 1 },
+  { path: `${D}.axi.wvalid`, indent: 1 },
+  { path: `${D}.axi.wready`, indent: 1 },
+  { path: `${D}.axi.wstrb`, radix: 'bin', indent: 1 },
+  { path: `${D}.axi.arvalid`, indent: 1 },
+  { path: `${D}.axi.arready`, indent: 1 },
+  { path: `${D}.axi.rvalid`, indent: 1 },
+  { path: `${D}.uart0`, label: 'tx fifo', group: true, color: 2 },
+  { path: `${D}.uart0.wptr`, radix: 'dec', gray: true, indent: 1 },
+  { path: `${D}.uart0.rptr`, radix: 'dec', gray: true, indent: 1 },
+  { path: `${D}.uart0.tx_busy`, indent: 1 },
+  { path: `${D}.adc0.valid` },
+  { path: `${D}.cpu.a1`, radix: 'hex' },
+  { path: `${D}.cpu.a2`, radix: 'ascii' },
 ]);
 
+/** One bus after another in Weft's formats and bit transforms: the UART's byte as hex, binary,
+ *  ASCII, octal and bit-reversed as it leaves on the wire, enums, the ADC as decimal, signed and
+ *  fixed point, the FIFO's Gray pointers decoded, a popcount and an inverted reset. */
 export const RADIX: Row[] = colour([
   { path: `${D}.uart0.shift`, radix: 'hex', color: 0 },
   { path: `${D}.uart0.shift`, radix: 'bin', color: 0 },
   { path: `${D}.uart0.shift`, radix: 'ascii', color: 0 },
+  { path: `${D}.uart0.shift`, radix: 'oct', color: 0 },
+  { path: `${D}.uart0.shift`, radix: 'bin', reverse: true, color: 0 },
   { path: `${D}.uart0.state`, radix: 'enum', color: 1 },
-  { path: `${D}.uart0.tx_level`, radix: 'dec', color: 2 },
+  { path: `${D}.uart0.wptr`, radix: 'dec', gray: true, color: 2 },
   { path: `${D}.adc0.dout`, radix: 'dec', analog: true, units: 3, color: 3 },
   { path: `${D}.adc0.dout`, radix: 'signed', color: 3 },
-  { path: `${D}.cpu.pc`, radix: 'hex', color: 5 },
+  { path: `${D}.cpu.instr`, radix: 'pop', color: 5 },
   { path: `${D}.axi.wdata`, radix: 'ascii', color: 0 },
   { path: `${D}.axi.araddr`, radix: 'hex', color: 1 },
   { path: `${D}.axi.rdata`, radix: 'hex', color: 2 },
+  { path: `${D}.uart0.tx_level`, radix: 'dec', color: 2 },
+  { path: `${D}.cpu.pc`, radix: 'hex', color: 5 },
   { path: `${D}.cpu.a1`, radix: 'hex', color: 3 },
   { path: `${D}.cpu.a2`, radix: 'ascii', color: 4 },
+  { path: `${D}.adc0.dout`, radix: 'dec', frac: 12, color: 3 },
+  { path: `${D}.uart0.wptr`, radix: 'bin', color: 2 },
+  { path: `${D}.uart0.rptr`, radix: 'dec', gray: true, color: 2 },
+  { path: `${D}.cpu.instr`, radix: 'hex', color: 5 },
+  { path: `${T}.rst_n`, invert: true, color: 1 },
+  { path: `${D}.axi.wstrb`, radix: 'bin', color: 0 },
+  { path: `${D}.axi.rdata`, radix: 'bin', color: 2 },
+  { path: `${D}.cpu.state`, radix: 'enum', color: 5 },
+  { path: `${D}.cpu.a2`, radix: 'dec', color: 4 },
+  { path: `${D}.adc0.dout`, radix: 'hex', color: 3 },
+  { path: `${D}.adc0.dout`, radix: 'signed', frac: 11, color: 3 },
+  { path: `${D}.axi.awaddr`, radix: 'hex', color: 1 },
+  { path: `${D}.cpu.pc`, radix: 'dec', color: 5 },
 ]);
 
-/** The tone the ADC samples, stepped and interpolated, and the supply as a real. */
+/** The tone the ADC samples, stepped and interpolated, and the supply as a real; under them the
+ *  FIFO's level, the message pointer and the program counter as traces. */
 export const ANALOG: Row[] = [
   { path: `${D}.adc0.dout`, radix: 'dec', analog: true, units: 5, color: 3 },
   { path: `${D}.adc0.dout`, radix: 'dec', analog: 'interp', units: 5, color: 1 },
@@ -69,6 +106,17 @@ export const ANALOG: Row[] = [
   { path: `${T}.vdd_sense`, analog: true, units: 4, color: 2 },
   { path: `${D}.adc0.dout`, radix: 'dec', color: 3 },
   { path: `${T}.clk`, color: 4 },
+  { path: `${D}.uart0.tx_level`, radix: 'dec', analog: true, units: 3, color: 5 },
+  { path: `${D}.cpu.a1`, radix: 'hex', analog: true, units: 3, color: 0 },
+  { path: `${T}.vdd_sense`, analog: 'interp', units: 4, color: 2 },
+  { path: `${D}.cpu.pc`, radix: 'hex', analog: true, units: 3, color: 1 },
+  { path: `${D}.uart0.tx`, color: 4 },
+  { path: `${D}.uart0.tx_busy`, color: 5 },
+  { path: `${T}.rst_n`, color: 0 },
+  { path: `${D}.spi0.cs_n`, color: 1 },
+  { path: `${D}.spi0.sclk`, color: 2 },
+  { path: `${D}.spi0.mosi`, color: 3 },
+  { path: `${D}.spi0.miso`, color: 4 },
 ];
 
 /** Markers as `weft marker` sets them: the first AXI write, the flash read, the TX FIFO overflow. */
@@ -76,7 +124,8 @@ export const M_WRITE: Marker = { t: 470, name: 'write' };
 export const M_FLASH: Marker = { t: 810, name: 'flash' };
 export const M_OVERFLOW: Marker = { t: overflowTime(), name: 'overflow' };
 
-/** The first byte from the write to the wire, with the flash read starting beside it. */
+/** The first byte from the write to the wire, with the flash read starting beside it, then the rest
+ *  of the bus and the CPU. */
 export const MARK: Row[] = colour([
   { path: `${T}.clk` },
   { path: `${D}.axi.awvalid` },
@@ -91,9 +140,31 @@ export const MARK: Row[] = colour([
   { path: `${D}.spi0.sclk` },
   { path: `${D}.spi0.mosi` },
   { path: `${D}.spi0.miso` },
+  { path: `${T}.rst_n` },
+  { path: `${D}.cpu.pc`, radix: 'hex' },
+  { path: `${D}.cpu.instr`, radix: 'hex' },
+  { path: `${D}.cpu.state`, radix: 'enum' },
+  { path: `${D}.axi.awaddr`, radix: 'hex' },
+  { path: `${D}.axi.wvalid` },
+  { path: `${D}.axi.wready` },
+  { path: `${D}.axi.wstrb`, radix: 'bin' },
+  { path: `${D}.axi.bready` },
+  { path: `${D}.axi.arvalid` },
+  { path: `${D}.axi.arready` },
+  { path: `${D}.axi.araddr`, radix: 'hex' },
+  { path: `${D}.axi.rvalid` },
+  { path: `${D}.axi.rdata`, radix: 'hex' },
+  { path: `${D}.uart0.tx_busy` },
+  { path: `${D}.uart0.wptr`, radix: 'dec', gray: true },
+  { path: `${D}.uart0.rptr`, radix: 'dec', gray: true },
+  { path: `${D}.adc0.valid` },
+  { path: `${D}.adc0.dout`, radix: 'dec', analog: true, units: 3 },
+  { path: `${D}.cpu.a1`, radix: 'hex' },
+  { path: `${D}.cpu.a2`, radix: 'ascii' },
+  { path: `${T}.vdd_sense`, analog: true, units: 2 },
 ]);
 
-/** The whole run zoomed out. */
+/** The whole run zoomed out: every signal in the file. */
 export const WHOLE: Row[] = colour([
   { path: `${T}.clk` },
   { path: `${T}.rst_n` },
@@ -114,9 +185,27 @@ export const WHOLE: Row[] = colour([
   { path: `${T}.vdd_sense`, analog: true, units: 2 },
   { path: `${D}.adc0.valid` },
   { path: `${D}.uart0.tx_busy` },
+  { path: `${D}.cpu.instr`, radix: 'hex' },
+  { path: `${D}.cpu.state`, radix: 'enum' },
+  { path: `${D}.cpu.a2`, radix: 'ascii' },
+  { path: `${D}.axi.awready` },
+  { path: `${D}.axi.awaddr`, radix: 'hex' },
+  { path: `${D}.axi.wvalid` },
+  { path: `${D}.axi.wready` },
+  { path: `${D}.axi.wstrb`, radix: 'bin' },
+  { path: `${D}.axi.bvalid` },
+  { path: `${D}.axi.bready` },
+  { path: `${D}.axi.arvalid` },
+  { path: `${D}.axi.arready` },
+  { path: `${D}.axi.rvalid` },
+  { path: `${D}.axi.rdata`, radix: 'hex' },
+  { path: `${D}.axi.rready` },
+  { path: `${D}.uart0.wptr`, radix: 'dec', gray: true },
+  { path: `${D}.uart0.rptr`, radix: 'dec', gray: true },
 ]);
 
-/** The view the terminal left on the overflow, as it stands after the next run's reload. */
+/** The view the terminal left on the overflow, as it stands after the next run's reload, with the
+ *  rest of the bench in groups below it. */
 export const SAVED: Row[] = colour([
   { path: `${T}.clk` },
   { path: `${D}.cpu.pc`, radix: 'hex' },
@@ -132,5 +221,70 @@ export const SAVED: Row[] = colour([
   { path: `${D}.uart0.state`, radix: 'enum', indent: 1 },
   { path: `${D}.uart0.shift`, radix: 'ascii', indent: 1 },
   { path: `${D}.uart0.tx`, indent: 1 },
+  { path: `${D}.uart0.wptr`, radix: 'dec', gray: true, indent: 1 },
+  { path: `${D}.uart0.rptr`, radix: 'dec', gray: true, indent: 1 },
   { path: `${D}.adc0.dout`, radix: 'dec', analog: true, units: 3 },
+  { path: `${D}.cpu`, label: 'cpu', group: true, color: 0 },
+  { path: `${D}.cpu.instr`, radix: 'hex', indent: 1 },
+  { path: `${D}.cpu.state`, radix: 'enum', indent: 1 },
+  { path: `${D}.cpu.a1`, radix: 'hex', indent: 1 },
+  { path: `${D}.cpu.a2`, radix: 'ascii', indent: 1 },
+  { path: `${D}.axi`, label: 'axi handshake', group: true, color: 1 },
+  { path: `${D}.axi.awready`, indent: 1 },
+  { path: `${D}.axi.wvalid`, indent: 1 },
+  { path: `${D}.axi.wready`, indent: 1 },
+  { path: `${D}.axi.bready`, indent: 1 },
+  { path: `${D}.axi.arvalid`, indent: 1 },
+  { path: `${D}.axi.arready`, indent: 1 },
+  { path: `${D}.axi.rvalid`, indent: 1 },
+  { path: `${D}.axi.rready`, indent: 1 },
+  { path: `${D}.spi0`, label: 'spi0', group: true, color: 3 },
+  { path: `${D}.spi0.cs_n`, indent: 1 },
+  { path: `${D}.spi0.sclk`, indent: 1 },
+  { path: `${D}.spi0.mosi`, indent: 1 },
+  { path: `${D}.spi0.miso`, indent: 1 },
+  { path: `${D}.adc0.valid` },
+  { path: `${T}.vdd_sense`, analog: true, units: 2 },
+  { path: `${T}.rst_n` },
+]);
+
+/** The browser searching for the UART's tx while the CPU polls the UART's STATUS on the bus. */
+export const POLL: Row[] = colour([
+  { path: `${T}.clk` },
+  { path: `${D}.cpu`, label: 'cpu', group: true, color: 0 },
+  { path: `${D}.cpu.pc`, radix: 'hex', indent: 1 },
+  { path: `${D}.cpu.instr`, radix: 'hex', indent: 1 },
+  { path: `${D}.cpu.state`, radix: 'enum', indent: 1 },
+  { path: `${D}.cpu.a2`, radix: 'ascii', indent: 1 },
+  { path: `${D}.axi`, label: 'axi read', group: true, color: 1 },
+  { path: `${D}.axi.arvalid`, indent: 1 },
+  { path: `${D}.axi.arready`, indent: 1 },
+  { path: `${D}.axi.araddr`, radix: 'hex', indent: 1 },
+  { path: `${D}.axi.rvalid`, indent: 1 },
+  { path: `${D}.axi.rdata`, radix: 'hex', indent: 1 },
+  { path: `${D}.axi.rready`, indent: 1 },
+  { path: `${D}.axi`, label: 'axi write', group: true, color: 1 },
+  { path: `${D}.axi.awvalid`, indent: 1 },
+  { path: `${D}.axi.awready`, indent: 1 },
+  { path: `${D}.axi.awaddr`, radix: 'hex', indent: 1 },
+  { path: `${D}.axi.wvalid`, indent: 1 },
+  { path: `${D}.axi.wready`, indent: 1 },
+  { path: `${D}.axi.wdata`, radix: 'ascii', indent: 1 },
+  { path: `${D}.axi.wstrb`, radix: 'bin', indent: 1 },
+  { path: `${D}.axi.bvalid`, indent: 1 },
+  { path: `${D}.axi.bready`, indent: 1 },
+  { path: `${T}.rst_n` },
+  { path: `${D}.spi0.cs_n` },
+  { path: `${D}.spi0.sclk` },
+  { path: `${D}.spi0.mosi` },
+  { path: `${D}.spi0.miso` },
+  { path: `${D}.adc0.valid` },
+  { path: `${D}.adc0.dout`, radix: 'dec', analog: true, units: 3 },
+  { path: `${T}.vdd_sense`, analog: true, units: 2 },
+  { path: `${D}.cpu.a1`, radix: 'hex' },
+  { path: `${D}.cpu.instr`, radix: 'pop' },
+  { path: `${D}.uart0.tx_busy` },
+  { path: `${D}.uart0.state`, radix: 'enum' },
+  { path: `${D}.uart0.tx_level`, radix: 'dec' },
+  { path: `${D}.uart0.shift`, radix: 'ascii' },
 ]);

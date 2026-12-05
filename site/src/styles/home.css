@@ -8,13 +8,26 @@
   background: color-mix(in oklab, var(--ink) 6%, var(--bg));
 }
 #tools .panel::before { display: none; }
-@media (max-width: 1023px) { :is(.speed-frame, .views-frame) { min-height: 420px; } }
-/* a phone too short for the words and the frame together lets the section grow rather than lay the
-   frame over the next one */
-@media (max-width: 639px) {
-  :is(.speed-frame, .views-frame) { min-height: 320px; }
-  main > section > .wrap > .grid.fill { flex: 1 0 auto; }
+
+/* speed, the command line and saved views are built like the hero: a head row (the h2 on columns 1
+   to 6, the words from column 7, both from the same top), then the picture across the whole wrap
+   down to the section's foot. The picture is never taller than 3:4 of its width, so a tall screen
+   (1440p, 4K) leaves room under it rather than stand a window on its end. */
+.wide { display: flex; flex-direction: column; gap: var(--s-7); container-type: inline-size; }
+main > section > .wrap > .wide.fill { flex: 1 0 auto; }
+.wide__head { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: var(--gutter); row-gap: var(--s-5); align-items: start; }
+.wide__head > * { grid-column: 1 / -1; display: grid; gap: var(--s-4); min-width: 0; }
+.wide__head h2 { margin: 0; }
+.wide__side > .link { justify-self: start; }
+.wide__pic { flex: 1 1 0; min-height: 420px; max-height: min(75cqw, calc(var(--pic-h, 100cqw) + 2 * var(--ay, 0px))); }
+@media (min-width: 1024px) {
+  .wide__head > .wide__main { grid-column: 1 / span 6; }
+  .wide__head > .wide__side { grid-column: 7 / -1; }
+  .wide__pic { min-height: 360px; }
 }
+@media (min-width: 1024px) and (max-width: 1279px) { .wide { gap: var(--s-6); } .wide__pic { min-height: 240px; } }
+@media (max-width: 1023px) { .wide { gap: var(--s-6); } }
+@media (max-width: 639px) { .wide__pic { min-height: 320px; } }
 
 /* the hero: the head row (the h1 on columns 1 to 6, the lead, buttons and version from column 7, the
    page's one split line, both from the same top), then Weft's whole window on the page's ground down
@@ -39,13 +52,25 @@
    (88px + 10 * 24px) and the hero grows past the fold to hold them */
 @media (max-width: 639px) { .hero--window .hero__window { min-height: 328px; } }
 
-/* the tools: one panel height for the group, each piece cut by the panel's edges */
-.bento .panel { --p-h: 288px; }
-.bento .wc, .bento .ws { box-shadow: 0 0 0 1px var(--wf-border), 0 18px 40px -24px rgb(0 0 0 / .35); }
-.p-radix { --ax: 28px; --ay: 28px; }
+/* the tools: one panel height for the group, each piece cut by the panel's edges. A panel is never
+   taller than 9:10 of its width. */
+.bento .panel { --p-h: 288px; --ay: 28px; }
+#tools .bento { container-type: inline-size; }
+.p-wide { display: none; }
+/* two cards side by side share their rows, so both panels start on one line under the longer words */
+@media (min-width: 1024px) {
+  #tools .bento { grid-template-rows: auto auto minmax(0, 1fr); }
+  #tools .bento > .card { grid-row: span 3; display: grid; grid-template-rows: subgrid; row-gap: 0; }
+  #tools .bento > .card > p { margin-top: var(--s-2); }
+}
+.bento .wc, .bento .wf { box-shadow: 0 0 0 1px var(--wf-border), 0 18px 40px -24px rgb(0 0 0 / .35); }
+.p-radix { --ax: 28px; }
 .p-menu { --bx: 28px; --by: 28px; }
-.p-search { --ax: 24px; --ay: 28px; --fit-max: 380px; }
-.p-crop { --ax: 24px; --ay: 28px; }
+.p-search { --ax: 24px; }
+/* the search is the whole window, wide enough to keep its browser (it goes under 860px), cut by the
+   panel's right edge */
+.stage > .p-search { width: 960px; }
+.p-crop { --ax: 24px; }
 /* the menu needs the wide card to sit over the lanes, not the names */
 @media (max-width: 1279px) { .p-menu { display: none; } }
 @media (min-width: 640px) and (max-width: 1023px) {
@@ -56,24 +81,50 @@
 }
 @media (max-width: 639px) { .bento .panel { --p-h: 180px; } }
 
-/* speed: the figures roll once under the lead, the run zoomed out beside them */
-.speed-stats { margin-top: var(--s-4); }
-.speed-note { max-width: 60ch; }
-.speed-frame .stage > .at-corner { --ax: 40px; --ay: 40px; }
+/* a tall desktop screen: each card is a row of its own, the words beside a wide panel, two rows a
+   screen, so a panel stays wider than tall where two cards side by side would stand on end */
+@media (min-width: 1024px) and (min-height: 960px) {
+  #tools .bento { grid-template-rows: none; grid-auto-rows: minmax(0, 1fr); }
+  #tools .bento > .card {
+    grid-column: 1 / -1; grid-row: auto; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    grid-template-rows: auto 1fr; column-gap: var(--gutter); align-content: start;
+  }
+  #tools .bento > .card > :not(.panel) { grid-column: 1; }
+  #tools .bento > .card > p { margin-bottom: 0; }
+  #tools .bento > .card > .panel {
+    grid-column: 2; grid-row: 1 / -1; margin: 0; min-height: 0; height: 100%;
+    max-height: min(49cqw, calc(var(--pic-h) + 2 * var(--ay)));
+  }
+  .p-wide { display: block; }
+  .p-narrow { display: none; }
+}
 
-/* the command line: the terminal on the section's own ground, its top on the heading's line. On a
-   desktop the window runs down to the section's foot, the empty screen under the prompt as in a real
-   terminal; stacked on a tablet or a phone it is as tall as its session. */
-.script-grid > .script-term { align-self: stretch; }
-@media (max-width: 1023px) { .script-grid > .script-term { align-self: start; } }
-@media (max-width: 1023px) { .script-grid > .script-term { margin-top: var(--s-6); } }
+/* speed: the figures roll once under the heading, the run zoomed out under the words */
+.speed-stats { margin-top: var(--s-3); }
+.speed-note { max-width: 60ch; }
+.speed-frame { --ax: 40px; --ay: 40px; }
+
+/* the command line: the terminal on the section's own ground, never taller than its session
+   (--term-n lines, the prompt included). On a desktop screen too short for all of it, it shows the
+   newest whole lines, as a terminal scrolled to its prompt does. */
+@media (min-width: 1024px) {
+  .wide > .script-term {
+    min-height: 240px; max-height: calc(34px + 32px + var(--term-n) * 13px * 1.75); container-type: size;
+  }
+  .wide > .script-term > .term__screen {
+    flex: none; margin-top: auto; padding-top: 0; display: flex; flex-direction: column; justify-content: flex-end;
+    height: calc(16px + round(down, 100cqh - 34px - 32px, 13px * 1.75));
+  }
+  .wide > .script-term > .term__screen > .term__ln { flex: none; }
+}
+@media (max-width: 1023px) { .wide > .script-term { flex: none; min-height: 0; max-height: none; } }
 
 /* saved views: the words, then the window just after a reload, whole from side to side so its notice
    sits in its own top-right corner */
-.views-frame .stage > .p-win { --ax: 40px; --ay: 40px; right: 40px; }
+.views-frame { --ax: 40px; --ay: 40px; }
+.views-frame .stage > .p-win { right: 40px; }
 .views-list { display: grid; gap: var(--s-3); margin: var(--s-2) 0 0; padding: 0; list-style: none; }
 .views-list > li { padding-top: var(--s-3); border-top: 1px solid var(--line); }
-@media (max-width: 1023px) { #views .split-col { margin-bottom: var(--s-6); } }
 
 /* the close: "Weft" is four letters and never runs past the wrap, so its glyphs need no clip */
 .close__word { overflow: visible; }
@@ -111,10 +162,15 @@
   main > .hero > .wrap { height: auto; }
   main > section > .wrap > .grid.fill { flex: 1 0 auto; }
 }
-@media (min-width: 1024px) {
-  .hero--window .hero__window { min-height: 440px; }
-  :is(.speed-frame, .views-frame) { min-height: 480px; }
-}
+@media (min-width: 1024px) { .hero--window .hero__window { min-height: 440px; } }
+
+/* every picture runs to its frame's foot and the frame cuts it there. On a screen taller than every
+   row (4K at full size) the frame stops an inset under the last one rather than run the window on
+   empty: --pic-h is the picture's own height (index.astro). The words keep their place at the top. */
+.hero--window .hero__window { max-height: var(--pic-h); }
+.bento .panel { max-height: min(44cqw, calc(var(--pic-h) + 2 * var(--ay))); }
+/* a panel the cap stops short of its card leaves the slack over it, so a row's panels stand level */
+.bento .card--open > p { margin-bottom: auto; }
 
 /* #speed's figures roll like an odometer (src/scripts/site.ts): each digit is a column one line tall
    that clips a strip of digits, moved by transform only */

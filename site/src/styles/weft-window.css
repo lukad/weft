@@ -1,7 +1,7 @@
 /* Weft's window as the app draws it (gpui-kit's default themes). The page's faces stand in for the
    system UI face and the app's mono face. Colours come from the --wv-* variables (wave.ts themeCss),
    light or dark with the page. */
-.wf, .wc, .ws, .wm {
+.wf, .wc, .wm {
   --wf-bg: var(--wv-bg); --wf-ruler: var(--wv-ruler); --wf-border: var(--wv-border);
   --wf-text: var(--wv-text); --wf-muted: var(--wv-muted); --wf-x: var(--wv-x); --wf-z: var(--wv-z);
   --wf-green: var(--wv-green); --wf-cyan: var(--wv-cyan); --wf-link: var(--wv-link);
@@ -56,7 +56,7 @@
   grid-template-columns: var(--wf-names) var(--wf-values) minmax(0, 1fr);
   overflow: hidden;
 }
-.wf__body--side { grid-template-columns: 172px var(--wf-names) var(--wf-values) minmax(0, 1fr); }
+.wf__body--side { grid-template-columns: var(--wf-side, 172px) var(--wf-names) var(--wf-values) minmax(0, 1fr); }
 
 .wf__side {
   display: flex;
@@ -93,6 +93,13 @@
 .wf__tname { overflow: hidden; text-overflow: ellipsis; }
 .wf__tree li.is-shown .wf__tname { color: var(--wf-link); }
 .wf__tmeta { margin-left: auto; padding-left: 6px; color: var(--wf-muted); font-size: 12px; }
+/* a search hit (hierarchy.rs Item::Hit): the leaf name, then its scope small and muted, the typed
+   letters in blue in both */
+.wf__hits li { padding-left: 6px; }
+.wf__hits li.is-on { background: color-mix(in srgb, #5b93e6 18%, var(--wf-bg)); }
+.wf__hits .wf__tname { flex: none; max-width: 70%; }
+.wf__hscope { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12px; color: var(--wf-muted); }
+.wf__hits b { font-weight: inherit; color: var(--wf-link); }
 .wf__sidefoot { flex: none; padding: 6px 10px; border-top: 1px solid var(--wf-border); color: var(--wf-muted); font-size: 12px; white-space: nowrap; }
 
 .wf__names, .wf__values { min-width: 0; overflow: hidden; border-right: 1px solid var(--wf-border); }
@@ -116,7 +123,7 @@
 .wf__value.is-x { color: var(--wf-x); }
 .wf__value.is-z { color: var(--wf-z); }
 
-.wf__waves { min-width: 0; overflow: hidden; position: relative; }
+.wf__waves { min-width: 0; overflow: hidden; position: relative; grid-column: -2 / -1; }
 .wv text { font: 400 12px var(--font-mono); }
 .wv .wv-val text { font-weight: 500; fill: var(--wv-text); }
 .wv .wv-tick, .wv .wv-scale { fill: var(--wf-muted); }
@@ -174,18 +181,6 @@
 .wc__head { height: var(--wf-ruler-h); background: var(--wf-ruler); border-bottom: 1px solid var(--wf-border); }
 .wc__waves { min-width: 0; overflow: hidden; }
 
-/* the signal search (SearchPiece) */
-.ws {
-  display: flex; flex-direction: column; overflow: hidden; border-radius: 10px; background: var(--wf-bg); color: var(--wf-text);
-  font: 400 13px/1.2 var(--font-text); text-align: left; user-select: none;
-  box-shadow: 0 0 0 1px var(--wf-border), 0 18px 40px -24px rgb(0 0 0 / .5);
-}
-.ws__field { margin: 10px; height: 30px; color: var(--wf-text); }
-.ws__list { flex: 1 1 auto; list-style: none; margin: 0; padding: 0 6px 8px; }
-.ws__list li { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 6px; white-space: nowrap; }
-.ws__list li.is-on { background: color-mix(in srgb, #5b93e6 18%, transparent); }
-.ws__path { font: 400 12px var(--font-mono); overflow: hidden; text-overflow: ellipsis; color: var(--wf-muted); }
-.ws__path b { font-weight: 600; color: var(--wf-link); }
 
 /* a row's Format menu (FormatMenu) */
 .wm {
@@ -205,12 +200,11 @@
 
 /* every row lays its words on the window's own ground, as the app does, so a row the frame cuts away
    below never reads as words over the picture behind the window */
-.wf__name, .wf__value, .wf__tree li, .ws__list li { background-color: var(--wf-bg); }
+.wf__name, .wf__value, .wf__tree li { background-color: var(--wf-bg); }
 .wm__item { background-color: var(--wf-ruler); }
 .wf__name--group { background: color-mix(in srgb, var(--c) 6%, var(--wf-bg)); }
-.ws__list li.is-on { background: color-mix(in srgb, #5b93e6 18%, var(--wf-bg)); }
 .wm__item.is-on { background: #2f6fd6; }
-:where(.wf__name, .wf__value, .wf__tree li, .ws__list li, .wm__item) :where(span, b, em) { background-color: inherit; }
+:where(.wf__name, .wf__value, .wf__tree li, .wm__item) :where(span, b, em) { background-color: inherit; }
 
 /* a notice in the window's corner (gpui-kit's Notification): 382px wide, 16px in from the right and
    under the title bar, on the popover ground with the border and the toast shadow */

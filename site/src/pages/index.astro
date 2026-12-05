@@ -5,14 +5,15 @@
 import Page from '../layouts/Page.astro';
 import WeftWindow from '../components/WeftWindow.astro';
 import WaveCrop from '../components/WaveCrop.astro';
-import SearchPiece from '../components/SearchPiece.astro';
 import FormatMenu from '../components/FormatMenu.astro';
 import Terminal from '../components/Terminal.astro';
 import Downloads from '../components/Downloads.astro';
 import Faq from '../components/Faq.astro';
 import FooterLinks from '../components/FooterLinks.astro';
-import { BENCH, RADIX, ANALOG, MARK, WHOLE, SAVED, M_WRITE, M_FLASH, M_OVERFLOW } from '../data/views';
+import { BENCH, RADIX, ANALOG, MARK, WHOLE, SAVED, POLL, M_WRITE, M_FLASH, M_OVERFLOW } from '../data/views';
 import { REPO, RELEASES, SPEED, VERSION } from '../data/facts';
+import { RULER_H, rowsHeight, type Row } from '../lib/wave';
+import { signal } from '../data/sim';
 import '../styles/home.css';
 
 const icon = '/favicon.svg';
@@ -40,6 +41,34 @@ const app = {
 };
 // the overflow time as the terminal types it, 4.51us
 const OV = `${+(M_OVERFLOW.t / 1000).toFixed(3)}us`;
+// each picture's own height, which caps its frame (home.css), so a screen taller than every row
+// never stretches a window past its last one: a crop's ruler and rows, a window's bar, ruler, rows
+// and status bar
+const crop = (rows: Row[]) => RULER_H + rowsHeight(rows, 28);
+const win = (rows: Row[], status = true) => 34 + RULER_H + rowsHeight(rows, 24) + (status ? 26 : 0);
+const picH = (...h: number[]) => `--pic-h: ${Math.max(...h)}px`;
+// the terminal's session: the run fails on the overflow assertion after the test bench has printed
+// each byte the UART sent (read off the simulation), Verilator stops, then weft opens the dump
+const tx = signal('TOP.tb_soc.dut.uart0.shift').changes.filter(([t, v]) => t > 0 && t < M_OVERFLOW.t && typeof v === 'number');
+const session = [
+  '$ make sim',
+  './obj_dir/Vtb_soc +trace',
+  ...tx.map(([t, v]) => `[${t}] uart0: tx '${String.fromCharCode(v as number)}'`),
+  `! [${M_OVERFLOW.t}] %Error: uart_tx.sv:57: Assertion failed in TOP.tb_soc.dut.uart0: tx FIFO overflow`,
+  '! %Error: uart_tx.sv:57: Verilog $stop',
+  'Aborting...',
+  'make: *** [Makefile:12: sim] Aborted (core dumped)',
+  `$ weft tb_soc.fst --add '**.uart0.*' --goto ${OV}`,
+  `$ weft marker ${OV} overflow`,
+  "$ weft add '**.*valid'",
+  '$ weft zoom 4us 5us',
+  "$ weft add '**.dma.*'",
+  '! weft: nothing matches "**.dma.*"',
+  '! weft: nothing to add',
+  '$ echo $?',
+  '1',
+  '$ make sim  # the open window reloads by itself',
+];
 const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg>';
 ---
 <Page
@@ -91,7 +120,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           <p class="hero__proof">Version {VERSION} for macOS, Windows and Linux. Open source, MIT or Apache-2.0.</p>
         </div>
       </div>
-      <div class="hero__window"><WeftWindow
+      <div class="hero__window" style={picH(win(BENCH))}><WeftWindow
         class="hero__wf"
         rows={BENCH}
         t0={380}
@@ -112,7 +141,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           <h2 id="tools-h">Features for reading waveforms</h2>
           <p><a class="link" href={`${REPO}#readme`}>Read the README</a></p>
         </div>
-        <div class="grid bento">
+        <div class="grid bento" style={picH(crop(RADIX), win(POLL, false))}>
           <article class="card card--row card--open span-6">
             <h3>11 value formats for buses</h3>
             <p>Hex, binary, octal, signed or unsigned decimal, ASCII, fixed or floating point, simulation time or a count of set bits. Enums from FST and GHW files appear by name. Invert, reverse or Gray-decode the bits first.</p>
@@ -128,19 +157,19 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
             <p>Type a few letters from anywhere in a signal's path. Typing uatx finds uart0.tx.</p>
             <div class="panel" role="img" aria-label="Weft's signal search with uatx typed and uart0.tx first in the results">
               <div class="stage">
-                <div class="at-rise fit to-edge p-search"><SearchPiece query="uatx" max={5} /></div>
+                <div class="at-corner to-edge p-search"><WeftWindow rows={POLL} t0={380} t1={1300} waveWidth={560} search="uatx" sideW={280} values={false} status={false} /></div>
               </div>
             </div>
           </article>
         </div>
       </div>
-      <div class="grid bento">
+      <div class="grid bento" style={picH(crop(ANALOG), crop(MARK))}>
         <article class="card card--row card--open span-6">
           <h3>Analog waveforms</h3>
           <p>Draw a bus or a real as a stepped or interpolated trace, for ADC samples, filter outputs or supply voltages.</p>
           <div class="panel" role="img" aria-label="A 12-bit ADC sampling a 625 kHz tone, drawn stepped and interpolated, and the supply voltage as a real">
             <div class="stage">
-              <div class="at-corner to-edge p-crop"><WaveCrop rows={ANALOG} t0={0} t1={3400} width={640} rowH={28} cursor={1500} /></div>
+              <div class="at-corner to-edge p-crop"><WaveCrop rows={ANALOG} t0={0} t1={3400} width={800} rowH={28} cursor={1500} /></div>
             </div>
           </div>
         </article>
@@ -149,7 +178,8 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           <p>Name the moments you care about and jump between them. Set a baseline to see the time from it to the cursor.</p>
           <div class="panel" role="img" aria-label="A marker named write on the first AXI write, and a baseline 640 ns before the cursor as the UART sends the bits of its first byte">
             <div class="stage">
-              <div class="at-corner to-edge p-crop"><WaveCrop rows={MARK} t0={400} t1={1300} width={440} rowH={28} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
+              <div class="at-corner to-edge p-crop p-narrow"><WaveCrop rows={MARK} t0={400} t1={1300} width={440} rowH={28} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
+              <div class="at-corner to-edge p-crop p-wide"><WaveCrop rows={MARK} t0={400} t1={1300} width={720} rowH={28} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
             </div>
           </div>
         </article>
@@ -159,20 +189,24 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
 
   <section class="section" id="speed" aria-labelledby="speed-h">
     <div class="wrap">
-      <div class="grid fill">
-        <div class="span-5 split-col">
-          <h2 id="speed-h">Large waveform files stay fast</h2>
-          <p class="t-lead">Weft reads files on a background thread and loads each signal when you add it, so the window never freezes. Scrolling and zooming stay smooth, even with the whole run in view.</p>
-          <dl class="stats speed-stats" data-roll>
-            <div><dt class="t-small muted">VCD file</dt><dd class="t-stat">{SPEED.file}</dd></div>
-            <div><dt class="t-small muted">signals</dt><dd class="t-stat">{SPEED.signals}</dd></div>
-            <div><dt class="t-small muted">to load</dt><dd class="t-stat">{SPEED.load}</dd></div>
-          </dl>
-          <p class="t-small muted speed-note">That is all {SPEED.changes} value changes in the file, parsed by Weft {SPEED.version} on {SPEED.machine}. Build the same file with <a href={SPEED.generator}>the stress generator</a> and time your own machine.</p>
+      <div class="wide fill">
+        <div class="wide__head">
+          <div class="wide__main">
+            <h2 id="speed-h">Large waveform files stay fast</h2>
+            <dl class="stats speed-stats" data-roll>
+              <div><dt class="t-small muted">VCD file</dt><dd class="t-stat">{SPEED.file}</dd></div>
+              <div><dt class="t-small muted">signals</dt><dd class="t-stat">{SPEED.signals}</dd></div>
+              <div><dt class="t-small muted">to load</dt><dd class="t-stat">{SPEED.load}</dd></div>
+            </dl>
+          </div>
+          <div class="wide__side">
+            <p class="t-lead">Weft reads files on a background thread and loads each signal when you add it, so the window never freezes. Scrolling and zooming stay smooth, even with the whole run in view.</p>
+            <p class="t-small muted speed-note">That is all {SPEED.changes} value changes in the file, parsed by Weft {SPEED.version} on {SPEED.machine}. Build the same file with <a href={SPEED.generator}>the stress generator</a> and time your own machine.</p>
+          </div>
         </div>
-        <div class="frame frame--fill span-6 start-7 speed-frame" role="img" aria-label="The whole six microsecond run zoomed out: the clock as a solid band, the UART sending its bytes, the ADC tone and the SPI read, with markers on the first write and the TX FIFO overflow">
+        <div class="frame wide__pic speed-frame" style={picH(crop(WHOLE))} role="img" aria-label="The whole six microsecond run zoomed out: the clock as a solid band, the UART sending its bytes, the ADC tone and the SPI read, with markers on the first write and the TX FIFO overflow">
           <div class="stage">
-            <div class="at-corner to-edge"><WaveCrop rows={WHOLE} t0={0} t1={6000} width={720} rowH={28} markers={[M_WRITE, M_OVERFLOW]} /></div>
+            <div class="at-corner to-edge"><WaveCrop rows={WHOLE} t0={0} t1={6000} width={1240} rowH={28} markers={[M_WRITE, M_OVERFLOW]} /></div>
           </div>
         </div>
       </div>
@@ -181,31 +215,20 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
 
   <section class="section ground-surface" id="script" aria-labelledby="script-h">
     <div class="wrap">
-      <div class="grid fill script-grid">
-        <div class="span-5 split-col">
-          <h2 id="script-h">Control the waveform window from the command line</h2>
-          <p class="t-lead">Open a file, add signals, jump to a time, set markers and reload from a script, a Makefile or your editor. The weft command, which comes with the Homebrew, AUR and tarball installs, talks to the window that is already open.</p>
-          <p>Each command sets an exit code, so a script notices when a signal doesn't exist. Other programs can send the same commands as JSON over a local socket.</p>
-          <a class="link" href={`${REPO}#controlling-weft-from-other-tools`}>Read the command reference</a>
+      <div class="wide fill" style={`--term-n: ${session.length + 1}`}>
+        <div class="wide__head">
+          <div class="wide__main"><h2 id="script-h">Control the waveform window from the command line</h2></div>
+          <div class="wide__side">
+            <p class="t-lead">Open a file, add signals, jump to a time, set markers and reload from a script, a Makefile or your editor. The weft command, which comes with the Homebrew, AUR and tarball installs, talks to the window that is already open.</p>
+            <p>Each command sets an exit code, so a script notices when a signal doesn't exist. Other programs can send the same commands as JSON over a local socket.</p>
+            <a class="link" href={`${REPO}#controlling-weft-from-other-tools`}>Read the command reference</a>
+          </div>
         </div>
         <Terminal
-          class="span-6 start-7 script-term"
+          class="wide__pic script-term"
           title="~/soc/sim"
           label="A terminal where a simulation fails a TX FIFO overflow assertion at 4.51 us, Weft opens the dump at that time with the UART's signals and a marker, a pattern that matches nothing exits with 1, and the open window reloads after the next run"
-          lines={[
-            '$ make sim',
-            `! [${M_OVERFLOW.t}] %Error: uart_tx.sv:57: Assertion failed in TOP.tb_soc.dut.uart0: tx FIFO overflow`,
-            `$ weft tb_soc.fst --add '**.uart0.*' --goto ${OV}`,
-            `$ weft marker ${OV} overflow`,
-            "$ weft add '**.*valid'",
-            '$ weft zoom 4us 5us',
-            "$ weft add '**.dma.*'",
-            '! weft: nothing matches "**.dma.*"',
-            '! weft: nothing to add',
-            '$ echo $?',
-            '1',
-            '$ make sim  # the open window reloads by itself',
-          ]}
+          lines={session}
         />
       </div>
     </div>
@@ -213,18 +236,20 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
 
   <section class="section" id="views" aria-labelledby="views-h">
     <div class="wrap">
-      <div class="grid fill">
-        <div class="span-5 split-col">
-          <h2 id="views-h">Saved views</h2>
-          <p class="t-lead">Weft remembers what you set up for each file. A dump reopens with its signals, formats, groups and markers.</p>
-          <ul class="views-list">
-            <li>When the simulator rewrites the file, Weft reloads it and keeps your rows, markers, cursor and zoom.</li>
-            <li>Save a view as a .weft file to share it or open it on another dump.</li>
-          </ul>
+      <div class="wide fill">
+        <div class="wide__head">
+          <div class="wide__main"><h2 id="views-h">Saved views</h2></div>
+          <div class="wide__side">
+            <p class="t-lead">Weft remembers what you set up for each file. A dump reopens with its signals, formats, groups and markers.</p>
+            <ul class="views-list">
+              <li>When the simulator rewrites the file, Weft reloads it and keeps your rows, markers, cursor and zoom.</li>
+              <li>Save a view as a .weft file to share it or open it on another dump.</li>
+            </ul>
+          </div>
         </div>
-        <div class="frame frame--fill span-6 start-7 views-frame" role="img" aria-label="Weft just after it reloaded tb_soc.fst, with its notice in the corner: the AXI and UART groups, their formats, the overflow marker and the cursor are as they were before the run">
+        <div class="frame wide__pic views-frame" style={picH(win(SAVED, false))} role="img" aria-label="Weft just after it reloaded tb_soc.fst, with its notice in the corner: the AXI and UART groups, their formats, the overflow marker and the cursor are as they were before the run">
           <div class="stage">
-            <div class="at-corner to-edge p-win"><WeftWindow rows={SAVED} t0={4300} t1={5500} waveWidth={600} cursor={4730} markers={[M_OVERFLOW]} sidebar={false} status={false} toast="Reloaded tb_soc.fst" /></div>
+            <div class="at-corner to-edge p-win"><WeftWindow rows={SAVED} t0={4300} t1={5500} waveWidth={1000} cursor={4730} markers={[M_OVERFLOW]} sidebar={false} status={false} toast="Reloaded tb_soc.fst" /></div>
           </div>
         </div>
       </div>

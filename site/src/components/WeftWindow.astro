@@ -4,6 +4,8 @@
 // width and the window clips it, so a narrower frame shows a shorter stretch of time, like a
 // narrower window would.
 import { waveSvg, valuesAt, rowName, badge, namesWidth, rowVars, timeLabel, deltaLabel, RULER_H, type Row, type Marker } from '../lib/wave';
+import { signals } from '../data/sim';
+import { search as find } from '../lib/search';
 import SigName from './SigName.astro';
 import '../styles/weft-window.css';
 
@@ -30,13 +32,15 @@ interface Props {
   file?: string;
   format?: string;
   label?: string; // none: the window is part of a picture that carries the label
-  tree?: TreeItem[];
-  search?: string;
+  open?: string[]; // the scopes open in the browser, by full path
+  search?: string; // typed in the browser's field: the hits replace the tree
   loaded?: string;
   class?: string;
   namesW?: number; // the least width of the names column, which grows to fit the longest name
   valuesW?: number;
   status?: boolean;
+  values?: boolean; // the value column, which a narrow crop leaves out
+  sideW?: number; // the browser's width, 280 in the app until it is dragged; the pictures use less
   toast?: string; // a notice in the window's top-right corner, as Weft shows after a reload
 }
 
@@ -53,37 +57,48 @@ const {
   file = 'tb_soc.fst',
   format = 'FST',
   label,
-  tree,
+  open = ['TOP', 'TOP.tb_soc', 'TOP.tb_soc.dut', 'TOP.tb_soc.dut.cpu', 'TOP.tb_soc.dut.uart0', 'TOP.tb_soc.dut.adc0'],
   search,
   loaded = 'loaded in 2 ms',
   class: cls = '',
   namesW = 0,
   valuesW = 96,
   status = true,
+  values: showValues = true,
+  sideW = 172,
   toast,
 } = Astro.props;
 
 const svg = waveSvg(rows, { t0, t1, width: waveWidth, rowH, cursor, baseline, markers });
 const values = cursor !== undefined ? valuesAt(rows, cursor) : rows.map(() => ({ text: '', unknown: false }));
-const defaultTree: TreeItem[] = [
-  { name: 'TOP', depth: 0, kind: 'scope', open: true },
-  { name: 'tb_soc', depth: 1, kind: 'scope', open: true, count: 3 },
-  { name: 'clk', depth: 2, kind: 'bit', shown: true },
-  { name: 'rst_n', depth: 2, kind: 'bit', shown: true },
-  { name: 'vdd_sense', depth: 2, kind: 'real', width: 'real' },
-  { name: 'dut', depth: 2, kind: 'scope', open: true },
-  { name: 'adc0', depth: 3, kind: 'scope', count: 2 },
-  { name: 'axi', depth: 3, kind: 'scope', count: 15 },
-  { name: 'cpu', depth: 3, kind: 'scope', open: true, count: 5 },
-  { name: 'a1', depth: 4, kind: 'vec', width: '[31:0]' },
-  { name: 'a2', depth: 4, kind: 'vec', width: '[31:0]' },
-  { name: 'instr', depth: 4, kind: 'vec', width: '[31:0]', shown: true },
-  { name: 'pc', depth: 4, kind: 'vec', width: '[31:0]', shown: true },
-  { name: 'state', depth: 4, kind: 'vec', width: '[1:0]', shown: true },
-  { name: 'spi0', depth: 3, kind: 'scope', count: 4 },
-  { name: 'uart0', depth: 3, kind: 'scope', count: 5 },
-];
-const items = tree ?? defaultTree;
+// the browser's tree as the app flattens it (hierarchy.rs flatten_tree): a scope, then its signals,
+// then its scopes, each in name order, with the count of its own signals beside it
+const all = [...signals().values()];
+const shownPaths = new Set(rows.map((r) => r.path));
+const parent = (p: string) => p.slice(0, p.lastIndexOf('.'));
+const scopes = new Set<string>();
+for (const sig of all) for (let p = parent(sig.path); p; p = p.includes('.') ? parent(p) : '') scopes.add(p);
+const byName = (a: string, b: string) => a.localeCompare(b);
+function walk(scope: string, depth: number): TreeItem[] {
+  const name = scope.slice(scope.lastIndexOf('.') + 1);
+  const own = all.filter((sig) => parent(sig.path) === scope).sort((a, b) => byName(a.path, b.path));
+  const isOpen = open.includes(scope);
+  const out: TreeItem[] = [{ name, depth, kind: 'scope', open: isOpen, count: own.length || undefined }];
+  if (!isOpen) return out;
+  for (const sig of own) {
+    const kind = sig.width === 0 ? 'real' : sig.width === 1 ? 'bit' : 'vec';
+    const width = sig.width === 0 ? 'real' : sig.width > 1 ? `[${sig.width - 1}:0]` : undefined;
+    out.push({ name: sig.path.slice(sig.path.lastIndexOf('.') + 1), depth: depth + 1, kind, width, shown: shownPaths.has(sig.path) });
+  }
+  for (const sub of [...scopes].filter((p) => parent(p) === scope).sort(byName)) out.push(...walk(sub, depth + 1));
+  return out;
+}
+const items = [...scopes].filter((p) => !p.includes('.')).sort(byName).flatMap((p) => walk(p, 0));
+const hits = search ? find(search) : [];
+// the hit's leaf name first and its scope after it, muted, the typed letters marked in both
+const marked = (text: string, from: number, idx: number[]) =>
+  [...text].map((ch, i) => ({ ch, on: idx.includes(from + i) }));
+const footer = search ? `${hits.length} matches` : `${all.length} signals in ${scopes.size} scopes`;
 const shownCount = rows.filter((r) => !r.group).length;
 const bodyH = RULER_H + rows.reduce((h, r) => h + (r.units ?? 1) * rowH, 0);
 const vars = {
@@ -91,7 +106,8 @@ const vars = {
   '--wf-ruler-h': `${RULER_H}px`,
   '--wf-names': `${namesWidth(rows, { min: namesW })}px`,
   '--wf-names-sm': `${namesWidth(rows, { tags: false, min: 100 })}px`,
-  '--wf-values': `${valuesW}px`,
+  '--wf-values': showValues ? `${valuesW}px` : '0px',
+  '--wf-side': `${sideW}px`,
   '--wf-body-h': `${bodyH}px`,
 };
 ---
@@ -127,6 +143,21 @@ const vars = {
           <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.3 10.3 14 14"/></svg>
           {search ? <span class="wf__query">{search}<i class="wf__caret"></i></span> : <span>Search signals</span>}
         </div>
+        {search ? (
+          <ul class="wf__tree wf__hits">
+            {hits.map((h, i) => {
+              const cut = h.s.path.lastIndexOf('.');
+              const kind = h.s.width === 0 ? 'real' : h.s.width === 1 ? 'bit' : 'vec';
+              return (
+                <li class:list={[`wf__ti--${kind}`, { 'is-on': i === 0 }]} style="--d:0">
+                  <span class="wf__badge">{kind === 'bit' ? '1' : kind === 'real' ? 'r' : 'n'}</span>
+                  <span class="wf__tname">{marked(h.s.path.slice(cut + 1), cut + 1, h.hits).map((c) => (c.on ? <b>{c.ch}</b> : c.ch))}</span>
+                  <span class="wf__hscope">{marked(h.s.path.slice(0, cut), 0, h.hits).map((c) => (c.on ? <b>{c.ch}</b> : c.ch))}</span>
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
         <ul class="wf__tree">
           {items.map((it) => (
             <li class:list={[`wf__ti--${it.kind}`, { 'is-shown': it.shown }]} style={`--d:${it.depth}`}>
@@ -143,7 +174,8 @@ const vars = {
             </li>
           ))}
         </ul>
-        <div class="wf__sidefoot">34 signals in 8 scopes</div>
+        )}
+        <div class="wf__sidefoot">{footer}</div>
       </div>
     )}
     <div class="wf__names" aria-hidden="true">
@@ -156,12 +188,12 @@ const vars = {
         </div>
       ))}
     </div>
-    <div class="wf__values" aria-hidden="true">
+    {showValues && <div class="wf__values" aria-hidden="true">
       <div class="wf__head">Value</div>
       {rows.map((row, i) => (
         <div class:list={['wf__value', { 'is-x': values[i].unknown && !values[i].z, 'is-z': values[i].z }]} style={rowVars(row)}>{values[i].text}</div>
       ))}
-    </div>
+    </div>}
     <div class="wf__waves" set:html={svg} />
   </div>
   {toast && <div class="wf__toast" aria-hidden="true">{toast}</div>}
@@ -170,7 +202,7 @@ const vars = {
     {cursor !== undefined && <span>Cursor <b>{timeLabel(cursor)}</b></span>}
     {baseline !== undefined && <span class="wf__base">Baseline <b>{timeLabel(baseline)}</b></span>}
     {baseline !== undefined && cursor !== undefined && <span>Delta <b>{deltaLabel(cursor - baseline)}</b></span>}
-    <span class="wf__statr">{format} · 34 signals · timescale 1 ns · ends at 6 us</span>
+    <span class="wf__statr">{format} · {all.length} signals · timescale 1 ns · ends at 6 us</span>
     <span class="wf__loaded">{loaded}</span>
   </div>}
 </div>
