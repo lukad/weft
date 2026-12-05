@@ -120,8 +120,8 @@ brings the dialog back to change a loaded filter.
 
 A row uses a filter when it asks for it, by its name under Value Names or with
 `weft filter PROGRAM ROWS`, and a bus on Automatic uses it when the filter runs and the bus is among
-its signals. Such a bus takes its names from the first of the view's maps that has it among its
-signals, or else from the first running filter that does.
+its signals. Such a bus takes its names from the first of these that has it among its signals: the
+view's maps, the view's filters, then the maps and filters of the [project file](#project-file).
 
 Filters are part of the view like maps. A view keeps the program and the files in its arguments
 relative to itself when they are near it, so a view kept with its project works on other machines. A
@@ -131,6 +131,38 @@ opens.
 As a view can come from anyone, a filter it brings runs only once you allow it: Weft asks when the
 view opens and remembers your answer. A filter you turned down can still be allowed under Value Names.
 Filters you start yourself are allowed from then on.
+
+### Project file
+
+A `weft.toml` gives every waveform in its folder, and in the folders below it, the same value maps and
+filters, with no view to set up first. Kept with the code that writes the waveforms, it gives everyone
+who opens one the same names on every simulation run:
+
+```toml
+[[maps]]
+path = "tools/fsm_states.map"
+signals = ["top.**.state_q"]      # adds to the map's own # signals: lines
+
+[[filters]]
+program = "python3"
+args = ["tools/rv-disasm.py", "--elf=./build/fw.elf"]
+signals = ["top.cpu.**.instr_q"]
+radix = "hex"                     # optional, as is name
+name = "rv-disasm"
+```
+
+- Weft uses the `weft.toml` in the waveform's folder, or else the one in the nearest folder above it.
+- Paths are relative to the project file. A filter's arguments follow the rule of the dialog, from the
+  project file's folder: those that start with `./` or `../`, and those that name a file that is there,
+  are paths. A program named bare, like `python3`, is found on the PATH.
+- A filter starts once a row needs it, and runs only once you allow it, as one from a view does. Weft
+  remembers your answer.
+- The project's maps and filters show under From weft.toml in Value Names, where a row can pick one by
+  hand. Views leave them to the project file, and a row that picked a project filter keeps only its name,
+  so it follows edits of the file. That is why two filters need different names: give one a `name` when
+  both run the same program.
+- Weft reads the file again when it changes, and says in a notification what is wrong with it and on
+  which line. A project file that appears or goes away counts from the next reload.
 
 ## Controlling Weft from other tools
 

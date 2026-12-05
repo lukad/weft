@@ -83,13 +83,17 @@ pub struct SignalEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analog: Option<Analog>,
     /// The value map file the row asked for. Without one or a filter, the
-    /// row uses the first map in `ViewFile::maps` whose signals take it in,
-    /// or else the first running filter in `ViewFile::filters`.
+    /// row uses the first map or filter whose signals take it in, see
+    /// [`crate::project`] for the order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map: Option<PathBuf>,
     /// The value filter the row asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<FilterSpec>,
+    /// The project file's value filter the row asked for, by its name, so
+    /// the row follows edits of the project file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_filter: Option<String>,
     /// The row shows no value names, even when a map would apply.
     #[serde(default, skip_serializing_if = "is_default")]
     pub map_off: bool,
@@ -222,7 +226,7 @@ impl ViewFile {
 }
 
 /// Program lookup on the PATH, `find_program` outside of tests.
-type Find<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
+pub(crate) type Find<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
 
 /// Makes a filter's program and the files in its arguments relative to
 /// `view_path`'s directory where they are near it, so a view shared with its
@@ -253,8 +257,8 @@ fn relative_filter(spec: &mut FilterSpec, view_path: &Path, find: Find) {
 
 /// Undoes `relative_filter` for a view loaded from `view_path`. An argument
 /// is a path when it starts with `./` or `../`, or names a file next to the
-/// view, as one written by hand may.
-fn resolve_filter(spec: &mut FilterSpec, view_path: &Path, find: Find) {
+/// view, as one written by hand may. Project files read their filters so too.
+pub(crate) fn resolve_filter(spec: &mut FilterSpec, view_path: &Path, find: Find) {
     let dir = view_path.parent().unwrap_or(Path::new("."));
     spec.program = if is_bare(&spec.program) {
         let name = spec.program.to_string_lossy().into_owned();
@@ -303,7 +307,7 @@ fn relativize(path: &Path, view_path: &Path) -> PathBuf {
 }
 
 /// A path from a view loaded from `view_path`, made absolute.
-fn resolve(path: &Path, view_path: &Path) -> PathBuf {
+pub(crate) fn resolve(path: &Path, view_path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -494,6 +498,12 @@ mod tests {
             filter: Some(spec.clone()),
             ..Default::default()
         });
+        // A project filter goes by its name, with nothing to resolve.
+        v.signals.push(SignalEntry {
+            path: "top.cpu.ir".into(),
+            project_filter: Some("rv32".into()),
+            ..Default::default()
+        });
         v.relative_files(&view);
         assert_eq!(v.filters[0].program, PathBuf::from("../tools/rv.py"));
         assert_eq!(
@@ -505,6 +515,7 @@ mod tests {
         let text = v.to_toml().unwrap();
         assert!(text.contains("radix = \"bin\""), "{text}");
         assert!(text.contains("signals = [\"top.cpu.**.instr\"]"), "{text}");
+        assert!(text.contains("project_filter = \"rv32\""), "{text}");
         let mut back = ViewFile::from_toml(&text).unwrap();
         assert_eq!(back, v);
         back.resolve_files(&view);
@@ -515,6 +526,7 @@ mod tests {
         let elf = resolved.args[3].strip_prefix("--elf=").unwrap();
         assert_eq!(Path::new(elf), abs("/proj/views/fw.elf"));
         assert_eq!(back.signals[0].filter.as_ref(), Some(resolved));
+        assert_eq!(back.signals[1].project_filter.as_deref(), Some("rv32"));
         assert_eq!(back.filters[1], far);
     }
 

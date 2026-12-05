@@ -146,7 +146,8 @@ impl HierarchyPanel {
                 DocumentEvent::SourceChanged
                 | DocumentEvent::MapProblems { .. }
                 | DocumentEvent::FilterProblem { .. }
-                | DocumentEvent::FiltersBlocked => {}
+                | DocumentEvent::FiltersBlocked
+                | DocumentEvent::ProjectProblem { .. } => {}
             }),
         ];
         let wave = doc.read(cx).wave.clone();

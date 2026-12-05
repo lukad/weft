@@ -830,7 +830,7 @@ impl WaveView {
                 });
                 let names_error = row.as_signal().and_then(|s| {
                     let mark = match s.names_choice {
-                        NamesChoice::Filter(_) => "filter?",
+                        NamesChoice::Filter(_) | NamesChoice::ProjectFilter(_) => "filter?",
                         _ => "map?",
                     };
                     doc.names_error(s).map(|e| (mark, SharedString::from(e)))
@@ -1120,6 +1120,16 @@ fn row_menu(
     let loaded = doc.maps.clone();
     let blocked = |f: &FilterSpec| matches!(doc.filter_state(f), Some(FilterState::Blocked { .. }));
     let filters: Vec<(FilterSpec, bool)> = doc.filters.iter().map(|f| (f.clone(), blocked(f))).collect();
+    // The project's, with whether each is blocked once it is in use.
+    let project_maps = doc.project_maps();
+    let project_filters: Vec<(FilterSpec, Option<bool>)> = doc
+        .project_filters()
+        .into_iter()
+        .map(|f| {
+            let state = doc.filter_state(&f).map(|_| blocked(&f));
+            (f, state)
+        })
+        .collect();
     let mut menu = menu;
     if row.is_group() {
         let folded = doc.is_collapsed(id);
@@ -1259,6 +1269,19 @@ fn row_menu(
                 let filter = NamesChoice::Filter(spec.clone());
                 menu = menu.item(names_item(spec.name(), choice == filter, &map_doc, id, filter));
             }
+            // The project file's come from there each time, so they can
+            // be chosen but not edited or unloaded here.
+            if !project_maps.is_empty() || !project_filters.is_empty() {
+                menu = menu.separator().label(PROJECT_LABEL);
+            }
+            for path in &project_maps {
+                let file = NamesChoice::File(path.clone());
+                menu = menu.item(names_item(map_name(path), choice == file, &map_doc, id, file));
+            }
+            for (spec, _) in &project_filters {
+                let filter = NamesChoice::ProjectFilter(spec.name());
+                menu = menu.item(names_item(spec.name(), choice == filter, &map_doc, id, filter));
+            }
             let (map_load_doc, filter_load_doc) = (map_doc.clone(), map_doc.clone());
             menu = menu
                 .separator()
@@ -1285,8 +1308,14 @@ fn row_menu(
                     },
                 ));
             }
-            // A filter that came with a view runs once the user allows it.
-            for (spec, _) in filters.iter().filter(|(_, blocked)| *blocked) {
+            // In use, a project filter is one more to allow or restart.
+            let in_use = project_filters
+                .iter()
+                .filter_map(|(spec, blocked)| Some((spec.clone(), (*blocked)?)));
+            let all: Vec<(FilterSpec, bool)> = filters.iter().cloned().chain(in_use).collect();
+            // A filter that came with a view or the project runs once the
+            // user allows it.
+            for (spec, _) in all.iter().filter(|(_, blocked)| *blocked) {
                 let allow_doc = map_doc.clone();
                 let spec = spec.clone();
                 menu = menu.item(PopupMenuItem::new(format!("Allow {} to Run", spec.name())).on_click(
@@ -1298,7 +1327,7 @@ fn row_menu(
             }
             // A filter that stopped, or reads a file that changed, starts
             // over from here.
-            for (spec, _) in filters.iter().filter(|(_, blocked)| !*blocked) {
+            for (spec, _) in all.iter().filter(|(_, blocked)| !*blocked) {
                 let restart_doc = map_doc.clone();
                 let spec = spec.clone();
                 menu = menu.item(
@@ -1516,6 +1545,9 @@ fn format_item(
         });
     })
 }
+
+/// The heading of the project file's maps and filters in menus.
+const PROJECT_LABEL: &str = "From weft.toml";
 
 /// A menu item that picks where a row gets value names, and the rows
 /// selected with it when it is part of the selection.

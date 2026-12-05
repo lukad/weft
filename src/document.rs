@@ -8,9 +8,11 @@ use anyhow::{Context as _, Result};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 use weft_core::analog::{Analog, Envelope};
+use weft_core::control::path_matches;
 use weft_core::filter::{Filter, FilterEvent, FilterSpec, StartOptions};
 use weft_core::mapping::{ValueMap, Warning};
 use weft_core::model::{Encoding, EnumMap, Time, VarId};
+use weft_core::project::Project;
 use weft_core::query::{next_edge, prev_edge};
 use weft_core::search::SearchIndex;
 use weft_core::timefmt::TimeFormat;
@@ -76,8 +78,8 @@ pub struct SignalRow {
 /// Where a row gets its value names from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum NamesChoice {
-    /// The first map, or else the first running filter, of the view whose
-    /// signals take the row in.
+    /// The first map or filter whose signals take the row in, in the
+    /// order `weft_core::project` gives.
     #[default]
     Auto,
     /// No names, even when a map would apply.
@@ -86,6 +88,9 @@ pub enum NamesChoice {
     File(PathBuf),
     /// This value filter.
     Filter(FilterSpec),
+    /// The project file's filter of this name. By name, so the row follows
+    /// edits of the project file.
+    ProjectFilter(String),
 }
 
 /// The names a row resolved to. They follow from the row's choice and the
@@ -303,9 +308,11 @@ pub enum DocumentEvent {
     /// A value filter could not start, or stopped. The message says which
     /// and why.
     FilterProblem { message: String },
-    /// A view brought value filters the user has not allowed to run. See
-    /// `Document::filters_to_ask`.
+    /// A view or the project brought value filters the user has not
+    /// allowed to run. See `Document::filters_to_ask`.
     FiltersBlocked,
+    /// The project file could not be read. The message says why.
+    ProjectProblem { message: String },
 }
 
 pub struct Document {
@@ -338,9 +345,18 @@ pub struct Document {
     map_watchers: HashMap<PathBuf, Option<(FileWatcher, Task<()>)>>,
     /// Value filters in the view, in load order.
     pub filters: Vec<FilterSpec>,
-    /// The filters `sync_filters` has taken in: those in `filters` and any
-    /// a row asks for. Leaving it stops a filter's program.
+    /// The filters `sync_filters` has taken in: those in `filters`, the
+    /// project's once a row needs them, and any a row asks for. Leaving it
+    /// stops a filter's program.
     filter_entries: HashMap<FilterSpec, FilterEntry>,
+    /// The `weft.toml` that applies to the waveform, as last read. It is not
+    /// part of the view or of undo: its maps and filters come from the file.
+    pub project: Option<Project>,
+    /// Reads the project file again when it changes.
+    project_watcher: Option<(FileWatcher, Task<()>)>,
+    /// What was last said about a project file that could not be read, so
+    /// a reload does not say it again while the file stays as it was.
+    project_problem: Option<String>,
     fit_pending: bool,
     /// A range to show and a time to reveal, asked for before the waveform
     /// area had a width. The first width applies them.
@@ -392,6 +408,9 @@ impl Document {
             map_watchers: HashMap::new(),
             filters: Vec::new(),
             filter_entries: HashMap::new(),
+            project: None,
+            project_watcher: None,
+            project_problem: None,
             fit_pending: true,
             pending_range: None,
             pending_reveal: None,
@@ -620,7 +639,8 @@ impl Document {
         self.anchor = Some(new_rows[0].id);
         self.lead = None;
         self.rows.splice(at..at, new_rows);
-        self.resolve_names();
+        // A project filter starts once the first row it names is shown.
+        self.sync_filters(cx);
         self.load_signals(cx);
         cx.notify();
     }
@@ -1410,6 +1430,7 @@ impl Document {
                             NamesChoice::Off => entry.map_off = true,
                             NamesChoice::File(p) => entry.map = Some(p.clone()),
                             NamesChoice::Filter(f) => entry.filter = Some(f.clone()),
+                            NamesChoice::ProjectFilter(name) => entry.project_filter = Some(name.clone()),
                         }
                     }
                     RowKind::Group => {
@@ -1452,11 +1473,12 @@ impl Document {
                 if let Some(s) = row.as_signal_mut() {
                     s.height = entry.height.unwrap_or(1).clamp(1, MAX_UNITS);
                     s.analog = entry.analog;
-                    s.names_choice = match (&entry.map, &entry.filter) {
+                    s.names_choice = match (&entry.map, &entry.filter, &entry.project_filter) {
                         _ if entry.map_off => NamesChoice::Off,
-                        (_, Some(f)) => NamesChoice::Filter(f.clone()),
-                        (Some(p), None) => NamesChoice::File(p.clone()),
-                        (None, None) => NamesChoice::Auto,
+                        (_, Some(f), _) => NamesChoice::Filter(f.clone()),
+                        (_, None, Some(name)) => NamesChoice::ProjectFilter(name.clone()),
+                        (Some(p), None, None) => NamesChoice::File(p.clone()),
+                        (None, None, None) => NamesChoice::Auto,
                     };
                 }
                 row
@@ -1477,16 +1499,16 @@ impl Document {
         self.cursor = view.cursor;
         self.baseline = view.baseline;
         // A row may name a map or filter the lists lost, as in a hand edited
-        // view.
+        // view. One the project brings stays the project's.
         self.maps = view.maps.clone();
         for p in view.signals.iter().filter_map(|e| e.map.as_ref()) {
-            if !self.maps.contains(p) {
+            if !self.maps.contains(p) && !self.project.as_ref().is_some_and(|pr| pr.map(p).is_some()) {
                 self.maps.push(p.clone());
             }
         }
         self.filters = view.filters.clone();
         for f in view.signals.iter().filter_map(|e| e.filter.as_ref()) {
-            if !self.filters.contains(f) {
+            if !self.filters.contains(f) && !self.project.as_ref().is_some_and(|pr| pr.filters.contains(f)) {
                 self.filters.push(f.clone());
             }
         }
@@ -1551,10 +1573,12 @@ impl Document {
         self.load_signals(cx);
         // A new simulation run often comes with new files for its filters,
         // such as the firmware a disassembler reads, so they start over.
+        // Then rows that resolved only now may start a project filter.
         let started: Vec<FilterSpec> = self.filter_entries.keys().cloned().collect();
         for spec in &started {
             self.start_over(spec, cx);
         }
+        self.sync_filters(cx);
         cx.emit(DocumentEvent::Reloaded);
         cx.notify();
     }
@@ -1642,7 +1666,7 @@ impl Document {
 
     /// Sets where `row`, or the selection it is part of, gets value names,
     /// and reads the map or starts the filter it asks for when that is not
-    /// in use yet.
+    /// in use yet, as a project filter no row needed before.
     pub fn choose_names(&mut self, row: RowId, choice: NamesChoice, cx: &mut Context<Self>) {
         self.edit_signals(row, |s| s.names_choice = choice.clone());
         self.sync_maps(cx);
@@ -1660,6 +1684,13 @@ impl Document {
                 };
             }
             NamesChoice::Filter(spec) => spec,
+            NamesChoice::ProjectFilter(name) => match &self.project {
+                Some(project) => match project.filter(name) {
+                    Some(spec) => spec,
+                    None => return Some(format!("The project file has no value filter named {name}.")),
+                },
+                None => return Some(format!("No project file with the value filter {name} applies here.")),
+            },
             NamesChoice::Auto | NamesChoice::Off => return None,
         };
         match &self.filter_entries.get(spec)?.state {
@@ -1673,15 +1704,16 @@ impl Document {
         }
     }
 
-    /// The map files in use: the view's, and any a row asks for that the
-    /// view does not have.
+    /// The map files in use: the view's, the project's, and any a row asks
+    /// for that neither has, as one the project file dropped.
     fn map_paths(&self) -> Vec<PathBuf> {
         let mut out = self.maps.clone();
+        let project = self.project.iter().flat_map(|p| p.maps.iter().map(|m| &m.path));
         let asked = self.rows.iter().filter_map(|r| match &r.as_signal()?.names_choice {
             NamesChoice::File(p) => Some(p),
             _ => None,
         });
-        for path in asked {
+        for path in project.chain(asked) {
             if !out.contains(path) {
                 out.push(path.clone());
             }
@@ -1735,7 +1767,8 @@ impl Document {
                     }
                 };
                 d.map_store.insert(path, state);
-                d.resolve_names();
+                // A project filter may wait for the maps that come first.
+                d.sync_filters(cx);
                 cx.notify();
             })
             .ok();
@@ -1776,8 +1809,8 @@ impl Document {
     }
 
     /// Works out every row's value names from its choice and the maps and
-    /// filters in use. Only buses pick one up on their own: the first map,
-    /// or else the first running filter, whose signals take them in.
+    /// filters in use. Only buses pick one up on their own, from the view
+    /// first and then from the project, as `weft_core::project` describes.
     fn resolve_names(&mut self) {
         let store = &self.map_store;
         let ready = |p: &PathBuf| match store.get(p) {
@@ -1791,17 +1824,42 @@ impl Document {
             Some(FilterState::Running(f)) if f.error().is_none() => Some(f.clone()),
             _ => None,
         };
-        // What a row on automatic may take, in order.
-        let mut auto: Vec<ValueNames> = self.maps.iter().filter_map(ready).map(ValueNames::Map).collect();
-        auto.extend(self.filters.iter().filter_map(running).map(ValueNames::Filter));
+        // What a row on automatic may take, in order, with the globs a
+        // project adds to a map's own.
+        let none: &[String] = &[];
+        let mut auto: Vec<(ValueNames, &[String])> = Vec::new();
+        auto.extend(self.maps.iter().filter_map(ready).map(|m| (ValueNames::Map(m), none)));
+        auto.extend(
+            self.filters
+                .iter()
+                .filter_map(running)
+                .map(|f| (ValueNames::Filter(f), none)),
+        );
+        if let Some(project) = &self.project {
+            auto.extend(
+                project
+                    .maps
+                    .iter()
+                    .filter_map(|m| Some((ValueNames::Map(ready(&m.path)?), m.signals.as_slice()))),
+            );
+            auto.extend(
+                project
+                    .filters
+                    .iter()
+                    .filter_map(running)
+                    .map(|f| (ValueNames::Filter(f), none)),
+            );
+        }
         // A filter a row asked for by hand names its values while it runs,
         // and the row says why it stopped.
         let chosen = |spec: &FilterSpec| match filters.get(spec).map(|e| &e.state) {
             Some(FilterState::Running(f)) => Some(ValueNames::Filter(f.clone())),
             _ => None,
         };
-        let takes = |names: &ValueNames, path: &str| match names {
-            ValueNames::Map(m) => m.applies_to(path),
+        let project = self.project.as_ref();
+        let project_filter = |name: &str| project?.filter(name);
+        let takes = |names: &ValueNames, extra: &[String], path: &str| match names {
+            ValueNames::Map(m) => m.applies_to(path) || extra.iter().any(|g| path_matches(g, path)),
             ValueNames::Filter(f) => f.spec().applies_to(path),
         };
         for row in &mut self.rows {
@@ -1812,9 +1870,11 @@ impl Document {
                 NamesChoice::Off => None,
                 NamesChoice::File(p) => ready(p).map(ValueNames::Map),
                 NamesChoice::Filter(spec) => chosen(spec),
-                NamesChoice::Auto if s.width().is_some_and(|w| w > 1) => {
-                    auto.iter().find(|names| takes(names, &s.path)).cloned()
-                }
+                NamesChoice::ProjectFilter(name) => project_filter(name).and_then(chosen),
+                NamesChoice::Auto if s.width().is_some_and(|w| w > 1) => auto
+                    .iter()
+                    .find(|(names, extra)| takes(names, extra, &s.path))
+                    .map(|(names, _)| names.clone()),
                 NamesChoice::Auto => None,
             };
             s.names = ResolvedNames(names);
@@ -1943,11 +2003,69 @@ impl Document {
         out
     }
 
-    /// The filters in use, in order: the view's, then any other a row asks
-    /// for.
+    /// Whether `spec` is in use because the project file lists it, and not
+    /// the view.
+    pub fn is_project_filter(&self, spec: &FilterSpec) -> bool {
+        !self.filters.contains(spec) && self.project.as_ref().is_some_and(|p| p.filters.contains(spec))
+    }
+
+    /// The project's filters the view does not have too, in the project's
+    /// order.
+    pub fn project_filters(&self) -> Vec<FilterSpec> {
+        let Some(project) = &self.project else {
+            return Vec::new();
+        };
+        project
+            .filters
+            .iter()
+            .filter(|f| !self.filters.contains(f))
+            .cloned()
+            .collect()
+    }
+
+    /// The project's maps the view does not have too, in the project's order.
+    pub fn project_maps(&self) -> Vec<PathBuf> {
+        let Some(project) = &self.project else {
+            return Vec::new();
+        };
+        project
+            .maps
+            .iter()
+            .map(|m| m.path.clone())
+            .filter(|p| !self.maps.contains(p))
+            .collect()
+    }
+
+    /// The filters in use, in order: the view's, then the project's that a
+    /// row needs or needed, then any other a row asks for, as one the
+    /// project file dropped. A project filter is needed once a row asks for
+    /// it or it is the first in line for a bus on automatic, see
+    /// `auto_project_filter`. It stays in use from then on, so adding and
+    /// removing rows does not start it over and over.
     fn wanted_filters(&self) -> Vec<FilterSpec> {
         let mut out = self.filters.clone();
-        for s in self.rows.iter().filter_map(Row::as_signal) {
+        let signals = || self.rows.iter().filter_map(Row::as_signal);
+        if let Some(project) = &self.project {
+            let auto: Vec<&FilterSpec> = signals()
+                .filter(|s| s.names_choice == NamesChoice::Auto)
+                .filter_map(|s| self.auto_project_filter(s))
+                .collect();
+            for spec in &project.filters {
+                let name = spec.name();
+                let asks = || {
+                    signals().any(|s| match &s.names_choice {
+                        NamesChoice::Filter(f) => f == spec,
+                        NamesChoice::ProjectFilter(n) => *n == name,
+                        _ => false,
+                    })
+                };
+                let needed = self.filter_entries.contains_key(spec) || auto.contains(&spec) || asks();
+                if needed && !out.contains(spec) {
+                    out.push(spec.clone());
+                }
+            }
+        }
+        for s in signals() {
             if let NamesChoice::Filter(spec) = &s.names_choice
                 && !out.contains(spec)
             {
@@ -1955,6 +2073,45 @@ impl Document {
             }
         }
         out
+    }
+
+    /// The project filter a bus on automatic would take its names from: the
+    /// first in the order of `resolve_names` that takes the bus in, were the
+    /// project's filters running. A filter of the view counts while it runs
+    /// or starts, or is about to be taken in, and one that cannot run is
+    /// passed over. `None` when something else comes first, and while a map
+    /// that may come first is still read: its end syncs the filters again.
+    fn auto_project_filter(&self, s: &SignalRow) -> Option<&FilterSpec> {
+        let project = self.project.as_ref()?;
+        if !s.width().is_some_and(|w| w > 1) {
+            return None;
+        }
+        let path = s.path.as_str();
+        let live = |spec: &FilterSpec| match self.filter_entries.get(spec).map(|e| &e.state) {
+            None | Some(FilterState::Starting) => true,
+            Some(FilterState::Running(f)) => f.error().is_none(),
+            Some(FilterState::Blocked { .. } | FilterState::Failed(_)) => false,
+        };
+        // Whether a map takes the bus in, `None` while it is read.
+        let map_takes = |map: &PathBuf, extra: &[String]| match self.map_store.get(map) {
+            Some(MapState::Ready(m)) => Some(m.applies_to(path) || extra.iter().any(|g| path_matches(g, path))),
+            Some(MapState::Failed(_)) => Some(false),
+            Some(MapState::Loading) | None => None,
+        };
+        for map in &self.maps {
+            if map_takes(map, &[])? {
+                return None;
+            }
+        }
+        if self.filters.iter().any(|f| live(f) && f.applies_to(path)) {
+            return None;
+        }
+        for map in &project.maps {
+            if map_takes(&map.path, &map.signals)? {
+                return None;
+            }
+        }
+        project.filters.iter().filter(|f| f.applies_to(path)).find(|f| live(f))
     }
 
     /// Starts a filter again, as the user asks or as a file it reads
@@ -2008,13 +2165,21 @@ impl Document {
     /// filters that are new to it where they may run and blocks the others,
     /// and stops those that left. Then resolves every row again.
     fn sync_filters(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.wanted_filters();
-        let new: Vec<FilterSpec> = wanted
-            .iter()
-            .filter(|s| !self.filter_entries.contains_key(*s))
-            .cloned()
-            .collect();
-        let blocked = self.take_in_filters(&new, cx);
+        let mut blocked = false;
+        // A filter of the view that turns out blocked passes its buses on,
+        // maybe to a project filter, so another round may want more.
+        let wanted = loop {
+            let wanted = self.wanted_filters();
+            let new: Vec<FilterSpec> = wanted
+                .iter()
+                .filter(|s| !self.filter_entries.contains_key(*s))
+                .cloned()
+                .collect();
+            if new.is_empty() {
+                break wanted;
+            }
+            blocked |= self.take_in_filters(&new, cx);
+        };
         self.filter_entries.retain(|spec, _| wanted.contains(spec));
         if blocked {
             cx.emit(DocumentEvent::FiltersBlocked);
@@ -2090,7 +2255,8 @@ impl Document {
                     }
                     Err(_) => {}
                 }
-                d.resolve_names();
+                // Rows on automatic may take a project filter in its place.
+                d.sync_filters(cx);
                 cx.notify();
             })
             .ok();
@@ -2163,8 +2329,9 @@ impl Document {
                             d.report_filter_problem(&spec, problem, cx);
                         }
                         // Rows on automatic pass it over from now on, to the
-                        // next map or filter.
-                        d.resolve_names();
+                        // next map or filter, which may be one of the
+                        // project's not running yet.
+                        d.sync_filters(cx);
                     }
                     cx.notify();
                 });
@@ -2206,6 +2373,103 @@ impl Document {
         }
         out
     }
+}
+
+impl Document {
+    // Project ------------------------------------------------------------
+
+    /// Takes in the project file that applies to the waveform, or that
+    /// none does. Its maps are read now, and its filters start once a row
+    /// needs them.
+    pub fn set_project(&mut self, project: Option<Project>, cx: &mut Context<Self>) {
+        // Read, or not there, the file has no problem now.
+        self.project_problem = None;
+        if self.project == project {
+            return;
+        }
+        let path = project.as_ref().map(|p| p.path.clone());
+        if self.project.as_ref().map(|p| &p.path) != path.as_ref() {
+            self.project_watcher = path.as_deref().and_then(|p| Self::watch_project(p, cx));
+        }
+        self.project = project;
+        self.sync_maps(cx);
+        self.sync_filters(cx);
+        cx.notify();
+    }
+
+    /// Reads the project file again, after an edit. One that cannot be read
+    /// leaves the project as it was, and the reason goes out as
+    /// `DocumentEvent::ProjectProblem`. One that went away counts from the
+    /// next reload, which looks for the project file again.
+    fn reread_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let read = {
+            let path = path.clone();
+            cx.background_spawn(async move { path.exists().then(|| Project::load(&path)) })
+        };
+        cx.spawn(async move |this, cx| {
+            let Some(read) = read.await else {
+                return;
+            };
+            this.update(cx, |d, cx| {
+                // A reload may have found another project file meanwhile.
+                if d.project.as_ref().map(|p| &p.path) != Some(&path) {
+                    return;
+                }
+                match read {
+                    Ok(project) => d.set_project(Some(project), cx),
+                    // It changed, so a problem is news even when it is the
+                    // one said before.
+                    Err(e) => {
+                        let message = project_problem(&path, &e);
+                        d.project_problem = Some(message.clone());
+                        cx.emit(DocumentEvent::ProjectProblem { message });
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Notes that the project file could not be read on a load, and says
+    /// whether to tell the user: not when it is what they were told last,
+    /// as when a simulation rewrites the waveform over and over.
+    pub fn note_project_problem(&mut self, message: &str) -> bool {
+        if self.project_problem.as_deref() == Some(message) {
+            return false;
+        }
+        self.project_problem = Some(message.to_string());
+        true
+    }
+
+    fn watch_project(path: &Path, cx: &mut Context<Self>) -> Option<(FileWatcher, Task<()>)> {
+        // See `watch_map`.
+        if cfg!(test) {
+            return None;
+        }
+        let (watcher, mut rx) = match FileWatcher::new(path) {
+            Ok(w) => w,
+            Err(e) => {
+                log::warn!("not watching {}: {e:#}", path.display());
+                return None;
+            }
+        };
+        let watched = path.to_path_buf();
+        let task = cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            while rx.next().await.is_some() {
+                if this.update(cx, |d, cx| d.reread_project(watched.clone(), cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        Some((watcher, task))
+    }
+}
+
+/// What to tell the user about a project file that could not be read.
+pub fn project_problem(path: &Path, error: &anyhow::Error) -> String {
+    format!("Could not read the project file {}: {error:#}", path.display())
 }
 
 /// A map's name for menus and messages: its file stem.
@@ -3353,6 +3617,119 @@ mod tests {
         });
     }
 
+    /// A project with the map at `map`, for `top.bus`, and the filter `spec`.
+    fn project(dir: &Path, map: &Path, spec: &weft_core::FilterSpec) -> weft_core::Project {
+        weft_core::Project {
+            path: dir.join(weft_core::project::FILE_NAME),
+            maps: vec![weft_core::ProjectMap {
+                path: map.to_path_buf(),
+                signals: vec!["top.bus".into()],
+            }],
+            filters: vec![spec.clone()],
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_projects_maps_and_filters_apply_without_a_view(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-project", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("states.txt");
+        std::fs::write(&map, "1 IDLE\n").unwrap();
+        let map = dunce::canonicalize(map).unwrap();
+        let spec = filter_for(&["top.count"]);
+        let (doc, vars) = open(cx);
+        let blocked = count_blocked(&doc, cx);
+        doc.update(cx, |d, cx| d.set_project(Some(project(&dir, &map, &spec)), cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert!(d.filter_state(&spec).is_none(), "no row needs the filter yet");
+            assert_eq!(d.project_maps(), std::slice::from_ref(&map));
+            assert_eq!(d.project_filters(), std::slice::from_ref(&spec));
+        });
+        assert_eq!(blocked.get(), 0, "nothing to ask about");
+
+        // A bus among the filter's signals wakes it, and like one from a
+        // view it waits to be allowed.
+        doc.update(cx, |d, cx| d.add_vars(&vars[..3], None, cx));
+        assert_eq!(blocked.get(), 1);
+        doc.update(cx, |d, _| {
+            assert!(matches!(d.filter_state(&spec), Some(FilterState::Blocked { .. })));
+            assert_eq!(d.filters_to_ask(), std::slice::from_ref(&spec));
+            // The map's globs in the project file add to its own.
+            assert_eq!(mapped(d, 2, 1).as_deref(), Some("IDLE"));
+            assert_eq!(mapped(d, 1, 1), None);
+        });
+        // As the user's Allow does.
+        cx.update(|cx| crate::settings::Store::allow_filter(cx, &spec));
+        doc.update(cx, |d, cx| d.allow_filters(std::slice::from_ref(&spec), cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            assert_eq!(filtered(d, 1).as_deref(), Some("rv"));
+
+            // Saved, the view leaves the project's maps and filters to it.
+            let view = d.to_view_file();
+            assert!(view.maps.is_empty() && view.filters.is_empty());
+            assert!(view.signals.iter().all(|s| s.map.is_none() && s.filter.is_none()));
+
+            // Without the row that woke it, it keeps running.
+            d.remove_row(d.rows[1].id);
+            assert!(matches!(d.filter_state(&spec), Some(FilterState::Running(_))));
+
+            // A row asks for a project filter by its name.
+            d.select_row(1, SelectMode::Replace);
+            let bus = d.rows[1].id;
+            d.choose_names(bus, NamesChoice::ProjectFilter("rv".into()), cx);
+            assert_eq!(filtered(d, 1).as_deref(), Some("rv"));
+            let view = d.to_view_file();
+            assert_eq!(view.signals[1].project_filter.as_deref(), Some("rv"));
+            assert_eq!(view.signals[1].filter, None);
+            assert!(view.filters.is_empty());
+            // And a view that asks for one of its maps does not take it in.
+            let mut view = view;
+            view.signals[0].map = Some(map.clone());
+            d.apply_view(&view, cx);
+            assert!(d.maps.is_empty());
+            assert_eq!(
+                d.rows[0].as_signal().unwrap().names_choice,
+                NamesChoice::File(map.clone())
+            );
+        });
+
+        // An edit of the project file reaches the rows that named the
+        // filter. Its program and arguments stay, so it may still run.
+        let edited = filter_for(&["top.count", "top.cpu.pc"]);
+        doc.update(cx, |d, cx| d.set_project(Some(project(&dir, &map, &edited)), cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            assert!(d.filter_state(&spec).is_none(), "the old one stops");
+            let Some(FilterState::Running(f)) = d.filter_state(&edited) else {
+                panic!("the edited filter does not run");
+            };
+            assert_eq!(f.spec(), &edited);
+            assert_eq!(filtered(d, 1).as_deref(), Some("rv"));
+
+            // Renamed in the project file, the filter is gone for the row,
+            // and the row says so.
+            let mut renamed = edited.clone();
+            renamed.name = Some("rv32".into());
+            d.set_project(Some(project(&dir, &map, &renamed)), cx);
+            let error = d.names_error(d.rows[1].as_signal().unwrap()).unwrap();
+            assert_eq!(error, "The project file has no value filter named rv.");
+
+            // Without the project file, too.
+            d.set_project(None, cx);
+            assert!(d.filter_entries.is_empty());
+            assert_eq!(filtered(d, 1), None);
+            let error = d.names_error(d.rows[1].as_signal().unwrap()).unwrap();
+            assert_eq!(error, "No project file with the value filter rv applies here.");
+            // A row that asked for one of its maps keeps it.
+            assert_eq!(mapped(d, 0, 1).as_deref(), Some("IDLE"));
+        });
+        assert_eq!(blocked.get(), 1, "the edited filter was not asked about");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Counts the problems the document reports with its filters.
     fn count_filter_problems(doc: &Entity<Document>, cx: &mut TestAppContext) -> Rc<Cell<usize>> {
         let problems = Rc::new(Cell::new(0));
@@ -3381,27 +3758,39 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_stopped_filter_hands_its_buses_on_and_says_so_once(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-stops", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("bus.txt");
+        std::fs::write(&map, "1 ONE\n").unwrap();
+        let map = dunce::canonicalize(map).unwrap();
         let spec = filter_for(&["top.bus"]);
-        let mut next = filter_for(&["top.bus"]);
-        next.name = Some("next".into());
         let (doc, vars) = open(cx);
         let problems = count_filter_problems(&doc, cx);
-        doc.update(cx, |d, cx| d.add_vars(&vars[..3], None, cx));
-        for f in [&spec, &next] {
-            let task = doc.update(cx, |d, cx| d.load_filter(f.clone(), |_, _| true, cx));
-            cx.run_until_parked();
-            futures::executor::block_on(task).unwrap();
-        }
+        doc.update(cx, |d, cx| {
+            let project = weft_core::Project {
+                path: dir.join(weft_core::project::FILE_NAME),
+                maps: vec![weft_core::ProjectMap {
+                    path: map.clone(),
+                    signals: vec!["top.bus".into()],
+                }],
+                filters: Vec::new(),
+            };
+            d.set_project(Some(project), cx);
+            d.add_vars(&vars[..3], None, cx);
+        });
+        let task = doc.update(cx, |d, cx| d.load_filter(spec.clone(), |_, _| true, cx));
+        cx.run_until_parked();
+        futures::executor::block_on(task).unwrap();
         doc.update(cx, |d, _| {
-            assert_eq!(filtered(d, 2).as_deref(), Some("rv"), "the first filter comes first")
+            assert_eq!(filtered(d, 2).as_deref(), Some("rv"), "the view's filter comes first")
         });
 
-        // It stops on its own, and the bus goes on to the next filter.
+        // It stops on its own, and the bus goes on to the project's map.
         running(&doc, &spec, cx).fail("crashed");
         cx.run_until_parked();
         assert_eq!(problems.get(), 1);
         doc.update(cx, |d, cx| {
-            assert_eq!(filtered(d, 2).as_deref(), Some("next"));
+            assert_eq!(mapped(d, 2, 1).as_deref(), Some("ONE"));
             // A reload starts it over.
             d.replace_wave(load(), cx);
         });
@@ -3411,12 +3800,86 @@ mod tests {
         running(&doc, &spec, cx).fail("crashed");
         cx.run_until_parked();
         assert_eq!(problems.get(), 1);
-        doc.update(cx, |d, _| assert_eq!(filtered(d, 2).as_deref(), Some("next")));
+        doc.update(cx, |d, _| assert_eq!(mapped(d, 2, 1).as_deref(), Some("ONE")));
         // Another one, or one after a restart the user asked for, is said.
         doc.update(cx, |d, cx| d.restart_filter(&spec, cx));
         cx.run_until_parked();
         running(&doc, &spec, cx).fail("crashed");
         cx.run_until_parked();
         assert_eq!(problems.get(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_project_filter_waits_its_turn(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-turn", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("count.txt");
+        std::fs::write(&map, "1 ONE\n").unwrap();
+        let map = dunce::canonicalize(map).unwrap();
+        // For every bus, after a map for count.
+        let spec = filter_for(&["top.**"]);
+        let project = weft_core::Project {
+            path: dir.join(weft_core::project::FILE_NAME),
+            maps: vec![weft_core::ProjectMap {
+                path: map.clone(),
+                signals: vec!["top.count".into()],
+            }],
+            filters: vec![spec.clone()],
+        };
+        // A view with a filter for the pc, which the user turned down.
+        let mut pc_filter = filter_for(&["top.cpu.pc"]);
+        pc_filter.args.push("--pc".into());
+        cx.update(|cx| crate::settings::Store::deny_filter(cx, &pc_filter));
+        let (doc, vars) = open(cx);
+        let pc = doc.update(cx, |d, _| d.wave.hierarchy.resolve_path("top.cpu.pc").unwrap());
+        let view = doc.update(cx, |d, cx| {
+            d.add_vars(&[pc], None, cx);
+            let mut view = d.to_view_file();
+            view.filters = vec![pc_filter.clone()];
+            d.remove_row(d.rows[0].id);
+            view
+        });
+        let blocked = count_blocked(&doc, cx);
+
+        // While the map is read, count may be its: no filter starts yet.
+        doc.update(cx, |d, cx| {
+            d.set_project(Some(project), cx);
+            d.add_vars(&vars[1..2], None, cx);
+            assert!(d.filter_state(&spec).is_none());
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert_eq!(mapped(d, 0, 1).as_deref(), Some("ONE"));
+            assert!(d.filter_state(&spec).is_none(), "the map has count");
+        });
+        assert_eq!(blocked.get(), 0);
+
+        // The view's filter would come first for the pc, but it may not
+        // run, so the pc needs the project's.
+        doc.update(cx, |d, cx| {
+            d.apply_view(&view, cx);
+            assert!(matches!(
+                d.filter_state(&pc_filter),
+                Some(FilterState::Blocked { asked: true })
+            ));
+            assert!(matches!(
+                d.filter_state(&spec),
+                Some(FilterState::Blocked { asked: false })
+            ));
+            assert_eq!(d.filters_to_ask(), std::slice::from_ref(&spec));
+        });
+        assert_eq!(blocked.get(), 1);
+
+        // A project file that stays broken is told about once.
+        doc.update(cx, |d, cx| {
+            assert!(d.note_project_problem("broken"));
+            assert!(!d.note_project_problem("broken"));
+            assert!(d.note_project_problem("broken elsewhere"));
+            d.set_project(None, cx);
+            assert!(d.note_project_problem("broken elsewhere"), "fixed in between");
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

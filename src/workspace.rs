@@ -18,14 +18,15 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::control::{Instance, PROTOCOL};
+use weft_core::filter::shown;
 use weft_core::source::FileStamp;
 use weft_core::view_file::{self, ViewFile};
-use weft_core::{FilterSpec, OpenOptions, Progress, Waveform};
+use weft_core::{FilterSpec, OpenOptions, Progress, Project, Waveform};
 
 use crate::actions::*;
 use crate::control::server::{SharedInstance, lock};
 use crate::control::{ControlRequest, now_ms};
-use crate::document::{Document, DocumentEvent, NamesChoice};
+use crate::document::{Document, DocumentEvent, NamesChoice, project_problem};
 use crate::settings::{Settings, Store, ThemePreference};
 use crate::ui::hierarchy::HierarchyPanel;
 use crate::ui::markers::markers_button;
@@ -55,6 +56,16 @@ enum OpenIntent {
     },
     /// The open file changed on disk.
     Reload,
+}
+
+/// The project file that applies to a waveform, by its path, as read.
+type ProjectRead = Option<(PathBuf, anyhow::Result<Project>)>;
+
+/// Finds and reads the project file for `waveform`.
+fn read_project(waveform: &Path) -> ProjectRead {
+    let path = Project::find(waveform)?;
+    let project = Project::load(&path);
+    Some((path, project))
 }
 
 pub struct Workspace {
@@ -272,10 +283,10 @@ impl Workspace {
             cx.spawn_in(window, async move |this, cx| {
                 let load_path = path.clone();
                 let mut intent = intent;
-                // Views name programs that are looked up on the PATH, which
-                // may wait for the shell's at startup, so they are read here
-                // too.
-                let (result, intent) = cx
+                // Views and the project file name programs that are looked up
+                // on the PATH, which may wait for the shell's at startup, so
+                // they are read here too.
+                let (result, intent, project) = cx
                     .background_spawn(async move {
                         let result = Waveform::open(&load_path, &options, &progress);
                         if let OpenIntent::Fresh {
@@ -288,7 +299,8 @@ impl Workspace {
                                 None => *found = remembered.and_then(|p| ViewFile::load(&p).ok()).map(Box::new),
                             }
                         }
-                        (result, intent)
+                        let project = if result.is_ok() { read_project(&load_path) } else { None };
+                        (result, intent, project)
                     })
                     .await;
                 this.update_in(cx, |this, window, cx| {
@@ -296,7 +308,7 @@ impl Workspace {
                     let reloading = matches!(intent, OpenIntent::Reload);
                     let outcome = result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
                     match result {
-                        Ok(wave) => this.finish_load(path, Arc::new(wave), intent, window, cx),
+                        Ok(wave) => this.finish_load(path, Arc::new(wave), intent, project, window, cx),
                         // A file caught halfway through a rewrite fails to
                         // parse. Keep the old data, the next write retries.
                         Err(e) if reloading => window.push_notification(
@@ -358,13 +370,30 @@ impl Workspace {
         path: PathBuf,
         wave: Arc<Waveform>,
         intent: OpenIntent,
+        project: ProjectRead,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A project file that cannot be read is reported, and a reload
+        // keeps the project it had.
+        let (project, problem) = match project {
+            None => (Some(None), None),
+            Some((_, Ok(project))) => (Some(Some(project)), None),
+            Some((file, Err(e))) => (None, Some(project_problem(&file, &e))),
+        };
         match intent {
             OpenIntent::Reload => {
                 if let Some(doc) = &self.doc {
-                    doc.update(cx, |doc, cx| doc.replace_wave(wave, cx));
+                    let tell = doc.update(cx, |doc, cx| {
+                        doc.replace_wave(wave, cx);
+                        if let Some(project) = project {
+                            doc.set_project(project, cx);
+                        }
+                        problem.filter(|p| doc.note_project_problem(p))
+                    });
+                    if let Some(problem) = tell {
+                        window.push_notification(Notification::warning(problem), cx);
+                    }
                     window.push_notification(
                         Notification::new()
                             .message(format!("Reloaded {}", file_name(&path)))
@@ -378,13 +407,21 @@ impl Workspace {
                 self.autosave_view(cx);
                 let radix = Store::settings(cx).default_radix;
                 let doc = cx.new(|cx| Document::new(path.clone(), wave, radix, cx));
-                doc.update(cx, |d, cx| match (view.map(|v| *v), remembered) {
-                    (Some((view, view_path)), _) => {
-                        d.apply_view(&view, cx);
-                        d.view_path = Some(view_path);
+                doc.update(cx, |d, cx| {
+                    // Before the view, which may ask for the project's
+                    // filters by name.
+                    d.set_project(project.flatten(), cx);
+                    if let Some(problem) = &problem {
+                        d.note_project_problem(problem);
                     }
-                    (None, Some(view)) => d.apply_view(&view, cx),
-                    (None, None) => {}
+                    match (view.map(|v| *v), remembered) {
+                        (Some((view, view_path)), _) => {
+                            d.apply_view(&view, cx);
+                            d.view_path = Some(view_path);
+                        }
+                        (None, Some(view)) => d.apply_view(&view, cx),
+                        (None, None) => {}
+                    }
                 });
                 self._doc_subscriptions = vec![
                     cx.subscribe_in(&doc, window, Self::on_document_event),
@@ -405,6 +442,9 @@ impl Workspace {
                     focus.focus(window, cx);
                 }
                 self.ensure_ticker(cx);
+                if let Some(problem) = problem {
+                    window.push_notification(Notification::warning(problem), cx);
+                }
             }
         }
         window.set_window_title(&format!("{} - Weft", file_name(&path)));
@@ -421,7 +461,7 @@ impl Workspace {
             DocumentEvent::Reloaded => self.ensure_ticker(cx),
             DocumentEvent::SourceChanged => self.source_changed(window, cx),
             DocumentEvent::MapProblems { name, problems } => map_problems(name, problems, window, cx),
-            DocumentEvent::FilterProblem { message } => {
+            DocumentEvent::FilterProblem { message } | DocumentEvent::ProjectProblem { message } => {
                 window.push_notification(Notification::warning(message.clone()), cx);
             }
             DocumentEvent::FiltersBlocked => self.ask_to_run_filters(window, cx),
@@ -449,8 +489,23 @@ impl Workspace {
             many => format!("Run {} value filters?", many.len()),
         };
         let commands: Vec<String> = specs.iter().map(|s| s.command_line()).collect();
+        let (from_project, project_file) = {
+            let d = doc.read(cx);
+            let from: Vec<bool> = specs.iter().map(|s| d.is_project_filter(s)).collect();
+            // Folder names may come from anyone, as the filters do.
+            let file = d
+                .project
+                .as_ref()
+                .map(|p| shown(&p.path.to_string_lossy()).into_owned());
+            (from, file)
+        };
+        let source = match (project_file, from_project.iter().filter(|p| **p).count()) {
+            (Some(file), n) if n == specs.len() => format!("The project file {file} names"),
+            (Some(file), n) if n > 0 => format!("The view and the project file {file} name"),
+            _ => "The view names".to_string(),
+        };
         let detail = format!(
-            "The view names {} to turn values into names:\n\n{}\n\nOnly run programs you trust. Once allowed, \
+            "{source} {} to turn values into names:\n\n{}\n\nOnly run programs you trust. Once allowed, \
              a program runs without asking.",
             if specs.len() == 1 { "a program" } else { "programs" },
             commands.join("\n")
