@@ -584,6 +584,13 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
     out.push(`<text x="${r1(delta.chip.x + CHIP_PAD)}" y="15.5" class="wv-chip" ${paint({ fill: V.baseline })}>${esc(delta.text)}</text>`);
   }
 
+  // the baseline: dashed over the rows, solid in the ruler
+  if (v.baseline !== undefined && inView(x(v.baseline))) {
+    const bx = r1(x(v.baseline)) + 0.5;
+    out.push(`<path d="M${bx} ${top0}V${H}" ${paint({ fill: 'none', stroke: V.baseline, 'stroke-dasharray': '4 3' })}/>`);
+    if (ruler) out.push(`<path d="M${bx} 0V${RULER_H}" ${paint({ fill: 'none', stroke: V.baseline })}/>`);
+  }
+
   // markers: the line, solid in the ruler and a little faint over the rows, and its flag
   for (const f of flags) {
     const lx = r1(f.line) + 0.5;
@@ -593,13 +600,6 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
       out.push(`<path d="${chipPath(f.chip)}" ${paint({ fill: V.marker })}/>`);
       out.push(`<text x="${r1(f.chip.x + CHIP_PAD)}" y="15.5" class="wv-chip" ${paint({ fill: V.cursorText })}>${esc(f.text)}</text>`);
     }
-  }
-
-  // the baseline: dashed over the rows, solid in the ruler
-  if (v.baseline !== undefined && inView(x(v.baseline))) {
-    const bx = r1(x(v.baseline)) + 0.5;
-    out.push(`<path d="M${bx} ${top0}V${H}" ${paint({ fill: 'none', stroke: V.baseline, 'stroke-dasharray': '4 3' })}/>`);
-    if (ruler) out.push(`<path d="M${bx} 0V${RULER_H}" ${paint({ fill: 'none', stroke: V.baseline })}/>`);
   }
 
   // the cursor over everything, its pill last
