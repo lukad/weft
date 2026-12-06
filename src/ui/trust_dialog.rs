@@ -95,6 +95,13 @@ impl Form {
         if typed.is_empty() || !folder.is_dir() {
             return Err(format!("{} is no folder.", if typed.is_empty() { "That" } else { &typed }).into());
         }
+        if too_wide(&folder) {
+            return Err(format!(
+                "Trusting {typed} would let every file below it run programs. Pick a folder that holds only \
+                 your projects."
+            )
+            .into());
+        }
         let real = real_folder(&folder);
         match self.roots.iter().find(|r| !real_folder(r).starts_with(&real)) {
             Some(root) => Err(format!("{} does not hold {}.", typed, home_relative(root)).into()),
@@ -189,7 +196,8 @@ fn restricted(
         })
         .collect();
     let parent = match roots.as_slice() {
-        [root] => root.parent().filter(|p| p.parent().is_some()).map(Path::to_path_buf),
+        // Never one so wide that a click would trust most of the disk.
+        [root] => root.parent().filter(|p| !too_wide(p)).map(Path::to_path_buf),
         _ => None,
     };
     let form = cx.new(|cx| Form {
@@ -217,13 +225,13 @@ fn restricted(
         )
     };
     window.open_dialog(cx, move |dialog, _, cx| {
-        let (on_enter, on_press) = (trust.clone(), trust.clone());
+        let on_press = trust.clone();
         let label = if form.read(cx).programs.is_empty() {
             "Trust Folder"
         } else {
             "Trust and Run"
         };
-        let stay_closed = closed.clone();
+        let (stay_closed, enter_closed) = (closed.clone(), closed.clone());
         let on_close = closed.clone();
         dialog
             .title(
@@ -239,8 +247,9 @@ fn restricted(
                 DialogFooter::new()
                     .child(
                         Button::new("trust-stay")
+                            .primary()
                             .label("Stay Restricted")
-                            .child(kbd("escape"))
+                            .child(kbd("enter"))
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 stay_closed(window, cx);
@@ -248,14 +257,16 @@ fn restricted(
                     )
                     .child(
                         Button::new("trust-ok")
-                            .primary()
                             .label(label)
-                            .child(kbd("enter"))
                             .on_click(move |_, window, cx| on_press(window, cx)),
                     ),
             )
+            // Enter keeps the programs from running. The dialog comes up on
+            // its own when a file loads, and a key pressed for something
+            // else must not trust a folder.
             .on_ok(move |_, window, cx| {
-                on_enter(window, cx);
+                window.close_dialog(cx);
+                enter_closed(window, cx);
                 false
             })
             .on_close(move |_, window, cx| on_close(window, cx))
@@ -340,6 +351,18 @@ pub fn home_relative(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// Whether trusting `folder` would trust far more than projects: the home
+/// folder or one that holds it, a drive or the root, or a folder right in
+/// it like `/tmp` or `C:\Users`.
+fn too_wide(folder: &Path) -> bool {
+    let real = real_folder(folder);
+    let home = dirs::home_dir().map(|h| real_folder(&h));
+    if home.is_some_and(|h| h.starts_with(&real)) {
+        return true;
+    }
+    real.parent().and_then(Path::parent).is_none()
+}
+
 /// Undoes `home_relative` for a path the user typed.
 fn from_home(typed: &str) -> PathBuf {
     let rest = typed.strip_prefix("~/").or_else(|| typed.strip_prefix("~\\"));
@@ -354,7 +377,7 @@ fn from_home(typed: &str) -> PathBuf {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{from_home, home_relative};
+    use super::{from_home, home_relative, too_wide};
 
     #[test]
     fn home_paths_go_both_ways() {
@@ -366,5 +389,18 @@ mod tests {
         assert_eq!(from_home(&home_relative(&code)), code);
         assert_eq!(from_home("~"), home);
         assert_eq!(from_home("/opt/x"), PathBuf::from("/opt/x"));
+    }
+
+    #[test]
+    fn the_home_folder_and_the_disk_are_too_wide_to_trust() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        assert!(too_wide(&home));
+        assert!(!too_wide(&home.join("code").join("proj")));
+        let root = home.ancestors().last().unwrap();
+        assert!(too_wide(root));
+        // A folder right in the root, like /Users or /tmp.
+        assert!(too_wide(home.ancestors().nth(home.ancestors().count() - 2).unwrap()));
     }
 }
