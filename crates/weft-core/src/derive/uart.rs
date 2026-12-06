@@ -81,7 +81,14 @@ const PARITY: Param = Param {
 const STOP: Param = Param {
     name: "stop",
     title: "Stop Bits",
-    kind: ParamKind::Choice(&[Choice { key: "1", title: "1" }, Choice { key: "2", title: "2" }]),
+    kind: ParamKind::Choice(&[
+        Choice { key: "1", title: "1" },
+        Choice {
+            key: "1.5",
+            title: "1.5",
+        },
+        Choice { key: "2", title: "2" },
+    ]),
 };
 
 const IDLE: Param = Param {
@@ -145,7 +152,12 @@ impl DecoderKind for Uart {
         let baud = spec.number(&BAUD);
         let width = spec.number(&BITS) as usize;
         let parity = spec.choice(&PARITY);
-        let stop_bits = if spec.choice(&STOP) == "2" { 2 } else { 1 };
+        let stop_bits = spec.choice(&STOP);
+        let stop_halves = match stop_bits {
+            "1.5" => 3,
+            "2" => 4,
+            _ => 2,
+        };
         let inverted = spec.choice(&IDLE) == "low";
         let bit = timing.ticks(1.0 / baud as f64);
         if bit < 2.0 {
@@ -155,7 +167,15 @@ impl DecoderKind for Uart {
             );
         }
         let parity_bits = usize::from(parity != "none");
-        let total = 1 + width + parity_bits + stop_bits;
+        let first_stop = 1 + width + parity_bits;
+        // Where the stop bits are read, in bit times from the frame's start:
+        // the middle of each whole one, and with 1.5, of the half bit last.
+        let stop_points: Vec<f64> = (0..stop_halves / 2)
+            .map(|s| (first_stop + s) as f64 + 0.5)
+            .chain((stop_halves % 2 == 1).then(|| (first_stop + stop_halves / 2) as f64 + 0.25))
+            .collect();
+        let last_point = stop_points[stop_points.len() - 1];
+        let total = first_stop as f64 + stop_halves as f64 / 2.0;
         // Levels with idle as 1. A line at z is released, and a pull holds
         // it at idle, as the weak levels of a pull read already.
         let level = |l: Logic| match l {
@@ -187,36 +207,36 @@ impl DecoderKind for Uart {
             }
             let start = t as f64;
             let at = |bits: f64| (start + bits * bit).round() as Time;
-            // The middle of bit `i` of the frame, where it is read.
-            let middle = |i: usize| at(i as f64 + 0.5);
-            if middle(0) > timing.end {
+            // Whether the file reaches `point` of the frame, in bit times.
+            let has = |point: f64| at(point) <= timing.end;
+            if !has(0.5) {
                 // The file ends before the start bit can be told from a
                 // glitch.
                 break;
             }
-            // The level in the middle of bit `i`, x past the end of the file.
-            let mut sample = |i: usize| match middle(i) {
+            // The level at `point`, x past the end of the file.
+            let mut sample = |point: f64| match at(point) {
                 m if m > timing.end => Logic::X,
                 m => level(sampler.level_before(m + 1)),
             };
-            if sample(0).as_bool() != Some(false) {
+            // The level in the middle of bit `i` of the frame.
+            let mut bit_at = |i: usize| sample(i as f64 + 0.5);
+            if bit_at(0).as_bool() != Some(false) {
                 // A glitch, not a start bit.
                 continue;
             }
-            let mut bits: Vec<Logic> = (1..=width).map(&mut sample).collect();
-            let parity_bit = (parity_bits == 1).then(|| sample(1 + width));
+            let mut bits: Vec<Logic> = (1..=width).map(&mut bit_at).collect();
+            let parity_bit = (parity_bits == 1).then(|| bit_at(1 + width));
             // The stop bits the file has.
-            let stops = (0..stop_bits)
-                .map(|s| 1 + width + parity_bits + s)
-                .take_while(|&i| middle(i) <= timing.end);
-            let stopped = stops.clone().all(|i| sample(i).as_bool() == Some(true));
+            let stops = stop_points.iter().copied().take_while(|&p| has(p));
+            let stopped = stops.clone().all(|p| sample(p).as_bool() == Some(true));
             // What the file cuts short, if the frame ends after it does.
-            let cut = (middle(total - 1) > timing.end).then(|| {
-                let got = (1..=width).take_while(|&i| middle(i) <= timing.end).count();
+            let cut = (!has(last_point)).then(|| {
+                let got = (1..=width).take_while(|&i| has(i as f64 + 0.5)).count();
                 let got_stops = stops.clone().count();
                 if got < width {
                     format!("cut short, {got} of {width} bits")
-                } else if parity_bits == 1 && middle(1 + width) > timing.end {
+                } else if parity_bits == 1 && !has((1 + width) as f64 + 0.5) {
                     "cut short, no parity bit".to_string()
                 } else if got_stops == 0 {
                     "cut short, no stop bit".to_string()
@@ -258,7 +278,7 @@ impl DecoderKind for Uart {
             }
             bits.reverse();
             // A frame the file cuts short ends with the file.
-            let end = if cut.is_some() { timing.end } else { at(total as f64) };
+            let end = if cut.is_some() { timing.end } else { at(total) };
             if let Some(last) = data_end.take() {
                 data.push(last.min(t), Value::Gap);
             }
@@ -276,7 +296,7 @@ impl DecoderKind for Uart {
                 errors.push(t, Value::Str(texts.join(", ").into()));
                 error_end = Some(end);
             }
-            ready = start + (total as f64 - 0.5) * bit;
+            ready = start + last_point * bit;
         }
         if let Some(last) = data_end {
             data.push(last, Value::Gap);
@@ -388,6 +408,37 @@ mod tests {
         let l = line(&["00", "1", "01111101", "0", "00"]);
         let out = run(&l, &[("idle", ParamValue::Str("low".into()))]).unwrap();
         assert_eq!(changes(&out[0]), vec![(20, word(8, 0x41)), (120, Value::Gap)]);
+    }
+
+    #[test]
+    fn one_and_a_half_stop_bits_read_the_half_bit_too() {
+        // Twenty ticks a bit, so the levels below are half bits.
+        let slow = |bits: &str| bits.chars().flat_map(|c| [c, c]).collect::<String>();
+        let params = [
+            ("baud", ParamValue::Int(50_000_000)),
+            ("stop", ParamValue::Str("1.5".into())),
+        ];
+        // 0x41, a stop bit and a half, then 0x0f right after.
+        let l = [
+            slow("10"),
+            slow("10000010"),
+            slow("1") + "1",
+            slow("0"),
+            slow("11110000"),
+            slow("1") + "1",
+            slow("11"),
+        ]
+        .concat();
+        let out = run(&levels(&l, 10), &params).unwrap();
+        assert_eq!(
+            changes(&out[0]),
+            vec![(20, word(8, 0x41)), (230, word(8, 0x0f)), (440, Value::Gap)]
+        );
+        assert!(changes(&out[1]).is_empty(), "no errors");
+        // A start bit right after one stop bit lands on the half bit.
+        let l = [slow("10"), slow("10000010"), slow("1"), slow("0"), slow("1111")].concat();
+        let out = run(&levels(&l, 10), &params).unwrap();
+        assert_eq!(changes(&out[1])[0], (20, Value::Str("framing error".into())));
     }
 
     #[test]

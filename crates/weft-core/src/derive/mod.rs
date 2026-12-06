@@ -55,13 +55,55 @@ pub fn is_valid_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
 }
 
-/// A parameter's value as a view file holds it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// A parameter's value as a view file holds it. A number with a fraction
+/// reads as text, so `stop = 1.5` names the choice `1.5` as `stop = 2`
+/// names `2`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(untagged)]
 pub enum ParamValue {
     Bool(bool),
     Int(i64),
     Str(String),
+}
+
+impl<'de> Deserialize<'de> for ParamValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, Unexpected, Visitor};
+
+        struct V;
+
+        impl Visitor<'_> for V {
+            type Value = ParamValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a number, true or false, or text")
+            }
+
+            fn visit_bool<E: Error>(self, b: bool) -> std::result::Result<ParamValue, E> {
+                Ok(ParamValue::Bool(b))
+            }
+
+            fn visit_i64<E: Error>(self, n: i64) -> std::result::Result<ParamValue, E> {
+                Ok(ParamValue::Int(n))
+            }
+
+            fn visit_u64<E: Error>(self, n: u64) -> std::result::Result<ParamValue, E> {
+                i64::try_from(n)
+                    .map(ParamValue::Int)
+                    .map_err(|_| E::invalid_value(Unexpected::Unsigned(n), &self))
+            }
+
+            fn visit_f64<E: Error>(self, x: f64) -> std::result::Result<ParamValue, E> {
+                Ok(ParamValue::Str(x.to_string()))
+            }
+
+            fn visit_str<E: Error>(self, s: &str) -> std::result::Result<ParamValue, E> {
+                Ok(ParamValue::Str(s.to_string()))
+            }
+        }
+
+        d.deserialize_any(V)
+    }
 }
 
 impl ParamValue {
@@ -1100,5 +1142,25 @@ mod tests {
         let back: DecoderSpec = toml::from_str(&text).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.choice(&handshake::Handshake.params()[0]), "falling");
+    }
+
+    #[test]
+    fn a_number_with_a_fraction_names_a_choice_too() {
+        let text = "name = \"u\"\nkind = \"uart\"\nparams = { stop = 1.5, baud = 9600, idle = \"low\" }\n";
+        let s: DecoderSpec = toml::from_str(text).unwrap();
+        assert_eq!(s.params["stop"], ParamValue::Str("1.5".into()));
+        assert_eq!(s.params["baud"], ParamValue::Int(9600));
+        let stop = kind("uart")
+            .unwrap()
+            .params()
+            .iter()
+            .find(|p| p.name == "stop")
+            .unwrap();
+        assert_eq!(s.choice(stop), "1.5");
+        let two: DecoderSpec = toml::from_str("name = \"u\"\nkind = \"uart\"\nparams = { stop = 2.0 }\n").unwrap();
+        assert_eq!(two.choice(stop), "2");
+        let json: DecoderSpec =
+            serde_json::from_str(r#"{"name": "u", "kind": "uart", "params": {"stop": 1.5}}"#).unwrap();
+        assert_eq!(json.choice(stop), "1.5");
     }
 }

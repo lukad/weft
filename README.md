@@ -189,7 +189,7 @@ are dimmed, and their tooltip says why. The sidebar's search filters them too.
 
 | Kind | Inputs | Settings | Rows |
 | --- | --- | --- | --- |
-| `uart` | line | baud, bits, parity, stop, idle | data, error |
+| `uart` | line | baud, bits, parity, stop (1, 1.5 or 2), idle | data, error |
 | `spi` | sclk, and any of mosi, miso, cs | mode (0 to 3), cs_active, order, bits | mosi, miso, error |
 | `i2c` | scl, sda | address (7 or 8) | frames: `S`, `Sr`, the address with `R` or `W`, data bytes, `nack`, `P` |
 | `handshake` | clk, valid, and optionally ready, data | edge | transfer, stall |
