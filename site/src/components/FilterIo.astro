@@ -1,0 +1,33 @@
+---
+// A value filter at work, as Weft talks to it: each value it needs a name for goes to the program's
+// stdin as one line of hex in GTKWave's digits, and the line the program answers is the name.
+import { signal } from '../data/sim';
+import { disasm } from '../data/decode';
+import '../styles/files.css';
+
+interface Props {
+  path: string; // the bus the filter names
+  name: string; // the filter's name, as Value Names lists it
+  count?: number;
+  class?: string;
+}
+const { path, name, count = 7, class: cls = '' } = Astro.props;
+const s = signal(path);
+const seen = new Set<number>();
+const pairs: [string, string][] = [];
+for (const [, v] of s.changes) {
+  if (typeof v !== 'number' || seen.has(v) || pairs.length >= count) continue;
+  seen.add(v);
+  pairs.push([v.toString(16).toUpperCase().padStart(Math.ceil(s.width / 4), '0'), disasm(v)]);
+}
+---
+<div class:list={['ui', 'ui-weft', 'cf', 'fio', cls]} aria-hidden="true">
+  <div class="cf__bar">
+    <svg viewBox="0 0 16 16"><path d="M2.5 3.5h11v9h-11z"/><path d="m5 6.5 2 1.5-2 1.5M8.5 10H11"/></svg>
+    <span>{name}</span>
+  </div>
+  <div class="fio__grid">
+    <span class="fio__head">stdin</span><span class="fio__head">stdout</span>
+    {pairs.map(([q, a]) => (<><span class="fio__q">{q}</span><span class="fio__a">{a}</span></>))}
+  </div>
+</div>

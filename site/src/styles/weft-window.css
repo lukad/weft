@@ -216,3 +216,18 @@
   font: 400 14px/20px var(--font-text); color: var(--wf-text);
   box-shadow: 0 8px 24px -6px rgb(0 0 0 / .22), 0 2px 6px rgb(0 0 0 / .08);
 }
+
+/* the project file's decoders under the tree (hierarchy.rs): a header with the count, then one row
+   each with the binary icon in cyan, the name in blue once the view has it, dimmed when the file
+   lacks one of its signals. The tree gives up its foot to keep them in sight. */
+.wf__side--decs > .wf__tree { flex: 1 1 0; min-height: 0; overflow: hidden; }
+.wf__decs { flex: none; border-top: 1px solid var(--wf-border); padding: 4px 0 6px; }
+.wf__dechead {
+  display: flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px 0 6px;
+  color: var(--wf-muted); font-size: 12px; white-space: nowrap;
+}
+.wf__dechead b { font-weight: 600; }
+.wf__decs .wf__tree { padding: 0; }
+.wf__decs .wf__tree li { padding-left: 8px; gap: 6px; }
+.wf__decicon { flex: none; width: 13px; height: 13px; fill: none; stroke: var(--wf-cyan); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.wf__decs li.is-off { opacity: .5; }

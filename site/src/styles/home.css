@@ -4,10 +4,10 @@
 
 /* every picture of Weft stands on a quiet step of the page's own ground with a hairline edge, flat:
    no lit colour, no mesh and no vignette, so the window's own colours carry it */
-.speed-frame, .views-frame, #tools .panel.panel {
+.speed-frame, .views-frame, :is(#tools, #names) .panel.panel {
   background: color-mix(in oklab, var(--ink) 6%, var(--bg));
 }
-#tools .panel::before { display: none; }
+:is(#tools, #names) .panel::before { display: none; }
 
 /* speed, the command line and saved views are built like the hero: a head row (the h2 on columns 1
    to 6, the words from column 7, both from the same top), then the picture across the whole wrap
@@ -55,13 +55,13 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 /* the tools: one panel height for the group, each piece cut by the panel's edges. A panel is never
    taller than 9:10 of its width. */
 .bento .panel { --p-h: 288px; --ay: 28px; }
-#tools .bento { container-type: inline-size; }
+:is(#tools, #names) .bento { container-type: inline-size; }
 .p-wide { display: none; }
 /* two cards side by side share their rows, so both panels start on one line under the longer words */
 @media (min-width: 1024px) {
-  #tools .bento { grid-template-rows: auto auto minmax(0, 1fr); }
-  #tools .bento > .card { grid-row: span 3; display: grid; grid-template-rows: subgrid; row-gap: 0; }
-  #tools .bento > .card > p { margin-top: var(--s-2); }
+  :is(#tools, #names) .bento { grid-template-rows: auto auto minmax(0, 1fr); }
+  :is(#tools, #names) .bento > .card { grid-row: span 3; display: grid; grid-template-rows: subgrid; row-gap: 0; }
+  :is(#tools, #names) .bento > .card > p { margin-top: var(--s-2); }
 }
 .bento .wc, .bento .wf { box-shadow: 0 0 0 1px var(--wf-border), 0 18px 40px -24px rgb(0 0 0 / .35); }
 .p-radix { --ax: 28px; }
@@ -76,22 +76,22 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 @media (min-width: 640px) and (max-width: 1023px) {
   .bento .panel { --p-h: 240px; }
   /* as on a desktop, each screen's row of cards runs down to that screen's foot */
-  #tools > .wrap > .grid:last-child { align-self: stretch; }
-  #tools > .wrap > .group > .grid:last-child { flex: 1 1 auto; min-height: 0; }
+  :is(#tools, #names) > .wrap > .grid:last-child { align-self: stretch; }
+  :is(#tools, #names) > .wrap > .group > .grid:last-child { flex: 1 1 auto; min-height: 0; }
 }
 @media (max-width: 639px) { .bento .panel { --p-h: 180px; } }
 
 /* a tall desktop screen: each card is a row of its own, the words beside a wide panel, two rows a
    screen, so a panel stays wider than tall where two cards side by side would stand on end */
 @media (min-width: 1024px) and (min-height: 960px) {
-  #tools .bento { grid-template-rows: none; grid-auto-rows: minmax(0, 1fr); }
-  #tools .bento > .card {
+  :is(#tools, #names) .bento { grid-template-rows: none; grid-auto-rows: minmax(0, 1fr); }
+  :is(#tools, #names) .bento > .card {
     grid-column: 1 / -1; grid-row: auto; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
     grid-template-rows: auto 1fr; column-gap: var(--gutter); align-content: start;
   }
-  #tools .bento > .card > :not(.panel) { grid-column: 1; }
-  #tools .bento > .card > p { margin-bottom: 0; }
-  #tools .bento > .card > .panel {
+  :is(#tools, #names) .bento > .card > :not(.panel) { grid-column: 1; }
+  :is(#tools, #names) .bento > .card > p { margin-bottom: 0; }
+  :is(#tools, #names) .bento > .card > .panel {
     grid-column: 2; grid-row: 1 / -1; margin: 0; min-height: 0; height: 100%;
     max-height: min(49cqw, calc(var(--pic-h) + 2 * var(--ay)));
   }
@@ -180,3 +180,23 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 .roll__strip span { display: block; height: 1em; line-height: 1; }
 .roll__ch { display: inline-block; line-height: 1; white-space: pre; font-variant-numeric: normal; }
 .roll__text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* decoders: the window whole, its bottom too, so the project's decoders show at the foot of its
+   sidebar */
+.decode-frame { --ax: 40px; --ay: 40px; background: color-mix(in oklab, var(--ink) 6%, var(--bg)); }
+.decode-frame .stage > .p-win { right: 40px; bottom: 40px; }
+.decode-frame .stage > .p-win > .wf { height: 100%; }
+@media (max-width: 639px) { .decode-frame .stage > .p-win { right: 16px; bottom: 16px; } }
+
+/* value names: a file or a filter over the lanes it names, the project file alone, the trust dialog
+   over the rows it leaves as they were */
+.p-file { --bx: 24px; --by: 24px; }
+.p-toml { --ax: 28px; }
+/* the dialog centred on its panel, as narrow as the panel needs; a phone's short panel shows its top */
+.stage > .p-dialog { inset: 0; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 24px; }
+.p-dialog > .td { width: min(470px, 100%); }
+@media (max-width: 1279px) { .stage > .p-dialog { place-items: start center; padding: 24px 24px 0; } }
+@media (max-width: 639px) { .stage > .p-dialog { padding: 16px 16px 0; } }
+/* a file or a filter sits over the lanes, which only the wide cards leave beside the names */
+@media (max-width: 1279px) { .p-file { display: none; } }
+@media (max-width: 639px) { .cf__text { font-size: 11.5px; padding-inline: 12px; } }

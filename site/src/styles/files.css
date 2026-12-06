@@ -1,0 +1,55 @@
+/* Files and dialogs in Weft's colours (the --wv-* variables), light or dark with the page: a text file
+   as an editor pane (CodeFile), a filter's stdin and stdout (FilterIo) and the Restricted Mode dialog
+   (TrustDialog). */
+.cf, .td {
+  --wf-bg: var(--wv-bg); --wf-ruler: var(--wv-ruler); --wf-border: var(--wv-border);
+  --wf-text: var(--wv-text); --wf-muted: var(--wv-muted);
+  display: flex; flex-direction: column; min-width: 0; overflow: hidden;
+  background: var(--wf-bg); color: var(--wf-text); text-align: left; user-select: none;
+  font: 400 13px/1.2 var(--font-text);
+  box-shadow: 0 0 0 1px var(--wf-border), 0 18px 40px -16px rgb(0 0 0 / .45);
+}
+.cf { border-radius: 10px; width: max-content; max-width: none; }
+.cf__bar {
+  flex: none; display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 12px;
+  background: var(--wf-ruler); border-bottom: 1px solid var(--wf-border);
+  color: var(--wf-muted); font-size: 12px; font-weight: 500; white-space: nowrap;
+}
+.cf__bar svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linejoin: round; stroke-linecap: round; }
+.cf__text { padding: 10px 14px 12px; font: 400 12.5px/1.7 var(--font-mono); }
+.cf__ln { white-space: pre; }
+.cf--c { color: var(--wf-muted); }
+.cf--k { color: var(--wv-link); }
+.cf--h { color: var(--wv-s5); font-weight: 500; }
+.cf--s { color: var(--wv-green); }
+.cf--v { color: var(--wv-s4); }
+.cf--n { font-weight: 500; }
+
+.fio__grid {
+  display: grid; grid-template-columns: auto auto; column-gap: 28px; row-gap: 2px;
+  padding: 8px 14px 12px; font: 400 12.5px/1.7 var(--font-mono); white-space: nowrap;
+}
+.fio__head { color: var(--wf-muted); font: 500 11px/2 var(--font-text); }
+.fio__q { color: var(--wf-muted); }
+
+.td { width: 470px; max-width: 100%; border-radius: 10px; }
+.td__title { display: flex; align-items: center; gap: 8px; padding: 16px 18px 10px; font-size: 15px; font-weight: 600; }
+.td__title svg { width: 17px; height: 17px; fill: none; stroke: var(--wv-z); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.td__body { display: grid; gap: 12px; padding: 0 18px 16px; font-size: 13px; line-height: 1.45; }
+.td__body p { margin: 0; max-width: none; color: var(--wf-text); font-size: 13px; }
+.td__mono { font: 400 12.5px/1.4 var(--font-mono); }
+.td__small { color: var(--wf-muted); font-size: 11.5px; }
+.td__box { display: grid; gap: 8px; padding: 9px 10px; border: 1px solid var(--wf-border); border-radius: 6px; }
+.td__prog { display: grid; gap: 2px; }
+.td__parent { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.td__check { flex: none; width: 14px; height: 14px; border: 1px solid var(--wf-border); border-radius: 4px; }
+.td__input { flex: 1 1 auto; min-width: 0; padding: 4px 8px; border: 1px solid var(--wf-border); border-radius: 6px; font: 400 12px var(--font-mono); overflow: hidden; }
+.td__foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px 16px; }
+.td__btn {
+  display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 12px;
+  border: 1px solid var(--wf-border); border-radius: 6px; font-size: 13px; font-weight: 500; white-space: nowrap;
+}
+/* gpui-kit's primary button: the text colour as its ground */
+.td__btn--primary { background: var(--wf-text); border-color: var(--wf-text); color: var(--wf-bg); }
+.td__btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.td__close { margin-left: auto; width: 15px !important; height: 15px !important; stroke: var(--wf-muted) !important; }

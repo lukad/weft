@@ -8,6 +8,7 @@
 // Every colour is a CSS variable (--wv-*), set by themeCss() from Weft's light and dark themes
 // (src/theme.rs), so the pictures follow the page between light and dark.
 import { signal, valueAt, type Signal, type Val } from '../data/sim';
+import type { Names, Tint } from '../data/decode';
 
 export type Radix = 'hex' | 'bin' | 'oct' | 'dec' | 'signed' | 'ascii' | 'pop' | 'enum';
 
@@ -24,6 +25,8 @@ export interface Row {
   invert?: boolean; // the bit transforms, applied in Weft's order: reverse, invert, Gray decode
   reverse?: boolean;
   gray?: boolean;
+  names?: Names; // value names from a map file or a filter, shown in place of the number
+  count?: number; // a decoder's group shows how many rows it has
 }
 
 export interface Marker {
@@ -80,6 +83,7 @@ function colours(dark: boolean): Record<string, string> {
     green: dark ? '#3fbf6f' : '#16833f',
     cyan: dark ? '#2ab5c7' : '#0e7f8f',
     link: dark ? '#5b93e6' : '#2563c9',
+    red: dark ? hsl(0, 72, 62) : hsl(0, 78, 40),
   };
   HUES.forEach((h, i) => (out[`s${i}`] = dark ? hsl(h, 72, 62) : hsl(h, 78, 36)));
   out.s7 = dark ? '#c7c7c7' : '#595959';
@@ -97,6 +101,10 @@ export function themeCss(): string {
 
 /** A row's signal colour. */
 export const signalColour = (i: number) => `var(--wv-s${i % 8})`;
+
+/** A map file's colour as theme.rs map_color reads it: a name from the signal palette, or red. */
+const TINTS: Tint[] = ['green', 'blue', 'cyan', 'yellow', 'orange', 'pink'];
+export const tintColour = (t: Tint) => (t === 'red' ? 'var(--wv-red)' : signalColour(TINTS.indexOf(t)));
 
 /** A row's style variables for the name and value columns, each only where it differs from what
  *  weft-window.css assumes (one unit tall, no indent). */
@@ -191,7 +199,7 @@ export function rowName(row: Row): string {
   if (row.label) return row.label;
   const s = signal(row.path);
   const leaf = s.path.slice(s.path.lastIndexOf('.') + 1);
-  return s.width > 1 ? `${leaf}[${s.width - 1}:0]` : leaf;
+  return s.width > 1 && !s.bare ? `${leaf}[${s.width - 1}:0]` : leaf;
 }
 
 /** The names column wide enough for every row's name and its format tag, so nothing is cut. */
@@ -201,6 +209,8 @@ export function badge(row: Row): string {
   if (row.group) return '';
   const s = signal(row.path);
   if (s.width <= 1) return row.invert ? '~' : '';
+  // a row that takes its names from a map or a filter shows that map's or filter's name
+  if (row.names) return row.names.by;
   const short: Record<Radix, string> = { hex: 'hex', bin: 'bin', oct: 'oct', dec: 'dec', signed: 'sdec', ascii: 'ascii', pop: 'pop', enum: 'hex' };
   const radix = row.radix ?? 'hex';
   const core = row.frac && (radix === 'dec' || radix === 'signed')
@@ -239,7 +249,9 @@ export function namesWidth(rows: Row[], opts: { tags?: boolean; min?: number } =
   return w;
 }
 
-export function formatValue(s: Signal, v: Val, radix: Radix = 'hex', frac = 0): string {
+export function formatValue(s: Signal, v: Val, radix: Radix = 'hex', frac = 0, names?: Names): string {
+  if (v === null) return '';
+  if (names && typeof v === 'number' && names.values[v]) return names.values[v].name;
   if (s.width === 0) return typeof v === 'number' ? v.toFixed(4).replace(/0+$/, '').replace(/\.$/, '') : String(v);
   const digits = radix === 'bin' ? s.width : radix === 'oct' ? Math.ceil(s.width / 3) : Math.ceil(s.width / 4);
   if (v === 'x' || v === 'z')
@@ -491,27 +503,34 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
       if (zs) out.push(`<path d="${zs}" ${paint({ fill: 'none', stroke: V.z, 'stroke-width': 1.5 })}/>`);
       out.push(xs, edges);
     } else {
-      // a bus: hexagons and labels
+      // a bus: hexagons and labels, a value a map gives a colour in that colour
       let norm = '', xp = '', zp = '';
+      const tinted = new Map<string, string>();
       const labels: string[] = [];
       for (const g of segs) {
         // the last value runs on past the right edge, with its point out of sight
         const x0 = x(g.t0), x1 = Math.min(x(g.t1), W + 4);
-        if (x1 < -2 || x0 > W + 2) continue;
+        if (x1 < -2 || x0 > W + 2 || g.val === null) continue;
         const sl = Math.min((x1 - x0) / 2, 3);
         const p = `M${r1(x0)} ${mid}L${r1(x0 + sl)} ${top}H${r1(x1 - sl)}L${r1(x1)} ${mid}L${r1(x1 - sl)} ${bottom}H${r1(x0 + sl)}Z`;
         const color = g.val === 'x' ? V.x : g.val === 'z' ? V.z : V.text;
+        const tint = typeof g.val === 'number' ? row.names?.values[g.val]?.tint : undefined;
         if (g.val === 'x') xp += p;
         else if (g.val === 'z') zp += p;
+        else if (tint) tinted.set(tint, (tinted.get(tint) ?? '') + p);
         else norm += p;
         const vx0 = Math.max(x0 + sl, 0) + 3, vx1 = Math.min(x1 - sl, W) - 3;
         if (vx1 - vx0 < CHAR_W) continue;
-        const f = fit(formatValue(s, g.val, row.radix, row.frac), vx0, vx1);
+        const f = fit(formatValue(s, g.val, row.radix, row.frac, row.names), vx0, vx1);
         // a value takes the text colour from weft-window.css, an x or a z its own
-        const tint = color === V.text ? '' : ` ${paint({ fill: color })}`;
-        if (f) labels.push(`<text x="${r1(f[1])}" y="${r1(mid + 4.2)}"${tint}>${esc(f[0])}</text>`);
+        const ink = color === V.text ? '' : ` ${paint({ fill: color })}`;
+        if (f) labels.push(`<text x="${r1(f[1])}" y="${r1(mid + 4.2)}"${ink}>${esc(f[0])}</text>`);
       }
       out.push(`<path d="${norm}" ${paint({ fill: col, 'fill-opacity': V.fill, stroke: col, 'stroke-width': 1 })}/>`);
+      for (const [tint, d] of tinted) {
+        const c = tintColour(tint as Tint);
+        out.push(`<path d="${d}" ${paint({ fill: c, 'fill-opacity': V.fill, stroke: c, 'stroke-width': 1 })}/>`);
+      }
       if (xp) out.push(`<path d="${xp}" ${paint({ fill: V.x, 'fill-opacity': '.22', stroke: V.x, 'stroke-width': 1 })}/>`);
       if (zp) out.push(`<path d="${zp}" ${paint({ fill: V.z, 'fill-opacity': '.12', stroke: V.z, 'stroke-width': 1 })}/>`);
       out.push(`<g class="wv-val">${labels.join('')}</g>`);
@@ -622,6 +641,6 @@ export function valuesAt(rows: Row[], t: number) {
     if (row.group) return { text: '', unknown: false, z: false };
     const s = signal(row.path);
     const val = transformed(row, s, valueAt(s, t));
-    return { text: formatValue(s, val, row.radix, row.frac), unknown: val === 'x' || val === 'z', z: val === 'z' };
+    return { text: formatValue(s, val, row.radix, row.frac, row.names), unknown: val === 'x' || val === 'z', z: val === 'z' };
   });
 }

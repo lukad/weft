@@ -42,6 +42,14 @@ interface Props {
   values?: boolean; // the value column, which a narrow crop leaves out
   sideW?: number; // the browser's width, 280 in the app until it is dragged; the pictures use less
   toast?: string; // a notice in the window's top-right corner, as Weft shows after a reload
+  decoders?: Decoder[]; // the project file's decoders, listed under the tree as hierarchy.rs does
+}
+
+interface Decoder {
+  name: string;
+  kind: string; // a built-in kind, or program
+  inView?: boolean; // blue, as the view has it
+  misfit?: boolean; // dimmed, as the file lacks one of its signals
 }
 
 const {
@@ -67,6 +75,7 @@ const {
   values: showValues = true,
   sideW = 172,
   toast,
+  decoders,
 } = Astro.props;
 
 const svg = waveSvg(rows, { t0, t1, width: waveWidth, rowH, cursor, baseline, markers });
@@ -138,7 +147,7 @@ const vars = {
   </div>
   <div class:list={['wf__body', { 'wf__body--side': sidebar }]}>
     {sidebar && (
-      <div class="wf__side" aria-hidden="true">
+      <div class:list={['wf__side', { 'wf__side--decs': decoders }]} aria-hidden="true">
         <div class="wf__search">
           <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.3 10.3 14 14"/></svg>
           {search ? <span class="wf__query">{search}<i class="wf__caret"></i></span> : <span>Search signals</span>}
@@ -175,6 +184,20 @@ const vars = {
           ))}
         </ul>
         )}
+        {decoders && (
+          <div class="wf__decs">
+            <div class="wf__dechead"><span class="wf__chev">{'⌄'}</span><b>Decoders</b><span>from weft.toml</span><span class="wf__tmeta">{decoders.length}</span></div>
+            <ul class="wf__tree">
+              {decoders.map((d) => (
+                <li class:list={{ 'is-shown': d.inView, 'is-off': d.misfit }} style="--d:0">
+                  <svg class="wf__decicon" viewBox="0 0 24 24"><rect x="14" y="14" width="4" height="6" rx="2"/><rect x="6" y="4" width="4" height="6" rx="2"/><path d="M6 20h4M14 10h4M6 14h2v6M14 4h2v6"/></svg>
+                  <span class="wf__tname">{d.name}</span>
+                  <span class="wf__tmeta">{d.kind}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div class="wf__sidefoot">{footer}</div>
       </div>
     )}
@@ -184,7 +207,7 @@ const vars = {
         <div class:list={['wf__name', { 'wf__name--group': row.group }]} style={rowVars(row, true)}>
           {row.group ? <span class="wf__gchev">{'⌄'}</span> : <i></i>}
           <span><SigName text={rowName(row)} /></span>
-          {badge(row) && <em>{badge(row)}</em>}
+          {(row.count ?? badge(row)) && <em>{row.count ?? badge(row)}</em>}
         </div>
       ))}
     </div>

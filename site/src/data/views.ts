@@ -2,6 +2,7 @@
 // Colours are given out in order as Weft does when signals are added (purple is left out).
 import type { Row, Marker } from '../lib/wave';
 import { overflowTime } from './sim';
+import { CONSOLE, CONSOLE_ERR, FLASH, FLASH_ERR, REGS, DISASM } from './decode';
 
 const T = 'TOP.tb_soc';
 const D = `${T}.dut`;
@@ -287,4 +288,75 @@ export const POLL: Row[] = colour([
   { path: `${D}.uart0.state`, radix: 'enum' },
   { path: `${D}.uart0.tx_level`, radix: 'dec' },
   { path: `${D}.uart0.shift`, radix: 'ascii' },
+]);
+
+/** The console and the flash read as the project file's decoders show them, each group right under
+ *  its input signals, then the bus and the CPU below the fold of a laptop screen. */
+export const DECODE: Row[] = colour([
+  { path: `${D}.uart0.tx` },
+  { path: 'decoder.console', label: 'console', group: true, color: 2, count: 2 },
+  { path: CONSOLE, radix: 'ascii', indent: 1, color: 2 },
+  { path: CONSOLE_ERR, indent: 1, color: 2 },
+  { path: `${D}.spi0.cs_n` },
+  { path: `${D}.spi0.sclk` },
+  { path: `${D}.spi0.mosi` },
+  { path: `${D}.spi0.miso` },
+  { path: 'decoder.flash', label: 'flash', group: true, color: 3, count: 3 },
+  { path: FLASH.mosi, radix: 'hex', indent: 1, color: 3 },
+  { path: FLASH.miso, radix: 'hex', indent: 1, color: 3 },
+  { path: FLASH_ERR, indent: 1, color: 3 },
+  { path: `${D}.uart0.state`, radix: 'enum' },
+  { path: `${D}.uart0.tx_level`, radix: 'dec' },
+  { path: `${D}.axi.awvalid` },
+  { path: `${D}.axi.awaddr`, radix: 'hex', names: REGS },
+  { path: `${D}.axi.wdata`, radix: 'ascii' },
+  { path: `${D}.axi.araddr`, radix: 'hex', names: REGS },
+  { path: `${D}.axi.rdata`, radix: 'hex' },
+  { path: `${D}.cpu.pc`, radix: 'hex' },
+  { path: `${D}.cpu.instr`, radix: 'hex', names: DISASM },
+  { path: `${D}.adc0.dout`, radix: 'dec', analog: true, units: 3 },
+  { path: `${T}.vdd_sense`, analog: true, units: 2 },
+  { path: `${T}.rst_n` },
+]);
+
+/** The bus with the UART's registers named by the map file, the data beside them. */
+export const MAPPED: Row[] = colour([
+  { path: `${D}.axi.araddr`, radix: 'hex', names: REGS },
+  { path: `${D}.axi.rdata`, radix: 'hex' },
+  { path: `${D}.axi.awaddr`, radix: 'hex', names: REGS },
+  { path: `${D}.axi.wdata`, radix: 'ascii' },
+  { path: `${D}.axi.arvalid` },
+  { path: `${D}.axi.awvalid` },
+  { path: `${D}.axi.bvalid` },
+  { path: `${D}.cpu.pc`, radix: 'hex' },
+  { path: `${D}.cpu.state`, radix: 'enum' },
+  { path: `${D}.uart0.tx_level`, radix: 'dec' },
+  { path: `${D}.uart0.tx` },
+  { path: `${T}.clk` },
+  { path: `${D}.cpu.a1`, radix: 'hex' },
+  { path: `${D}.cpu.a2`, radix: 'ascii' },
+  { path: `${D}.axi.wstrb`, radix: 'bin' },
+  { path: `${D}.uart0.state`, radix: 'enum' },
+  { path: `${D}.uart0.shift`, radix: 'ascii' },
+]);
+
+/** The instruction bus as the disassembler filter names it, under the same bus as a number. */
+export const NAMED: Row[] = colour([
+  { path: `${T}.clk` },
+  { path: `${D}.cpu.pc`, radix: 'hex' },
+  { path: `${D}.cpu.instr`, radix: 'hex', names: DISASM },
+  { path: `${D}.cpu.instr`, radix: 'hex' },
+  { path: `${D}.cpu.state`, radix: 'enum' },
+  { path: `${D}.cpu.a1`, radix: 'hex' },
+  { path: `${D}.cpu.a2`, radix: 'ascii' },
+  { path: `${D}.axi.araddr`, radix: 'hex', names: REGS },
+  { path: `${D}.axi.rdata`, radix: 'hex' },
+  { path: `${D}.axi.awaddr`, radix: 'hex', names: REGS },
+  { path: `${D}.axi.wdata`, radix: 'ascii' },
+  { path: `${D}.uart0.tx_level`, radix: 'dec' },
+  { path: `${D}.uart0.tx` },
+  { path: `${D}.uart0.state`, radix: 'enum' },
+  { path: `${T}.rst_n` },
+  { path: `${D}.axi.arvalid` },
+  { path: `${D}.axi.awvalid` },
 ]);

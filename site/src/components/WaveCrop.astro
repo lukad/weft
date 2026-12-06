@@ -56,9 +56,9 @@ const vars = {
   <div class="wc__names" aria-hidden="true">
     {ruler && <div class="wf__head wc__head">{head}</div>}
     {rows.map((row) => (
-      <div class="wf__name" style={rowVars(row, true, false)}>
-        <i></i><span><SigName text={rowName(row)} /></span>
-        {badge(row) && <em>{badge(row)}</em>}
+      <div class:list={['wf__name', { 'wf__name--group': row.group }]} style={rowVars(row, true)}>
+        {row.group ? <span class="wf__gchev">{'⌄'}</span> : <i></i>}<span><SigName text={rowName(row)} /></span>
+        {(row.count ?? badge(row)) && <em>{row.count ?? badge(row)}</em>}
       </div>
     ))}
   </div>

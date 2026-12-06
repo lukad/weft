@@ -1,0 +1,41 @@
+---
+// The Restricted Mode dialog (src/ui/trust_dialog.rs), in the app's own words: the folder, what its
+// views and project file could run, what did not run, the parent folder to trust instead, and the
+// two buttons, Stay Restricted first.
+import '../styles/files.css';
+
+interface Program {
+  what: string; // Value filter or Decoder
+  name: string;
+  command: string;
+}
+interface Props {
+  folder: string;
+  parent: string;
+  programs: Program[];
+  class?: string;
+}
+const { folder, parent, programs, class: cls = '' } = Astro.props;
+---
+<div class:list={['ui', 'ui-weft', 'td', cls]} aria-hidden="true">
+  <div class="td__title">
+    <svg viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4M12 16h.01"/></svg>
+    Restricted Mode
+    <svg class="td__close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+  </div>
+  <div class="td__body">
+    <div class="td__mono">{folder}</div>
+    <p>Its views and project file can name programs for Weft to run, which can do anything you can. Weft runs them only once you trust this folder. Until then the rows they fill stay empty.</p>
+    <div class="td__box">
+      <span class="td__small">Not run:</span>
+      {programs.map((p) => (
+        <div class="td__prog"><span class="td__small">{p.what} {p.name}</span><span class="td__mono">{p.command}</span></div>
+      ))}
+    </div>
+    <div class="td__parent"><span class="td__check"></span>Trust all folders in<span class="td__input">{parent}</span></div>
+  </div>
+  <div class="td__foot">
+    <span class="td__btn td__btn--primary">Stay Restricted<svg viewBox="0 0 24 24"><path d="M20 4v7a4 4 0 0 1-4 4H4"/><path d="m9 10-5 5 5 5"/></svg></span>
+    <span class="td__btn">Trust and Run</span>
+  </div>
+</div>

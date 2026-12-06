@@ -1,0 +1,64 @@
+---
+// A text file as an editor pane in Weft's colours: a bar with the file's name, then its lines, coloured
+// for the two kinds the page shows, a value map and a weft.toml. Brackets get elements of their own:
+// the kit's guard reads a bracketed run inside one text node as a leftover placeholder.
+import { tintColour } from '../lib/wave';
+import type { Tint } from '../data/decode';
+import '../styles/files.css';
+
+interface Props {
+  name: string;
+  lines: string[];
+  class?: string;
+}
+const { name, lines, class: cls = '' } = Astro.props;
+
+type Tok = { text: string; kind?: string; style?: string };
+const TINT = /^\?(green|blue|cyan|yellow|orange|pink|red)\?/;
+
+function tokens(line: string): Tok[] {
+  if (/^\s*#/.test(line)) {
+    const m = line.match(/^(#\s*)(signals:|radix:)(.*)$/);
+    return m ? [{ text: m[1], kind: 'c' }, { text: m[2], kind: 'k' }, { text: m[3], kind: 'c' }] : [{ text: line, kind: 'c' }];
+  }
+  if (/^\[\[.*\]\]$/.test(line)) return [{ text: line, kind: 'h' }];
+  const out: Tok[] = [];
+  let rest = line;
+  const key = rest.match(/^([\w.]+)(\s*=\s*)/);
+  if (key) {
+    out.push({ text: key[1], kind: 'k' }, { text: key[2] });
+    rest = rest.slice(key[0].length);
+  }
+  while (rest) {
+    const str = rest.match(/^"[^"]*"/);
+    const tint = rest.match(TINT);
+    const num = rest.match(/^\d[\d_]*/);
+    const other = rest.match(/^[^"?\d]+|^./);
+    if (str) out.push({ text: str[0], kind: 's' }), (rest = rest.slice(str[0].length));
+    else if (tint) {
+      out.push({ text: tint[0], kind: 't', style: `color:${tintColour(tint[1] as Tint)}` });
+      rest = rest.slice(tint[0].length);
+      out.push({ text: rest, kind: 'n' });
+      rest = '';
+    } else if (num && key) out.push({ text: num[0], kind: 'v' }), (rest = rest.slice(num[0].length));
+    else out.push({ text: other![0] }), (rest = rest.slice(other![0].length));
+  }
+  return out;
+}
+const split = (text: string) => text.split(/([\[\]])/).filter(Boolean);
+---
+<div class:list={['ui', 'ui-weft', 'cf', cls]} aria-hidden="true">
+  <div class="cf__bar">
+    <svg viewBox="0 0 16 16"><path d="M4 1.5h5L12.5 5v9.5h-8.5z"/><path d="M9 1.5V5h3.5"/></svg>
+    <span>{name}</span>
+  </div>
+  <div class="cf__text">
+    {lines.map((line) => (
+      <div class="cf__ln">
+        {line ? tokens(line).map((t) => (
+          <span class:list={[t.kind && `cf--${t.kind}`]} style={t.style}>{split(t.text).map((b) => (b === '[' || b === ']' ? <span>{b}</span> : b))}</span>
+        )) : ' '}
+      </div>
+    ))}
+  </div>
+</div>

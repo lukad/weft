@@ -3,7 +3,7 @@
 // The page draws its waveforms from this, and scripts/write-vcd.ts writes the same run as a VCD
 // file that opens in Weft, so the pictures on the site match what the app shows.
 
-export type Val = number | 'x' | 'z';
+export type Val = number | 'x' | 'z' | null; // null: a gap between a decoder's transactions, drawn as nothing
 export type Change = [t: number, v: Val];
 
 export interface Signal {
@@ -11,6 +11,7 @@ export interface Signal {
   width: number; // 1 for a bit, 0 for a real
   changes: Change[]; // sorted by time, first change at t = 0
   enumNames?: Record<number, string>;
+  bare?: boolean; // a decoder's row, named without a bit range as Weft names it
 }
 
 export const CLK_PERIOD = 20; // 50 MHz
@@ -388,8 +389,17 @@ export function signals(): Map<string, Signal> {
   return (cache ??= simulate());
 }
 
+// signals the page derives from the dump, such as a decoder's rows (decode.ts): drawn like the rest, but
+// never in the dump's scope tree or its VCD
+const derived = new Map<string, Signal>();
+
+export function addDerived(s: Signal): Signal {
+  derived.set(s.path, s);
+  return s;
+}
+
 export function signal(path: string): Signal {
-  const s = signals().get(path);
+  const s = signals().get(path) ?? derived.get(path);
   if (!s) throw new Error(`no signal ${path}`);
   return s;
 }

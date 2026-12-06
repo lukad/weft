@@ -54,7 +54,10 @@ simulated SoC test bench in `src/data/sim.ts` (an RV32I core writing a string ov
 UART, an ADC sampling a tone, an SPI flash read). `src/lib/wave.ts` draws the lanes, markers, cursor
 and baseline the way Weft's `src/ui/paint.rs` does, and `src/components/WeftWindow.astro` and its
 siblings draw the window (its browser shows the scope tree, or the hits of a search from
-`src/lib/search.ts`), the Format menu and the terminal. `src/data/views.ts` holds the rows and
+`src/lib/search.ts`), the Format menu and the terminal. `src/data/decode.ts` decodes the run's UART and
+SPI by the rules of weft-core's `derive/`, and holds the register map and the disassembler names the
+value name pictures show. `CodeFile`, `FilterIo` and `TrustDialog` draw a map or `weft.toml`, a filter's
+stdin and stdout, and the Restricted Mode dialog. `src/data/views.ts` holds the rows and
 markers each picture shows. Each picture holds more rows than a laptop screen shows, so a tall screen
 gets signals all the way down instead of an empty window; the frames stop under the last row on a
 screen taller still.

@@ -10,7 +10,11 @@ import Terminal from '../components/Terminal.astro';
 import Downloads from '../components/Downloads.astro';
 import Faq from '../components/Faq.astro';
 import FooterLinks from '../components/FooterLinks.astro';
-import { BENCH, RADIX, ANALOG, MARK, WHOLE, SAVED, POLL, M_WRITE, M_FLASH, M_OVERFLOW } from '../data/views';
+import CodeFile from '../components/CodeFile.astro';
+import FilterIo from '../components/FilterIo.astro';
+import TrustDialog from '../components/TrustDialog.astro';
+import { BENCH, RADIX, ANALOG, MARK, WHOLE, SAVED, POLL, DECODE, MAPPED, NAMED, M_WRITE, M_FLASH, M_OVERFLOW } from '../data/views';
+import { REGS_MAP } from '../data/decode';
 import { REPO, RELEASES, SPEED, VERSION } from '../data/facts';
 import { RULER_H, rowsHeight, type Row } from '../lib/wave';
 import { signal } from '../data/sim';
@@ -18,7 +22,7 @@ import '../styles/home.css';
 
 const icon = '/favicon.svg';
 const description =
-  'Weft opens VCD, FST and GHW files from Verilator, Icarus Verilog, GHDL or any simulator that writes VCD, stays fast with thousands of signals and remembers your view of every file. Free for macOS, Windows and Linux.';
+  'Weft opens VCD, FST and GHW files from Verilator, Icarus Verilog, GHDL or any simulator that writes VCD, stays fast with thousands of signals, decodes UART, SPI and I2C and remembers your view of every file. Free for macOS, Windows and Linux.';
 const share = { src: '/share.png', alt: "Weft's window with a scope tree, grouped CPU, AXI and UART signals, two named markers and the cursor" };
 // For search engines: what Weft is, in schema.org terms. Nothing here that the page does not say. The
 // WebSite entry gives Google the site name for results, which otherwise falls back to the domain.
@@ -69,6 +73,42 @@ const session = [
   '1',
   '$ make sim  # the open window reloads by itself',
 ];
+// the project file of the bench, as the weft.toml card shows it: the map and the filter of the cards
+// beside it, and the decoders of #decode
+const TX = 'TOP.tb_soc.dut.uart0.tx';
+const toml = [
+  '[[maps]]',
+  'path = "tools/regs.map"',
+  '',
+  '[[filters]]',
+  'program = "tools/rv-disasm"',
+  'signals = ["TOP.**.cpu.instr"]',
+  '',
+  '[[decoders]]',
+  'name = "console"',
+  'kind = "uart"',
+  `inputs.line = "${TX}"`,
+  'params.baud = 12500000',
+  '',
+  '[[decoders]]',
+  'name = "flash"',
+  'kind = "spi"',
+  ...['sclk', 'mosi', 'miso'].map((p) => `inputs.${p} = "TOP.tb_soc.dut.spi0.${p}"`),
+  'inputs.cs = "TOP.tb_soc.dut.spi0.cs_n"',
+  '',
+  '[[decoders]]',
+  'name = "frames"',
+  'program = "tools/frames"',
+  'inputs.clk = "TOP.tb_soc.clk"',
+  'inputs.data = "TOP.tb_soc.dut.axi.wdata"',
+  '',
+  '[[decoders]]',
+  'name = "pmic"',
+  'kind = "i2c"',
+  'inputs.scl = "TOP.tb_soc.pmic_scl"',
+  'inputs.sda = "TOP.tb_soc.pmic_sda"',
+];
+const tomlH = 30 + 22 + toml.length * 12.5 * 1.7;
 const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg>';
 ---
 <Page
@@ -85,7 +125,9 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
      geist, nav nav-centre (three plain links), close close-word, footer on the surface ground, buttons solid, mark the
      app icon beside the name. moment: the figures of #speed roll like an odometer (src/scripts/site.ts).
      plan: hero (1) the words over the whole window, scope tree, markers and baseline | tools (2) formats, search,
-     analog, markers | speed (1) the figures, the run zoomed out | script (1) the CLI in a terminal |
+     analog, markers | speed (1) the figures, the run zoomed out | decode (1) the window with the UART and SPI
+     decoders and the project's decoder list | names (2) a map file, a filter program, weft.toml, folder trust |
+     script (1) the CLI in a terminal |
      download (1) Homebrew and the AUR, three platforms and the questions beside them | closing -->
 <header class="nav nav--centre">
   <div class="wrap nav__bar">
@@ -93,6 +135,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
     <a class="nav__logo" href="#top"><img class="logo-icon" src={icon} alt="" width="28" height="28">Weft</a>
     <nav class="nav__links" aria-label="Main">
       <div class="nav__item"><a class="nav__link" href="#tools">Features</a></div>
+      <div class="nav__item"><a class="nav__link" href="#decode">Decoders</a></div>
       <div class="nav__item"><a class="nav__link" href="#script">Command line</a></div>
       <div class="nav__item"><a class="nav__link" href="#faq">FAQ</a></div>
     </nav>
@@ -138,7 +181,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
     <div class="wrap">
       <div class="group">
         <div class="section-head">
-          <h2 id="tools-h">Features for reading waveforms</h2>
+          <h2 id="tools-h">Reading waveforms</h2>
           <p><a class="link" href={`${REPO}#readme`}>Read the README</a></p>
         </div>
         <div class="grid bento" style={picH(crop(RADIX), win(POLL, false))}>
@@ -153,7 +196,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
             </div>
           </article>
           <article class="card card--row card--open span-6">
-            <h3>Fuzzy search for waveform signals</h3>
+            <h3>Fuzzy signal search</h3>
             <p>Type a few letters from anywhere in a signal's path. Typing uatx finds uart0.tx.</p>
             <div class="panel" role="img" aria-label="Weft's signal search with uatx typed and uart0.tx first in the results">
               <div class="stage">
@@ -174,8 +217,8 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           </div>
         </article>
         <article class="card card--row card--open span-6">
-          <h3>Named markers on every waveform</h3>
-          <p>Name the moments you care about and jump between them. Set a baseline to see the time from it to the cursor.</p>
+          <h3>Named markers</h3>
+          <p>Name points in time and jump between them. Set a baseline to read the time from it to the cursor.</p>
           <div class="panel" role="img" aria-label="A marker named write on the first AXI write, and a baseline 640 ns before the cursor as the UART sends the bits of its first byte">
             <div class="stage">
               <div class="at-corner to-edge p-crop p-narrow"><WaveCrop rows={MARK} t0={400} t1={1300} width={440} rowH={28} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
@@ -213,11 +256,107 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
     </div>
   </section>
 
+  <section class="section ground-surface" id="decode" aria-labelledby="decode-h">
+    <div class="wrap">
+      <div class="wide fill">
+        <div class="wide__head">
+          <div class="wide__main"><h2 id="decode-h">UART, SPI and I2C decoders</h2></div>
+          <div class="wide__side">
+            <p class="t-lead">Select the signals of a bus and add a decoder. Weft shows the decoded bytes, words or frames as new rows under those signals.</p>
+            <p>A valid/ready decoder marks each transfer and stall. For other protocols, write a decoder program in any language. It reads signal changes on stdin and prints the decoded values.</p>
+            <a class="link" href={`${REPO}#decoders`}>Read the decoder reference</a>
+          </div>
+        </div>
+        <div class="frame wide__pic decode-frame" style={picH(win(DECODE))} role="img" aria-label="Weft with the console decoder reading the UART's tx line as the bytes w, e, f and t, and the flash decoder reading the SPI bus as the command 9f on mosi and the id ef 40 18 on miso. The sidebar lists the decoders of weft.toml: console, flash, frames and pmic, which is dimmed.">
+          <div class="stage">
+            <div class="at-corner to-edge p-win"><WeftWindow
+              rows={DECODE}
+              t0={700}
+              t1={3500}
+              waveWidth={1180}
+              sideW={196}
+              cursor={1650}
+              markers={[M_FLASH]}
+              open={['TOP', 'TOP.tb_soc', 'TOP.tb_soc.dut', 'TOP.tb_soc.dut.uart0', 'TOP.tb_soc.dut.spi0']}
+              decoders={[
+                { name: 'console', kind: 'uart', inView: true },
+                { name: 'flash', kind: 'spi', inView: true },
+                { name: 'frames', kind: 'program' },
+                { name: 'pmic', kind: 'i2c', misfit: true },
+              ]}
+            /></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section g2" id="names" aria-labelledby="names-h">
+    <div class="wrap">
+      <div class="group">
+        <div class="section-head">
+          <h2 id="names-h">Show bus values by name</h2>
+          <p><a class="link" href={`${REPO}#value-names`}>Read about maps and filters</a></p>
+        </div>
+        <div class="grid bento" style={picH(crop(MAPPED), crop(NAMED))}>
+          <article class="card card--row card--open span-6">
+            <h3>GTKWave translate files</h3>
+            <p>A map file names values and can color them. Two comment lines set its buses and radix.</p>
+            <div class="panel" role="img" aria-label="The AXI read and write addresses with the UART's registers named UART_STATUS in blue and UART_TXDATA in green, beside the map file regs.map that names them">
+              <div class="stage">
+                <div class="at-corner to-edge p-crop p-narrow"><WaveCrop rows={MAPPED} t0={200} t1={1000} width={480} rowH={28} /></div>
+                <div class="at-corner to-edge p-crop p-wide"><WaveCrop rows={MAPPED} t0={200} t1={1500} width={780} rowH={28} /></div>
+                <div class="at-over p-file"><CodeFile name="regs.map" lines={REGS_MAP} /></div>
+              </div>
+            </div>
+          </article>
+          <article class="card card--row card--open span-6">
+            <h3>Filter programs</h3>
+            <p>A program reads each value on stdin and prints its name, such as the disassembled instruction.</p>
+            <div class="panel" role="img" aria-label="The instruction bus named by a disassembler filter, lbu a2, 0(a1) and the rest, above the same bus in hex, beside the filter's stdin and stdout">
+              <div class="stage">
+                <div class="at-corner to-edge p-crop"><WaveCrop rows={NAMED} t0={110} t1={510} width={900} rowH={28} /></div>
+                <div class="at-over p-file"><FilterIo path="TOP.tb_soc.dut.cpu.instr" name="rv-disasm" /></div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+      <div class="grid bento" style={picH(tomlH)}>
+        <article class="card card--row card--open span-6">
+          <h3>One weft.toml per project</h3>
+          <p>Put a weft.toml at the top of your repository, and every waveform in it opens with the same maps, filters and decoders.</p>
+          <div class="panel" role="img" aria-label="A weft.toml with the register map, the disassembler filter for the instruction bus, the console UART decoder and a decoder program named frames">
+            <div class="stage">
+              <div class="at-corner to-edge p-toml"><CodeFile name="weft.toml" lines={toml} /></div>
+            </div>
+          </div>
+        </article>
+        <article class="card card--row card--open span-6">
+          <h3>Folder trust</h3>
+          <p>Programs from a view or weft.toml run only once you trust their folder. Maps and built-in decoders always work.</p>
+          <div class="panel" role="img" aria-label="Weft's Restricted Mode dialog for the folder ~/work/soc, listing the filter rv-disasm and the decoder frames as not run, with Stay Restricted as the default button">
+            <div class="stage">
+              <div class="p-dialog"><TrustDialog
+                folder="~/work/soc"
+                parent="~/work"
+                programs={[
+                  { what: 'Value filter', name: 'rv-disasm', command: 'tools/rv-disasm' },
+                  { what: 'Decoder', name: 'frames', command: 'tools/frames' },
+                ]}
+              /></div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
   <section class="section ground-surface" id="script" aria-labelledby="script-h">
     <div class="wrap">
       <div class="wide fill" style={`--term-n: ${session.length + 1}`}>
         <div class="wide__head">
-          <div class="wide__main"><h2 id="script-h">Control the waveform window from the command line</h2></div>
+          <div class="wide__main"><h2 id="script-h">Control Weft from the command line</h2></div>
           <div class="wide__side">
             <p class="t-lead">Open a file, add signals, jump to a time, set markers and reload from a script, a Makefile or your editor. The weft command, which comes with the Homebrew, AUR and tarball installs, talks to the window that is already open.</p>
             <p>Each command sets an exit code, so a script notices when a signal doesn't exist. Other programs can send the same commands as JSON over a local socket.</p>
