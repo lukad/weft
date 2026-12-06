@@ -47,6 +47,13 @@ pub struct ViewFile {
     /// edits of the project file, where `decoders` keeps the view's own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_decoders: Vec<String>,
+    /// In a view Weft remembers for a waveform: the folder whose trust the
+    /// view's programs need, which is not the waveform's when they came
+    /// from a view file elsewhere. Only read from the views Weft remembers
+    /// itself, never from a view file the user opens, as such a file could
+    /// name any trusted folder here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programs_from: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signals: Vec<SignalEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

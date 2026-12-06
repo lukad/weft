@@ -419,7 +419,7 @@ impl Workspace {
                     }
                     match (view.map(|v| *v), remembered) {
                         (Some((view, view_path)), _) => d.open_view(&view, view_path, cx),
-                        (None, Some(view)) => d.apply_view(&view, cx),
+                        (None, Some(view)) => d.apply_remembered_view(&view, cx),
                         (None, None) => {}
                     }
                 });
@@ -666,9 +666,7 @@ impl Workspace {
         };
         let doc = doc.read(cx);
         let target = paths.auto_view(&doc.path);
-        let mut view = doc.to_view_file();
-        view.waveform = Some(doc.path.clone());
-        if let Err(e) = view.save(&target) {
+        if let Err(e) = doc.view_to_remember().save(&target) {
             log::warn!("could not remember view: {e:#}");
         }
     }

@@ -410,6 +410,9 @@ pub struct Document {
     pub default_radix: Radix,
     /// Saved view file, if the view came from or was saved to one.
     pub view_path: Option<PathBuf>,
+    /// For a view Weft remembered for the waveform: the folder whose trust
+    /// its programs need, see [`ViewFile::programs_from`].
+    programs_from: Option<PathBuf>,
     /// Value map files loaded into the view, by canonical path, in load order.
     pub maps: Vec<PathBuf>,
     /// What each map file held when last read. It is not part of undo, so
@@ -493,6 +496,7 @@ impl Document {
             markers: Vec::new(),
             default_radix,
             view_path: None,
+            programs_from: None,
             maps: Vec::new(),
             map_store: HashMap::new(),
             map_watchers: HashMap::new(),
@@ -1576,6 +1580,26 @@ impl Document {
             })
             .collect();
         v
+    }
+
+    /// The view to remember for the waveform. It notes the folder its
+    /// programs came from when that is not the waveform's, so they need
+    /// the same trust when it comes back.
+    pub fn view_to_remember(&self) -> ViewFile {
+        let mut view = self.to_view_file();
+        if self.view_path.is_some() || self.programs_from.is_some() {
+            let folder = self.view_folder();
+            view.programs_from = Some(std::path::absolute(&folder).unwrap_or(folder));
+        }
+        view.waveform = Some(self.path.clone());
+        view
+    }
+
+    /// Applies a view Weft remembered for the waveform, see
+    /// [`Self::view_to_remember`].
+    pub fn apply_remembered_view(&mut self, view: &ViewFile, cx: &mut Context<Self>) {
+        self.programs_from = view.programs_from.clone();
+        self.apply_view(view, cx);
     }
 
     /// Applies the view saved at `path`. The path is set first, as the
@@ -2689,6 +2713,9 @@ impl Document {
     /// The folder of the view's file, whose trust lets the programs it
     /// names run. A view Weft keeps itself goes with the waveform's folder.
     pub fn view_folder(&self) -> PathBuf {
+        if let (None, Some(folder)) = (&self.view_path, &self.programs_from) {
+            return folder.clone();
+        }
         let file = self.view_path.as_deref().unwrap_or(&self.path);
         match file.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
@@ -4279,6 +4306,42 @@ mod tests {
                 d.filter_state(&spec),
                 Some(FilterState::Blocked { asked: false })
             ));
+        });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui_kit::test]
+    fn a_remembered_view_keeps_needing_its_view_files_trust(cx: &mut TestAppContext) {
+        trust_here(cx);
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-remembered", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (doc, vars) = open(cx);
+        let spec = filter_spec();
+        let remembered = doc.update(cx, |d, cx| {
+            d.add_vars(&vars[1..2], None, cx);
+            let mut view = d.to_view_file();
+            view.signals[0].filter = Some(spec.clone());
+            d.open_view(&view, dir.join("x.weft"), cx);
+            d.view_to_remember()
+        });
+        // The waveform opens again on its own, with the view Weft kept.
+        let remembered = weft_core::view_file::ViewFile::from_toml(&remembered.to_toml().unwrap()).unwrap();
+        let (doc, _) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.apply_remembered_view(&remembered, cx);
+            assert!(matches!(d.filter_state(&spec), Some(FilterState::Blocked { .. })));
+            // Remembered again, it still names the view file's folder.
+            let again = d.view_to_remember();
+            assert_eq!(again.programs_from, remembered.programs_from);
+        });
+
+        // A view file the user opens cannot claim another folder.
+        let (doc, _) = open(cx);
+        doc.update(cx, |d, cx| {
+            let mut view = remembered.clone();
+            view.programs_from = Some(std::path::absolute(".").unwrap());
+            d.open_view(&view, dir.join("y.weft"), cx);
+            assert!(matches!(d.filter_state(&spec), Some(FilterState::Blocked { .. })));
         });
         std::fs::remove_dir_all(&dir).ok();
     }
