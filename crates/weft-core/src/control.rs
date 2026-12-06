@@ -295,7 +295,15 @@ pub fn match_paths(h: &Hierarchy, patterns: &[String]) -> Matched {
 pub fn path_matches(pattern: &str, path: &str) -> bool {
     let pattern = pattern.trim();
     if !is_glob(pattern) {
-        return pattern == path || strip_range(pattern) == strip_range(path);
+        let (bare_pattern, bare_path) = (strip_range(pattern), strip_range(path));
+        // A bare name matches the signal with any range, and a range of a
+        // bus any other range of it, as a bus may change width. One bit of
+        // a vector, like `x[3]`, is a signal of its own.
+        let widths = |p: &str, bare: &str| p.len() > bare.len() && p[bare.len()..].contains(':');
+        return pattern == path
+            || bare_pattern == path
+            || pattern == bare_path
+            || (bare_pattern == bare_path && widths(pattern, bare_pattern) && widths(path, bare_path));
     }
     let pat: Vec<&str> = pattern.split('.').collect();
     let segs: Vec<&str> = path.split('.').collect();
@@ -317,8 +325,14 @@ fn is_glob(pattern: &str) -> bool {
     pattern.contains(['*', '?'])
 }
 
+/// `path` without the bit range at its end, as in `data[7:0]`. A bracket
+/// in a scope, as in `gen[0].data`, is part of the scope's name.
 fn strip_range(path: &str) -> &str {
-    path.split_once('[').map_or(path, |(base, _)| base)
+    let leaf = path.rfind('.').map_or(0, |i| i + 1);
+    match path[leaf..].rfind('[') {
+        Some(i) if path.ends_with(']') => &path[..leaf + i],
+        _ => path,
+    }
 }
 
 /// Signals whose path matches a glob, depth first in hierarchy order. Walks
@@ -641,6 +655,16 @@ mod tests {
         assert!(path_matches("**", "top.clk"));
         assert!(!path_matches("top.*.valid", "top.cpu.alu.valid"));
         assert!(!path_matches("top.cpu", "top.cpu.pc[31:0]"));
+        // Brackets in scopes are part of their names.
+        assert!(path_matches("top.gen[0].state", "top.gen[0].state"));
+        assert!(!path_matches("top.gen[0].state", "top.gen[1].state"));
+        assert!(!path_matches("top.gen[0].state", "top.gen[0].other"));
+        assert!(!path_matches("top.gen", "top.gen[2].x.y"));
+        assert!(path_matches("top.gen[1].pc", "top.gen[1].pc[31:0]"));
+        assert!(path_matches("top.gen[*].pc", "top.gen[1].pc[31:0]"));
+        // One bit of a vector is a signal of its own.
+        assert!(!path_matches("top.x[3]", "top.x[2]"));
+        assert!(path_matches("top.x", "top.x[3]"));
     }
 
     #[test]
