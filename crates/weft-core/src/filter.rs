@@ -42,6 +42,9 @@ use crate::value::{self, Bits, Radix};
 const MAX_ANSWERS: usize = 200_000;
 /// Lines of the program's stderr kept for an error message.
 const STDERR_LINES: usize = 3;
+/// The longest answer a filter may give. A name is short, so a longer line
+/// means the program misbehaves, and reading on would only take memory.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
 /// How often the watchdog looks for a filter that stopped answering.
 const TICK: Duration = Duration::from_millis(100);
 /// How long a filter about to start waits for the shell's PATH, see
@@ -1068,8 +1071,13 @@ fn read_answers(stdout: ChildStdout, shared: &Shared, tail: &Mutex<VecDeque<Stri
     let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
+        match read_line_within(&mut reader, &mut line, MAX_ANSWER_BYTES) {
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                shared.fail(e.to_string());
+                return;
+            }
+            Err(_) => break,
             Ok(_) => {}
         }
         let Some(key) = lock(&shared.sent).pop_front() else {
@@ -1110,6 +1118,20 @@ fn read_answers(stdout: ChildStdout, shared: &Shared, tail: &Mutex<VecDeque<Stri
         reason.push_str(last);
     }
     shared.fail(reason);
+}
+
+/// Reads one line, newline included, like `read_until`, but fails with
+/// `InvalidData` once it is longer than `max` bytes without ending, so a
+/// program that never writes a newline cannot fill the memory.
+pub(crate) fn read_line_within(reader: &mut impl BufRead, line: &mut Vec<u8>, max: usize) -> std::io::Result<usize> {
+    let n = reader.take(max as u64 + 1).read_until(b'\n', line)?;
+    if n > max && line.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("wrote a line longer than {} KiB", max / 1024),
+        ));
+    }
+    Ok(n)
 }
 
 /// Logs what the program writes to stderr under `name`, and keeps the last lines.
@@ -1167,6 +1189,19 @@ mod tests {
 
     fn b(s: &str) -> Bits<'static> {
         Bits::from_str_msb(s)
+    }
+
+    #[test]
+    fn a_line_may_not_run_on_forever() {
+        let mut line = Vec::new();
+        let mut short = std::io::Cursor::new(b"abc\ndef".to_vec());
+        assert_eq!(read_line_within(&mut short, &mut line, 4).unwrap(), 4);
+        assert_eq!(line, b"abc\n");
+        line.clear();
+        assert_eq!(read_line_within(&mut short, &mut line, 4).unwrap(), 3);
+        let mut long = std::io::Cursor::new(b"abcdef\n".to_vec());
+        let e = read_line_within(&mut long, &mut Vec::new(), 4).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

@@ -46,7 +46,7 @@
 //! decode, with the last lines of its stderr as the reason.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +56,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 
 use super::{DecoderSpec, DerivedBuilder, DerivedSignal, Input, ParamValue, Timing, is_valid_name};
-use crate::filter::{FilterSpec, Process, lock, read_stderr, spawn};
+use crate::filter::{FilterSpec, Process, lock, read_line_within, read_stderr, spawn};
 use crate::model::{Encoding, Time};
 use crate::value::{Bits, Logic, Value};
 
@@ -71,6 +71,9 @@ const MAX_WIDTH: u32 = 1 << 16;
 /// How long the rest of stderr may take once the program ended. A process
 /// it left behind may hold stderr open for much longer.
 const STDERR_GRACE: Duration = Duration::from_millis(200);
+/// The longest line of output read from a decoder program. A wide bus in
+/// binary takes a byte per bit, which stays far below this.
+const MAX_LINE_BYTES: usize = 1 << 20;
 
 /// One output a program declared, with its changes.
 #[derive(Debug)]
@@ -273,11 +276,7 @@ fn read_outputs(stdout: ChildStdout, cancel: &AtomicBool) -> Result<Vec<ProgramO
     let mut number = 0usize;
     loop {
         raw.clear();
-        if reader
-            .read_until(b'\n', &mut raw)
-            .context("its output could not be read")?
-            == 0
-        {
+        if read_line_within(&mut reader, &mut raw, MAX_LINE_BYTES).context("its output could not be read")? == 0 {
             break;
         }
         number += 1;
@@ -534,6 +533,13 @@ mod tests {
         // Still running when Weft stops it.
         let e = run_shell("echo 'output a bits 8'; echo '1 a twelve'; cat >/dev/null; sleep 5").unwrap_err();
         assert_eq!(e.to_string(), "line 2 of its output: twelve is no value of 8 bits");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_line_without_end_stops_the_decode() {
+        let e = run_shell("cat >/dev/null; echo 'output a string'; yes | tr -d '\\n'").unwrap_err();
+        assert!(format!("{e:#}").contains("longer than"), "{e:#}");
     }
 
     #[cfg(unix)]
