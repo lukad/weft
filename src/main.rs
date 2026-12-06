@@ -40,7 +40,8 @@ fn main() {
     console::attach();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     // Commands for a running window end here. So does opening a file when
-    // a window is already running, or with flags after it.
+    // a window is already running, and a start from a terminal, which runs
+    // Weft in a process of its own.
     let file = match cli::plan(cli::Args::parse()) {
         Plan::Exit(code) => std::process::exit(code),
         Plan::App { file } => file,

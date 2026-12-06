@@ -27,8 +27,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
     about = "A fast, friendly waveform viewer",
     // So `weft -w 12 goto 1us` reads goto as the command, not as FILE.
     subcommand_precedence_over_arg = true,
-    after_help = "When Weft is already running, FILE opens in its window. Otherwise Weft starts. With flags \
-                  after FILE, the command returns once they apply and the window stays open. Without -w, \
+    after_help = "When Weft is already running, FILE opens in its window. Otherwise Weft starts in the \
+                  background, or in this terminal with --foreground. With flags after FILE, the command returns \
+                  once they apply. Without -w, \
                   commands go to the window that shows FILE, or else to the window used last."
 )]
 pub struct Args {
@@ -53,6 +54,10 @@ pub struct Args {
     /// Add a marker at TIME, named when given as TIME:NAME. Repeat it for more.
     #[arg(long, value_name = "TIME[:NAME]", requires = "file")]
     pub marker: Vec<String>,
+    /// Run Weft in this terminal and return once its window closes. From a terminal Weft
+    /// otherwise starts in the background and the command returns right away.
+    #[arg(long, conflicts_with_all = ["map", "add", "goto", "range", "marker"])]
+    pub foreground: bool,
     /// The window to control: its process id, or a file it shows.
     #[arg(short, long, global = true, env = "WEFT_WINDOW", value_name = "PID|FILE")]
     pub window: Option<String>,
@@ -204,10 +209,10 @@ fn run(args: Args) -> Result<Plan, String> {
     }
     let commands = launch_commands(&args)?;
     let Some(file) = args.file.map(|f| std::path::absolute(&f).unwrap_or(f)) else {
-        return Ok(Plan::App { file: None });
+        return start(None, commands, args.foreground);
     };
     if args.new {
-        return start(file, commands);
+        return start(Some(file), commands, args.foreground);
     }
     let mut found = running();
     // An older or newer Weft would misread the commands.
@@ -223,28 +228,43 @@ fn run(args: Args) -> Result<Plan, String> {
     });
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
     match pick(&instances, selector.as_ref(), Some(&normalize(&file))) {
-        Err(PickError::NoneRunning) if selector.is_none() => start(file, commands),
+        Err(PickError::NoneRunning) if selector.is_none() => start(Some(file), commands, args.foreground),
         Err(e) => Err(e.to_string()),
         Ok(i) => Ok(Plan::Exit(open(&mut found[i].connection, file, commands))),
     }
 }
 
-/// Starts Weft for `file`. Without commands it runs in this process like
-/// any app. With them it runs as a process of its own, so the caller gets
-/// their outcome and goes on while the window stays open.
-fn start(file: PathBuf, commands: Vec<Command>) -> Result<Plan, String> {
-    if commands.is_empty() {
-        return Ok(Plan::App { file: Some(file) });
+/// Starts Weft, with `file` when given. From a terminal it runs as a
+/// process of its own, like other editors, so the shell gets its prompt
+/// back. Commands need that as well, so the caller gets their outcome while
+/// the window stays open. Otherwise, as when the Dock or a desktop launcher
+/// starts Weft, or with `--foreground`, it runs in this process.
+fn start(file: Option<PathBuf>, commands: Vec<Command>, foreground: bool) -> Result<Plan, String> {
+    if commands.is_empty() && (foreground || !from_terminal()) {
+        return Ok(Plan::App { file });
     }
     let dir = instance_dir().ok_or("Weft has nowhere to register its window")?;
     let exe = std::env::current_exe().map_err(|e| format!("could not find the weft program: {e}"))?;
     #[cfg(windows)]
     keep_std_handles();
-    let mut child = background(&exe, &file)
+    let mut child = background(&exe, file.as_deref())
         .spawn()
         .map_err(|e| format!("could not start Weft: {e}"))?;
+    // Waiting reports a start that fails, and a second `weft FILE` right
+    // after this one finds the new window instead of starting another.
     let mut connection = wait_until_ready(&dir, &mut child)?;
-    Ok(Plan::Exit(open(&mut connection, file, commands)))
+    match file {
+        Some(file) if !commands.is_empty() => Ok(Plan::Exit(open(&mut connection, file, commands))),
+        _ => Ok(Plan::Exit(0)),
+    }
+}
+
+/// Whether a person started Weft from a shell. The Dock, Finder and
+/// desktop launchers give it no terminal. Windows needs none of this, as a
+/// GUI program started from a console does not hold it.
+fn from_terminal() -> bool {
+    use std::io::IsTerminal as _;
+    cfg!(unix) && (std::io::stdin().is_terminal() || std::io::stdout().is_terminal() || std::io::stderr().is_terminal())
 }
 
 fn open(connection: &mut Connection, file: PathBuf, commands: Vec<Command>) -> i32 {
@@ -252,17 +272,16 @@ fn open(connection: &mut Connection, file: PathBuf, commands: Vec<Command>) -> i
     send_all(connection, all)
 }
 
-/// Weft for `file` in a process of its own: nothing to write to, and out
-/// of the shell's job control so Ctrl-C there leaves it alone.
-fn background(exe: &Path, file: &Path) -> std::process::Command {
+/// Weft in a process of its own: nothing to write to, and out of the
+/// shell's job control so Ctrl-C there leaves it alone.
+fn background(exe: &Path, file: Option<&Path>) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
+    command.arg("--foreground");
     // With `--new` it opens the file itself and looks for no other window.
-    command
-        .arg("--new")
-        .arg(file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    if let Some(file) = file {
+        command.arg("--new").arg(file);
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -305,7 +324,7 @@ fn wait_until_ready(dir: &Path, child: &mut Child) -> Result<Connection, String>
         }
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!(
-                "Weft quit while starting ({status}), `weft --new FILE` runs it here and shows why"
+                "Weft quit while starting ({status}), `weft --foreground FILE` runs it here and shows why"
             ));
         }
         if started.elapsed() > START_TIMEOUT {
@@ -646,6 +665,10 @@ mod tests {
     #[test]
     fn launch_flags_need_a_file() {
         assert!(Args::try_parse_from(["weft", "--goto", "1us"]).is_err());
+        // Those flags go to a window in another process, which `--foreground` rules out.
+        assert!(Args::try_parse_from(["weft", "sim.fst", "--foreground", "--goto", "1us"]).is_err());
+        assert!(parse(&["--foreground"]).foreground);
+        assert!(parse(&["sim.fst", "--new", "--foreground"]).foreground);
         let args = parse(&[
             "sim.fst", "--add", "a", "--add", "b.*", "--range", "1us..2us", "--marker", "3us:fail", "--map", "fsm.txt",
         ]);
