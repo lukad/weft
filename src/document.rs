@@ -353,6 +353,9 @@ struct Snapshot {
     maps: Vec<PathBuf>,
     filters: Vec<FilterSpec>,
     decoders: Vec<DecoderSpec>,
+    /// The decoders that were the project's as the project file had them.
+    /// They come back as the file has them now, so they keep following it.
+    project_decoders: Vec<String>,
     /// Which load of the file the rows were resolved against.
     wave_gen: u64,
 }
@@ -3457,6 +3460,12 @@ impl Document {
             maps: self.maps.clone(),
             filters: self.filters.clone(),
             decoders: self.decoders.clone(),
+            project_decoders: self
+                .decoders
+                .iter()
+                .filter(|d| self.follows_project(d))
+                .map(|d| d.name.clone())
+                .collect(),
             wave_gen: self.wave_gen,
         }
     }
@@ -3521,6 +3530,12 @@ impl Document {
 
     fn restore(&mut self, s: Snapshot, cx: &mut Context<Self>) {
         self.decoders = s.decoders;
+        for d in &mut self.decoders {
+            let current = self.project.as_ref().and_then(|p| p.decoder(&d.name));
+            if let Some(spec) = current.filter(|_| s.project_decoders.contains(&d.name)) {
+                *d = spec.clone();
+            }
+        }
         self.rows = if s.wave_gen == self.wave_gen {
             s.rows
         } else {
@@ -5181,6 +5196,21 @@ mod tests {
             let saved = d.to_view_file();
             assert_eq!(saved.decoders, [slow]);
             assert!(saved.project_decoders.is_empty());
+        });
+
+        // Undo brings a project decoder back as the file has it now, so it
+        // keeps following the file.
+        let third = open_stream(cx);
+        third.update(cx, |d, cx| {
+            d.set_project(Some(project(vec![stream_decoder("hs", true)])), cx);
+            d.add_decoder(stream_decoder("hs", true), None, cx).unwrap();
+            d.undoable(|d| d.baseline = Some(5));
+            d.set_project(Some(project(vec![stream_decoder("hs", false)])), cx);
+            assert!(d.undo(cx));
+            assert_eq!(d.baseline, None);
+            assert_eq!(d.decoder("hs"), Some(&stream_decoder("hs", false)));
+            assert!(d.follows_project(d.decoder("hs").unwrap()));
+            assert_eq!(d.to_view_file().project_decoders, ["hs"]);
         });
     }
 
