@@ -3294,7 +3294,17 @@ impl Document {
         }
     }
 
+    /// Drops the envelopes of a decoder's outputs and stops building them, as
+    /// they come from a run that is over. A build still under way would put
+    /// the old run's trace back after the new run is in.
+    fn drop_envelopes(&mut self, decoder: &str) {
+        let stale = |(source, _): &EnvelopeKey| matches!(source, Source::Derived(o) if o.decoder == decoder);
+        self.envelopes.retain(|k, _| !stale(k));
+        self.envelope_tasks.retain(|k, _| !stale(k));
+    }
+
     fn start_decode(&mut self, spec: DecoderSpec, cx: &mut Context<Self>) {
+        self.drop_envelopes(&spec.name);
         self.next_decode += 1;
         let generation = self.next_decode;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3368,9 +3378,7 @@ impl Document {
             }
         }
         // Envelopes of these outputs were built from an earlier run.
-        let stale = |(source, _): &EnvelopeKey| matches!(source, Source::Derived(o) if o.decoder == spec.name);
-        self.envelopes.retain(|k, _| !stale(k));
-        self.envelope_tasks.retain(|k, _| !stale(k));
+        self.drop_envelopes(&spec.name);
         cx.notify();
     }
 
@@ -5461,6 +5469,35 @@ mod tests {
         });
         settle(&doc, cx);
         doc.update(cx, |d, _| assert_eq!(outline(d), ["[edges]", "  rises", "  count"]));
+    }
+
+    #[gpui_kit::test]
+    fn an_edited_decoder_builds_no_envelope_from_its_old_run(cx: &mut TestAppContext) {
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| {
+            d.add_decoder(stream_decoder("hs", false), None, cx).unwrap()
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            let id = d.rows[1].id;
+            d.edit_signals(id, |s| s.set_analog(Some(Analog::default())));
+            d.set_row_layout(600.0, 20.0);
+            d.build_envelopes(cx);
+            let derived = |d: &Document| {
+                d.envelope_tasks
+                    .keys()
+                    .filter(|(source, _)| matches!(source, Source::Derived(_)))
+                    .count()
+            };
+            assert_eq!(derived(d), 1, "a build for the old run");
+            // Edited under the same name, the old run's build goes.
+            let mut edited = stream_decoder("hs", false);
+            edited
+                .params
+                .insert("edge".into(), weft_core::derive::ParamValue::Str("falling".into()));
+            d.replace_decoder("hs", edited, cx).unwrap();
+            assert_eq!(derived(d), 0);
+        });
     }
 
     #[cfg(unix)]
