@@ -8,6 +8,9 @@
 //! whole frame, stop bits too, is a break, shown on the error row until the
 //! line rises. A frame the end of the file cuts short shows with `x` for
 //! the bits it lacks, and the error row says so.
+//!
+//! A line at z is released, and the pull that keeps an undriven line idle
+//! sets its level, so z reads as idle: high, or low on an inverted line.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -153,7 +156,13 @@ impl DecoderKind for Uart {
         }
         let parity_bits = usize::from(parity != "none");
         let total = 1 + width + parity_bits + stop_bits;
-        let level = |l: Logic| if inverted { invert(l) } else { l };
+        // Levels with idle as 1. A line at z is released, and a pull holds
+        // it at idle, as the weak levels of a pull read already.
+        let level = |l: Logic| match l {
+            Logic::Z => Logic::One,
+            l if inverted => invert(l),
+            l => l,
+        };
 
         let line = inputs["line"].data;
         let mut sampler = Sampler::new(line);
@@ -378,6 +387,27 @@ mod tests {
     fn an_inverted_line_idles_low() {
         let l = line(&["00", "1", "01111101", "0", "00"]);
         let out = run(&l, &[("idle", ParamValue::Str("low".into()))]).unwrap();
+        assert_eq!(changes(&out[0]), vec![(20, word(8, 0x41)), (120, Value::Gap)]);
+    }
+
+    #[test]
+    fn a_released_line_reads_as_idle() {
+        // 0x41 on a line that only drives low, with a pull-up for the rest.
+        // The first fall is from z.
+        for one in ['z', 'h'] {
+            let bits = ["zz", "0", "10000010", "1", "11"]
+                .concat()
+                .replace('1', &one.to_string());
+            let out = run(&levels(&bits, 10), &[]).unwrap();
+            assert_eq!(
+                changes(&out[0]),
+                vec![(20, word(8, 0x41)), (120, Value::Gap)],
+                "1 as {one}"
+            );
+        }
+        // An inverted line idles low, so z there reads as low.
+        let bits = ["zz", "1", "01111101", "0", "00"].concat().replace('0', "z");
+        let out = run(&levels(&bits, 10), &[("idle", ParamValue::Str("low".into()))]).unwrap();
         assert_eq!(changes(&out[0]), vec![(20, word(8, 0x41)), (120, Value::Gap)]);
     }
 
