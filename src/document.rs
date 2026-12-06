@@ -356,6 +356,9 @@ struct Snapshot {
     /// The decoders that were the project's as the project file had them.
     /// They come back as the file has them now, so they keep following it.
     project_decoders: Vec<String>,
+    /// Program decoders whose outputs get rows once they ran. Undone with
+    /// the rest, so undoing an edit does not bring back rows removed before.
+    outputs_pending: Vec<String>,
     /// Which load of the file the rows were resolved against.
     wave_gen: u64,
 }
@@ -3466,6 +3469,11 @@ impl Document {
                 .filter(|d| self.follows_project(d))
                 .map(|d| d.name.clone())
                 .collect(),
+            outputs_pending: {
+                let mut names: Vec<String> = self.outputs_pending.iter().cloned().collect();
+                names.sort();
+                names
+            },
             wave_gen: self.wave_gen,
         }
     }
@@ -3530,6 +3538,7 @@ impl Document {
 
     fn restore(&mut self, s: Snapshot, cx: &mut Context<Self>) {
         self.decoders = s.decoders;
+        self.outputs_pending = s.outputs_pending.into_iter().collect();
         for d in &mut self.decoders {
             let current = self.project.as_ref().and_then(|p| p.decoder(&d.name));
             if let Some(spec) = current.filter(|_| s.project_decoders.contains(&d.name)) {
@@ -5452,6 +5461,31 @@ mod tests {
         });
         settle(&doc, cx);
         doc.update(cx, |d, _| assert_eq!(outline(d), ["[edges]", "  rises", "  count"]));
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn undoing_a_program_edit_brings_back_no_removed_rows(cx: &mut TestAppContext) {
+        // Decoder programs answer from threads of their own.
+        cx.executor().allow_parking();
+        trust_here(cx);
+        let spec = edge_program();
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| d.add_decoder(spec.clone(), None, cx).unwrap());
+        settle(&doc, cx);
+        doc.update(cx, |d, cx| {
+            assert_eq!(outline(d), ["[edges]", "  rises", "  count"]);
+            let count = d.rows[2].id;
+            d.remove_row(count);
+            // Edited, and the edit undone before the program ran again.
+            let mut edited = spec.clone();
+            edited.program.as_mut().unwrap().args.push("-v".into());
+            edited.program.as_mut().unwrap().args.push("x=1".into());
+            d.replace_decoder("edges", edited, cx).unwrap();
+            assert!(d.undo(cx));
+        });
+        settle(&doc, cx);
+        doc.update(cx, |d, _| assert_eq!(outline(d), ["[edges]", "  rises"]));
     }
 
     #[gpui_kit::test]
