@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 use weft_core::analog::{Analog, Envelope};
@@ -3296,9 +3296,24 @@ impl Document {
         let path = self.path.clone();
         let key = spec.clone();
         let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { derive::run(&run_spec, &wave, Some(&path), &run_cancel) })
-                .await;
+            let result = if run_spec.is_program() {
+                // A thread of its own, as a program may take as long as it
+                // likes and would hold one of the few background threads
+                // that loads and signal fetches need.
+                let (tx, rx) = futures::channel::oneshot::channel();
+                let thread = std::thread::Builder::new()
+                    .name(format!("decoder {}", run_spec.name))
+                    .spawn(move || tx.send(derive::run(&run_spec, &wave, Some(&path), &run_cancel)));
+                match thread {
+                    Ok(_) => rx
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow!("the decoder's thread stopped"))),
+                    Err(e) => Err(anyhow!("no thread for the program: {e}")),
+                }
+            } else {
+                cx.background_spawn(async move { derive::run(&run_spec, &wave, Some(&path), &run_cancel) })
+                    .await
+            };
             this.update(cx, |d, cx| d.finish_decode(&key, generation, result, cx))
                 .ok();
         });
@@ -5242,6 +5257,59 @@ mod tests {
         assert_eq!(problems.get(), 1, "a reload does not say it again");
     }
 
+    /// Runs what is ready, and waits for decoder programs, which run on
+    /// threads of their own and finish outside the test's executor.
+    fn settle(doc: &Entity<Document>, cx: &mut TestAppContext) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let running = doc.read_with(cx, |d, _| {
+                d.decodes.values().any(|x| matches!(x.state, DecodeState::Running))
+            });
+            if !running {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "a decoder program did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A decoder program that never ends until it is stopped.
+    #[cfg(unix)]
+    fn stuck_program(name: &str) -> weft_core::DecoderSpec {
+        let mut spec = edge_program();
+        spec.name = name.into();
+        let mut program = weft_core::FilterSpec::new("/bin/sh");
+        program.args = vec!["-c".into(), "cat >/dev/null; exec sleep 60".into()];
+        spec.program = Some(program);
+        spec
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn stuck_decoder_programs_leave_background_work_alone(cx: &mut TestAppContext) {
+        // Decoder programs answer from threads of their own.
+        cx.executor().allow_parking();
+        trust_here(cx);
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| {
+            for i in 0..4 {
+                d.add_decoder(stuck_program(&format!("stuck{i}")), None, cx).unwrap();
+            }
+        });
+        // Background work, run here by the test executor, does not wait
+        // for them.
+        let start = std::time::Instant::now();
+        cx.run_until_parked();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        doc.read_with(cx, |d, _| {
+            assert!(d.decodes.values().all(|x| matches!(x.state, DecodeState::Running)));
+        });
+        // Dropped, the document stops them.
+        drop(doc);
+        cx.run_until_parked();
+    }
+
     /// A decoder program that marks each rising clock edge and counts them.
     #[cfg(unix)]
     fn edge_program() -> weft_core::DecoderSpec {
@@ -5265,6 +5333,8 @@ mod tests {
     #[cfg(unix)]
     #[gpui_kit::test]
     fn a_decoder_program_runs_once_allowed_and_brings_its_rows(cx: &mut TestAppContext) {
+        // Decoder programs answer from threads of their own.
+        cx.executor().allow_parking();
         cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
         let doc = open_stream(cx);
         let blocked = Rc::new(Cell::new(0));
@@ -5297,7 +5367,7 @@ mod tests {
         assert_eq!(blocked.get(), 1);
         let folder = doc.read_with(cx, |d, _| d.view_folder());
         trust(&doc, &folder, cx);
-        cx.run_until_parked();
+        settle(&doc, cx);
         let text = doc.update(cx, |d, _| {
             assert_eq!(outline(d), ["[edges]", "  rises", "  count"]);
             assert_eq!(d.rows[2].as_signal().unwrap().encoding, weft_core::Encoding::Bits(8));
@@ -5312,7 +5382,7 @@ mod tests {
         let view = weft_core::view_file::ViewFile::from_toml(&text).unwrap();
         let other = open_stream(cx);
         other.update(cx, |d, cx| d.apply_view(&view, cx));
-        cx.run_until_parked();
+        settle(&other, cx);
         other.update(cx, |d, _| {
             assert_eq!(outline(d), ["[edges]", "  rises", "  count"]);
             assert_eq!(derived_changes(d, 2)[..2], ["5 01", "15 02"]);
@@ -5323,6 +5393,8 @@ mod tests {
     #[cfg(unix)]
     #[gpui_kit::test]
     fn a_program_group_without_rows_runs_after_reopening_and_undo(cx: &mut TestAppContext) {
+        // Decoder programs answer from threads of their own.
+        cx.executor().allow_parking();
         trust_here(cx);
         let spec = edge_program();
         // A view saved before the program first ran: its group, no rows.
@@ -5334,7 +5406,7 @@ mod tests {
         });
         let doc = open_stream(cx);
         doc.update(cx, |d, cx| d.apply_view(&view, cx));
-        cx.run_until_parked();
+        settle(&doc, cx);
         doc.update(cx, |d, _| assert_eq!(outline(d), ["[edges]", "  rises", "  count"]));
 
         // Added, then undone before it ran and done again.
@@ -5347,7 +5419,7 @@ mod tests {
             d.build_envelopes(cx);
             assert_eq!(d.pending_decoder(&d.rows[0]), Some("edges"));
         });
-        cx.run_until_parked();
+        settle(&doc, cx);
         doc.update(cx, |d, _| assert_eq!(outline(d), ["[edges]", "  rises", "  count"]));
     }
 
@@ -5386,6 +5458,8 @@ mod tests {
     #[cfg(unix)]
     #[gpui_kit::test]
     fn a_program_that_fails_first_keeps_its_group(cx: &mut TestAppContext) {
+        // Decoder programs answer from threads of their own.
+        cx.executor().allow_parking();
         trust_here(cx);
         let mut spec = edge_program();
         let mut program = weft_core::FilterSpec::new("/bin/sh");
@@ -5393,7 +5467,7 @@ mod tests {
         spec.program = Some(program);
         let doc = open_stream(cx);
         doc.update(cx, |d, cx| d.add_decoder(spec, None, cx).unwrap());
-        cx.run_until_parked();
+        settle(&doc, cx);
         doc.update(cx, |d, _| {
             assert_eq!(outline(d), ["[edges]"]);
             // The group stands in for the rows the program never brought.
@@ -5408,11 +5482,13 @@ mod tests {
     #[cfg(unix)]
     #[gpui_kit::test]
     fn a_decoder_program_the_user_adds_waits_for_trust(cx: &mut TestAppContext) {
+        // Decoder programs answer from threads of their own.
+        cx.executor().allow_parking();
         cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
         let doc = open_stream(cx);
         let blocked = count_blocked(&doc, cx);
         doc.update(cx, |d, cx| d.add_decoder(edge_program(), None, cx).unwrap());
-        cx.run_until_parked();
+        settle(&doc, cx);
         assert_eq!(blocked.get(), 1);
         doc.update(cx, |d, _| {
             assert!(matches!(
@@ -5422,7 +5498,7 @@ mod tests {
         });
         let folder = doc.read_with(cx, |d, _| d.view_folder());
         trust(&doc, &folder, cx);
-        cx.run_until_parked();
+        settle(&doc, cx);
         doc.update(cx, |d, _| {
             assert!(matches!(d.decode_state("edges"), Some(DecodeState::Done(_))))
         });
@@ -5431,6 +5507,8 @@ mod tests {
     #[cfg(unix)]
     #[gpui_kit::test]
     fn trust_runs_programs_and_taking_it_back_stops_them(cx: &mut TestAppContext) {
+        // Decoder programs answer from threads of their own.
+        cx.executor().allow_parking();
         cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
         let spec = edge_program();
         let doc = open_stream(cx);
@@ -5441,7 +5519,7 @@ mod tests {
             ..Default::default()
         });
         doc.update(cx, |d, cx| d.apply_view(&view, cx));
-        cx.run_until_parked();
+        settle(&doc, cx);
         doc.update(cx, |d, _| {
             assert!(matches!(
                 d.decode_state("edges"),
@@ -5454,7 +5532,7 @@ mod tests {
         });
         let folder = doc.read_with(cx, |d, _| d.view_folder());
         trust(&doc, &folder, cx);
-        cx.run_until_parked();
+        settle(&doc, cx);
         doc.update(cx, |d, _| {
             assert!(matches!(d.decode_state("edges"), Some(DecodeState::Done(_))));
             assert!(!d.is_restricted());
