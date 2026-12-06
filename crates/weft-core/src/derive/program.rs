@@ -537,6 +537,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn what_a_program_leaves_running_ends_with_it() {
+        let pid_file = std::env::temp_dir().join(format!("weft-program-{}-left", std::process::id()));
+        let script = format!(
+            "cat >/dev/null; echo 'output a event'; sleep 30 >/dev/null 2>&1 & echo $! > {}",
+            pid_file.display()
+        );
+        run_shell(&script).unwrap();
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        std::fs::remove_file(&pid_file).ok();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // SAFETY: kill with signal 0 only asks whether the process is there.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(std::time::Instant::now() < deadline, "process {pid} still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_line_without_end_stops_the_decode() {
         let e = run_shell("cat >/dev/null; echo 'output a string'; yes | tr -d '\\n'").unwrap_err();
         assert!(format!("{e:#}").contains("longer than"), "{e:#}");

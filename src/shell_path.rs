@@ -67,6 +67,10 @@ fn from_shell() -> Option<OsString> {
         })
         .ok()?;
     let path = rx.recv_timeout(TIMEOUT).ok().flatten();
+    // The whole group, as what the profile started, like a slow version
+    // manager, would outlive the timeout otherwise.
+    #[cfg(unix)]
+    weft_core::filter::kill_group(child.id());
     child.kill().ok();
     child.wait().ok();
     path

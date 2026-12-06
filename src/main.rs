@@ -96,6 +96,8 @@ fn main() {
                 save_session(&workspace, cx);
                 // Unregisters, so no one sends commands to a closed window.
                 server.take();
+                // Filters and decoder programs, which may outlive Weft.
+                weft_core::filter::stop_all_programs();
                 // A load cut off by the quit cannot remove its own snapshot.
                 if let Some(paths) = &Store::global(cx).paths {
                     weft_core::source::close_snapshots(&paths.snapshots);

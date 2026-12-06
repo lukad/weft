@@ -17,7 +17,7 @@ fn main() {
     if std::env::args().any(|a| a == CHILD_FLAG) {
         return child();
     }
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 12] = [
         ("answers_arrive_in_order", answers_arrive_in_order),
         ("a_crash_is_reported_with_stderr", a_crash_is_reported_with_stderr),
         ("a_silent_filter_times_out", a_silent_filter_times_out),
@@ -41,6 +41,7 @@ fn main() {
             "filters_run_in_their_folder_and_know_the_waveform",
             filters_run_in_their_folder_and_know_the_waveform,
         ),
+        ("quitting_stops_every_filter", quitting_stops_every_filter),
     ];
     for (name, test) in tests {
         print!("test {name} ... ");
@@ -306,6 +307,25 @@ fn what_a_filter_started_stops_with_it() {
     };
     drop(filter);
     wait_gone(pid.trim(), "started by the filter");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn quitting_stops_every_filter() {
+    // On Windows the filters' jobs end with Weft by themselves.
+    if cfg!(windows) {
+        return;
+    }
+    let dir = scratch("quit");
+    let pid_file = dir.join("pid");
+    let arg = format!("--pid-file={}", pid_file.display());
+    let (filter, rx) = start_with(&spec(&[&arg]), Duration::from_secs(10));
+    filter.label(&word(1));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(FilterEvent::Answered));
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    // The filter is still held, as the document holds it when Weft quits.
+    weft_core::filter::stop_all_programs();
+    wait_gone(pid.trim(), "the filter");
+    drop(filter);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

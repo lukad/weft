@@ -830,7 +830,7 @@ impl Shared {
         let reaper = std::thread::Builder::new()
             .name(format!("filter reaper {}", self.name))
             .spawn(move || {
-                let _ = process.child.wait();
+                process.wait();
             });
         if let Err(e) = reaper {
             log::warn!("could not wait for value filter {}: {e}", self.name);
@@ -841,11 +841,7 @@ impl Shared {
     fn exit_status(&self) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
-            let status = lock(&self.process).as_mut().and_then(|p| {
-                let status = p.child.try_wait().ok().flatten();
-                p.reaped |= status.is_some();
-                status
-            });
+            let status = lock(&self.process).as_mut().and_then(|p| p.try_wait().ok().flatten());
             if status.is_some() || Instant::now() >= deadline {
                 return status;
             }
@@ -903,7 +899,10 @@ pub(crate) fn spawn(
         // A console program started from a windowed app would open a
         // console window of its own.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        // Held until it is in its job, see `Process::new`, so nothing it
+        // starts can get out of the job first.
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     }
     let mut child = command
         .spawn()
@@ -927,32 +926,92 @@ pub(crate) struct Process {
     job: Option<job::Job>,
 }
 
+/// The process groups of the programs not waited for yet, so Weft can stop
+/// them all as it quits. On Windows their jobs do that by themselves.
+#[cfg(unix)]
+static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Stops every value filter and decoder program still running, with what
+/// they started. For quitting: a filter whose stdin closes may not end, and
+/// in a process group of its own the hangup does not reach it.
+pub fn stop_all_programs() {
+    #[cfg(unix)]
+    for group in std::mem::take(&mut *lock(&GROUPS)) {
+        kill_group(group);
+    }
+}
+
+/// Kills process group `group` on Unix. Call it only while the group's first
+/// process has not been waited for, as only then the id is surely still
+/// the group's.
+#[cfg(unix)]
+pub fn kill_group(group: u32) {
+    if let Ok(group) = libc::pid_t::try_from(group) {
+        // SAFETY: kill has no memory effects. A negative id names the
+        // process group.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+}
+
 impl Process {
+    /// Takes over a program from [`spawn`]. On Windows it starts suspended
+    /// and runs from here, once it is in its job.
     pub(crate) fn new(child: Child) -> Self {
-        Self {
+        #[cfg(unix)]
+        lock(&GROUPS).push(child.id());
+        #[cfg(windows)]
+        let job = job::Job::new(&child);
+        #[cfg_attr(not(windows), expect(unused_mut))]
+        let mut process = Self {
             #[cfg(windows)]
-            job: job::Job::new(&child),
+            job,
             child,
             reaped: false,
+        };
+        #[cfg(windows)]
+        if !job::resume(process.child.id()) {
+            // Never runs, so it ends here and reads and writes fail.
+            process.kill();
         }
+        process
     }
 
     /// The program's exit status once it ended, without waiting.
     pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         let status = self.child.try_wait();
-        self.reaped |= matches!(status, Ok(Some(_)));
+        if matches!(status, Ok(Some(_))) {
+            self.reaped_now();
+        }
         status
+    }
+
+    /// Waits for the program to end.
+    pub(crate) fn wait(&mut self) {
+        if self.child.wait().is_ok() {
+            self.reaped_now();
+        }
+    }
+
+    /// Stops what the program left running in its group, right after it
+    /// was waited for, so its id had no time to go to another group.
+    fn reaped_now(&mut self) {
+        let first = !std::mem::replace(&mut self.reaped, true);
+        #[cfg(unix)]
+        if first {
+            let id = self.child.id();
+            kill_group(id);
+            lock(&GROUPS).retain(|g| *g != id);
+        }
+        #[cfg(windows)]
+        let _ = first;
     }
 
     /// Stops the program and everything it started that is still running.
     pub(crate) fn kill(&mut self) {
+        // Once waited for, the group went with it, see `reaped_now`.
         #[cfg(unix)]
-        if !self.reaped
-            && let Ok(group) = libc::pid_t::try_from(self.child.id())
-        {
-            // SAFETY: kill has no memory effects. A negative id names the
-            // process group.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+        if !self.reaped {
+            kill_group(self.child.id());
         }
         #[cfg(windows)]
         if let Some(job) = &self.job {
@@ -1011,6 +1070,40 @@ mod job {
         }
     }
 
+    /// Lets a process that was created suspended run. Returns whether a
+    /// thread of it was resumed.
+    pub fn resume(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+        // SAFETY: plain calls on handles opened here and closed once, with
+        // an entry structure whose size field is set as the calls require.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut resumed = false;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        resumed |= ResumeThread(thread) != u32::MAX;
+                        CloseHandle(thread);
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+            resumed
+        }
+    }
+
     impl Drop for Job {
         fn drop(&mut self) {
             // SAFETY: the handle is open and closed once.
@@ -1038,8 +1131,15 @@ fn watch(shared: &Shared, timeout: Duration) {
 /// Writes the values asked for, in batches.
 fn write_requests(stdin: ChildStdin, rx: Receiver<Box<str>>, shared: &Shared) {
     let mut out = BufWriter::new(stdin);
-    // Ends once the filter is dropped. Closing stdin tells the program.
-    while let Ok(first) = rx.recv() {
+    // Ends once the filter is dropped or stopped. Closing stdin tells the
+    // program. A stopped filter that undo history keeps would otherwise
+    // hold this thread for good.
+    loop {
+        let first = match rx.recv_timeout(TICK) {
+            Ok(first) => first,
+            Err(mpsc::RecvTimeoutError::Timeout) if shared.error.get().is_none() => continue,
+            Err(_) => return,
+        };
         for key in std::iter::once(first).chain(rx.try_iter()) {
             {
                 // Queued before it is written, so the reader always finds it.

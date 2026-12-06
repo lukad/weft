@@ -5259,6 +5259,7 @@ mod tests {
 
     /// Runs what is ready, and waits for decoder programs, which run on
     /// threads of their own and finish outside the test's executor.
+    #[cfg(unix)]
     fn settle(doc: &Entity<Document>, cx: &mut TestAppContext) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
