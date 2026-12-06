@@ -14,6 +14,12 @@
 //!
 //! Both lines are open drain, so a released line, which simulations often
 //! leave at z, reads as high.
+//!
+//! Simulations often move both lines at the same time. SCL moves first,
+//! then SDA, so a bit is SDA's level once SCL is high, including a change
+//! at the edge itself. SDA rising together with SCL is a 1 bit if SCL falls
+//! next, and a stop if SCL stays high until SDA moves again or the file
+//! ends.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,6 +119,8 @@ impl DecoderKind for I2c {
         let mut byte_start: Time = 0;
         // Where SCL last rose, where a stop's `P` starts.
         let mut scl_rose: Time = 0;
+        // Where SCL last fell.
+        let mut scl_fell: Time = 0;
         // The first byte of a 10-bit write address, waiting for the second:
         // its two address bits and where it started.
         let mut ten_bit: Option<(u16, Time)> = None;
@@ -132,17 +140,27 @@ impl DecoderKind for I2c {
             };
             let c_now = advance(scl, &mut ks, t).map_or(c, level);
             let d_now = advance(sda, &mut kd, t).map_or(d, level);
-            if c == Some(true) && c_now == Some(true) && d != d_now {
+            let rose = c == Some(false) && c_now == Some(true);
+            // SCL and SDA rising together are a 1 bit with no setup time or
+            // a stop with none. A bit is over when SCL falls, while after a
+            // stop SCL stays high until SDA moves again, so what comes next
+            // tells them apart. With no fall to come, the bus went idle.
+            let stop_on_rise = (rose && d == Some(false) && d_now == Some(true))
+                .then(|| next_moves(scl, ks, sda, kd))
+                .filter(|&(fall, moved)| fall.is_none_or(|f| moved.is_some_and(|m| m < f)));
+            if (c == Some(true) && c_now == Some(true) && d != d_now) || stop_on_rise.is_some() {
                 let start = d == Some(true) && d_now == Some(false);
                 let stop = d == Some(false) && d_now == Some(true);
                 if (start || stop) && in_transfer {
                     // What the start or stop cut short. The last SCL rise
-                    // is the start's or stop's own, not a data bit.
+                    // is the start's or stop's own, not a data bit, unless
+                    // it comes with this stop and read no bit.
+                    let own = usize::from(stop_on_rise.is_none());
                     if let Some((high, at)) = ten_bit.take() {
                         out.push(at, format!("{high:x}xx W cut short"));
                     }
-                    if bits.len() > 1 {
-                        out.push(byte_start, cut_short(&bits[..bits.len() - 1]));
+                    if bits.len() > own {
+                        out.push(byte_start, cut_short(&bits[..bits.len() - own]));
                     }
                 }
                 if start {
@@ -151,19 +169,29 @@ impl DecoderKind for I2c {
                     address_next = true;
                     bits.clear();
                 } else if stop {
+                    let end = match stop_on_rise {
+                        // The stop has no time of its own, so `P` shows as
+                        // long as SCL was low before it, until a line moves.
+                        Some((fall, moved)) => [fall, moved]
+                            .into_iter()
+                            .flatten()
+                            .fold(t + (t - scl_fell).max(1), Time::min),
+                        None => t,
+                    };
                     if in_transfer {
-                        out.push(scl_rose, "P".to_string());
+                        out.push(if stop_on_rise.is_some() { t } else { scl_rose }, "P".to_string());
                     }
-                    out.gap(t);
+                    out.gap(end);
                     in_transfer = false;
                     bits.clear();
                 }
-            } else if in_transfer && c == Some(false) && c_now == Some(true) {
+            } else if in_transfer && rose {
                 if bits.is_empty() {
                     byte_start = t;
                 }
-                // SDA as it was before this edge.
-                bits.push(d);
+                // SDA while SCL is high, so a change at this very edge
+                // counts, as when data has no setup time.
+                bits.push(d_now);
                 if bits.len() == 9 {
                     let byte = byte_value(&bits);
                     let ack = ack_text(bits[8]);
@@ -211,6 +239,9 @@ impl DecoderKind for I2c {
             if c != Some(true) && c_now == Some(true) {
                 scl_rose = t;
             }
+            if c == Some(true) && c_now != Some(true) {
+                scl_fell = t;
+            }
             c = c_now;
             d = d_now;
         }
@@ -226,6 +257,19 @@ fn advance(s: &dyn SignalData, k: &mut usize, t: Time) -> Option<Logic> {
         *k += 1;
     }
     last
+}
+
+/// After SCL and SDA rose together: when SCL next leaves high and when SDA
+/// next leaves high, from the changes at `ks` and `kd` on. Each call reads
+/// up to the next fall of SCL and of SDA, which the next such rise must come
+/// after, so all calls together read each change at most once.
+fn next_moves(scl: &dyn SignalData, ks: usize, sda: &dyn SignalData, kd: usize) -> (Option<Time>, Option<Time>) {
+    let leaves_high = |s: &dyn SignalData, from: usize| {
+        (from..s.change_count())
+            .find(|&k| s.value(k).as_logic().and_then(level) != Some(true))
+            .map(|k| s.time_at(k))
+    };
+    (leaves_high(scl, ks), leaves_high(sda, kd))
 }
 
 /// The level of an open drain line, where z is released and so high.
@@ -319,6 +363,11 @@ mod tests {
     /// SCL and SDA for a run of events, a bit every ten ticks with SDA
     /// moving while SCL is low.
     fn bus(events: &[Ev]) -> (Levels, Levels) {
+        bus_with_setup(events, 3)
+    }
+
+    /// As `bus`, with data bits on SDA `setup` ticks before SCL rises.
+    fn bus_with_setup(events: &[Ev], setup: Time) -> (Levels, Levels) {
         let (mut scl, mut sda) = (vec![(0, '1')], vec![(0, '1')]);
         let mut t = 10;
         let mut scl_high = true;
@@ -337,7 +386,7 @@ mod tests {
                 }
                 Ev::Byte(b, ack) => {
                     for bit in (0..8).rev().map(|i| b >> i & 1 == 1).chain([!ack]) {
-                        sda.push((t + 2, if bit { '1' } else { '0' }));
+                        sda.push((t + 5 - setup, if bit { '1' } else { '0' }));
                         scl.push((t + 5, '1'));
                         scl.push((t + 10, '0'));
                         t += 10;
@@ -345,7 +394,7 @@ mod tests {
                 }
                 Ev::Bits(list) => {
                     for &bit in *list {
-                        sda.push((t + 2, if bit { '1' } else { '0' }));
+                        sda.push((t + 5 - setup, if bit { '1' } else { '0' }));
                         scl.push((t + 5, '1'));
                         scl.push((t + 10, '0'));
                         t += 10;
@@ -478,6 +527,31 @@ mod tests {
                 (396, "P"),
                 (399, "")
             ])
+        );
+    }
+
+    #[test]
+    fn data_with_no_setup_time_reads_its_level_at_the_edge() {
+        // Each bit lands on SDA as SCL rises. The first, a 1 right after the
+        // start, rises with SCL, as a stop with no setup time would.
+        let (scl, sda) = bus_with_setup(&[Ev::Start, Ev::Byte(0xa0, true), Ev::Stop], 0);
+        assert_eq!(
+            run(&wave(&scl), &wave(&sda)),
+            frames(&[(13, "S"), (23, "50 W"), (113, "P"), (116, "")])
+        );
+    }
+
+    #[test]
+    fn a_stop_with_no_setup_time_ends_the_transfer() {
+        let (mut scl, mut sda) = bus(&[Ev::Start, Ev::Byte(0xa0, true)]);
+        // SCL fell at 108 with SDA low from the ack. Both rise at 113 and
+        // stay high until a start at 130.
+        scl.extend([(113, '1'), (135, '0')]);
+        sda.extend([(113, '1'), (130, '0')]);
+        // `P` shows as long as SCL was low before it.
+        assert_eq!(
+            run(&wave(&scl), &wave(&sda)),
+            frames(&[(13, "S"), (23, "50 W"), (113, "P"), (118, ""), (130, "S")])
         );
     }
 
