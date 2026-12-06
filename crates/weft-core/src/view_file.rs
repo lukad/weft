@@ -255,14 +255,25 @@ pub(crate) type Find<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
 /// which tells them from other arguments when the view is read. A program
 /// that the PATH finds by its name, such as `python3`, keeps only the name.
 fn relative_filter(spec: &mut FilterSpec, dir: &Path, find: Find) {
-    if let Some(p) = relativize_link(&spec.program, dir) {
+    let on_path = spec
+        .program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|name| find(name).as_deref() == Some(spec.program.as_path()))
+        .map(PathBuf::from);
+    let near = relativize_link(&spec.program, dir);
+    // One in the view's folder or below goes with the project. Further up,
+    // like `~/.local/bin`, the PATH finds it on other machines too.
+    let outside = near.as_ref().is_some_and(|p| p.starts_with(".."));
+    spec.program = match (near, on_path) {
+        (_, Some(name)) if outside => name,
         // A bare name is for the PATH, so one next to the view says `./`.
-        spec.program = if is_bare(&p) { Path::new(".").join(p) } else { p };
-    } else if let Some(name) = spec.program.file_name().and_then(|n| n.to_str())
-        && find(name).as_deref() == Some(spec.program.as_path())
-    {
-        spec.program = PathBuf::from(name);
-    }
+        // Written with `/`, which every system reads.
+        (Some(p), _) if is_bare(&p) => PathBuf::from(format!("./{}", p.display())),
+        (Some(p), _) => p,
+        (None, Some(name)) => name,
+        (None, None) => std::mem::take(&mut spec.program),
+    };
     for arg in &mut spec.args {
         *arg = map_arg_path(arg, |p| {
             let rel = relativize_link(Path::new(p), dir)?;
@@ -613,6 +624,25 @@ mod tests {
         let elsewhere = FilterSpec::new(abs("/opt/venv/bin/python3"));
         assert_eq!(command_line_found(&elsewhere, &dir, &find), elsewhere.command_line());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn programs_next_to_the_view_go_relative_and_those_on_the_path_by_name() {
+        let dir = abs("/home/a/proj");
+        let on_path = [abs("/home/a/.local/bin/tool"), abs("/home/a/proj/bin/rv")];
+        let find = |name: &str| on_path.iter().find(|p| p.file_name().unwrap() == name).cloned();
+        let saved = |program: PathBuf| {
+            let mut spec = FilterSpec::new(program);
+            relative_filter(&mut spec, &dir, &find);
+            spec.program
+        };
+        // Two folders up, but the PATH finds it, so the name goes anywhere.
+        assert_eq!(saved(abs("/home/a/.local/bin/tool")), PathBuf::from("tool"));
+        // In the project it goes with the project, on the PATH or not.
+        assert_eq!(saved(abs("/home/a/proj/bin/rv")), PathBuf::from("bin/rv"));
+        // Next to the view it says `./`, with `/` on every system.
+        assert_eq!(saved(abs("/home/a/proj/rv")).to_str(), Some("./rv"));
+        assert_eq!(saved(abs("/home/a/other/x")), PathBuf::from("../other/x"));
     }
 
     #[test]
