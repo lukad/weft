@@ -62,7 +62,7 @@ a comment. Weft reads two more settings from comment lines, so GTKWave still rea
 - Values are hex unless `# radix:` says `bin`, `oct` or `dec`, and `_` may separate digits. A value that
   is not a number in that radix can set its own with `0x`, `0b`, `0o` or `0d`. In hex, `0b` and `0d` are
   digits, so `0B` is eleven. Weft compares numbers, not text, so the names stay when the row's format
-  changes. The binary format shows the bits.
+  changes, binary included. Value Names > None in the row's menu shows the number.
 - `?color?` before a name colors the value: a palette color (green, blue, cyan, yellow, orange, pink,
   purple, gray), red, or `#rrggbb`.
 
@@ -93,7 +93,7 @@ for line in sys.stdin:
 
 - Values go out in hex unless the filter was started with another radix (`bin`, `oct` or `dec`), with
   GTKWave's digits: uppercase, and one digit for each four bits, leading zeros included. The row's own
-  format does not change what the filter reads, and as with maps the binary format shows the bits.
+  format does not change what the filter reads.
   Values with `x` or `z` bits are not sent.
 - Names show once the answers are in, and Weft keeps them, so each value is asked for once. A filter
   has to answer each line right away, so it must flush its output after each answer. Weft sets

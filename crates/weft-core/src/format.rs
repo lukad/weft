@@ -204,15 +204,15 @@ impl Format {
         Some(compact(out))
     }
 
-    /// Whether enum literal names and mapped labels replace the number. Only
-    /// plain radixes show them, since a transformed or reinterpreted value is
-    /// no longer the encoded literal.
+    /// Whether mapped labels replace the number. Only plain radixes show them,
+    /// binary included, since a transformed or reinterpreted value is no
+    /// longer the encoded literal. Value Names None shows the number.
     pub fn shows_names(&self, width: u32) -> bool {
         !self.has_transforms()
             && self.frac_bits_for(width) == 0
             && matches!(
                 self.radix,
-                Radix::Hex | Radix::Oct | Radix::Unsigned | Radix::Signed | Radix::Ascii
+                Radix::Bin | Radix::Hex | Radix::Oct | Radix::Unsigned | Radix::Signed | Radix::Ascii
             )
     }
 
@@ -255,7 +255,9 @@ pub fn format_value(value: &Value, format: &Format, ctx: &FormatContext) -> Stri
             if let Some(label) = value_label(value, format, ctx) {
                 return label.text.to_string();
             }
+            // Enum names have no off switch, so binary shows their bits.
             if let Some(map) = ctx.enum_map
+                && format.radix != Radix::Bin
                 && format.shows_names(bits.width())
                 && let Some(name) = map.lookup(&bits.to_bit_string())
             {
@@ -514,8 +516,10 @@ mod tests {
         // Values the map leaves out fall back to the enum, then the number.
         assert_eq!(show("00", &hex), "IDLE");
         assert_eq!(show("11", &hex), "3");
-        // Binary shows the bits, and unknown bits are never mapped.
-        assert_eq!(show("01", &Format::new(Radix::Bin)), "01");
+        // Binary shows mapped names but the bits of enums, and unknown bits
+        // are never mapped.
+        assert_eq!(show("01", &Format::new(Radix::Bin)), "Running");
+        assert_eq!(show("00", &Format::new(Radix::Bin)), "00");
         assert_eq!(show("0x", &hex), "x");
         let label = value_label(&Value::Bits(b("01")), &hex, &ctx).unwrap();
         assert_eq!(label.color, Some(crate::mapping::MapColor::Red));
