@@ -15,7 +15,9 @@ pub mod program;
 mod spi;
 mod uart;
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -680,28 +682,34 @@ impl SignalData for DerivedSignal {
 #[derive(Default)]
 pub struct DerivedBuilder {
     signal: DerivedSignal,
-    index: HashMap<Key, u32>,
+    /// The table entry of each value by the value's hash. Only the table
+    /// holds values, so a value costs the index a few bytes, however wide.
+    index: HashMap<u64, u32>,
+    /// Entries whose hash an earlier, different value took in `index`.
+    collided: HashMap<u64, Vec<u32>>,
 }
 
-/// What equal values have in common, to find a value already in the table.
-#[derive(PartialEq, Eq, Hash)]
-enum Key {
-    Word(u32, u128),
-    Bits(Vec<Logic>),
-    Real(u64),
-    Str(String),
-    Event,
-    Gap,
-}
-
-fn key(value: &Value) -> Key {
+/// A hash of `value` that values [`same`] calls equal share.
+fn hash(value: &Value) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
     match value {
-        Value::Bits(Bits::Word { width, value }) => Key::Word(*width, *value),
-        Value::Bits(bits) => Key::Bits(bits.iter_msb().collect()),
-        Value::Real(v) => Key::Real(v.to_bits()),
-        Value::Str(s) => Key::Str(s.to_string()),
-        Value::Event => Key::Event,
-        Value::Gap => Key::Gap,
+        Value::Bits(Bits::Word { width, value }) => (0u8, width, value).hash(&mut h),
+        Value::Bits(Bits::Packed { width, bytes }) => (1u8, width, bytes).hash(&mut h),
+        Value::Bits(Bits::Logic(bits)) => (2u8, bits).hash(&mut h),
+        Value::Real(v) => (3u8, v.to_bits()).hash(&mut h),
+        Value::Str(s) => (4u8, s).hash(&mut h),
+        Value::Event => 5u8.hash(&mut h),
+        Value::Gap => 6u8.hash(&mut h),
+    }
+    h.finish()
+}
+
+/// Whether two values can share a table entry: equal, and reals equal to
+/// the bit, so 0 and -0 keep their own.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Real(x), Value::Real(y)) => x.to_bits() == y.to_bits(),
+        _ => a == b,
     }
 }
 
@@ -721,13 +729,42 @@ impl DerivedBuilder {
                 s.values.pop();
             }
         }
-        let next = s.table.len() as u32;
-        let ix = *self.index.entry(key(&value)).or_insert(next);
-        if ix == next {
-            s.table.push(value.into_owned());
-        }
+        let ix = self.intern(hash(&value), value);
+        let s = &mut self.signal;
         s.times.push(t);
         s.values.push(ix);
+    }
+
+    /// The table entry of `value`, whose hash is `h`, added if it is new.
+    fn intern(&mut self, h: u64, value: Value) -> u32 {
+        let table = &mut self.signal.table;
+        let next = table.len() as u32;
+        match self.index.entry(h) {
+            Entry::Vacant(e) => {
+                e.insert(next);
+            }
+            Entry::Occupied(e) => {
+                let first = *e.get();
+                if same(&table[first as usize], &value) {
+                    return first;
+                }
+                let more = self.collided.entry(h).or_default();
+                if let Some(&ix) = more.iter().find(|&&ix| same(&table[ix as usize], &value)) {
+                    return ix;
+                }
+                more.push(next);
+            }
+        }
+        table.push(value.into_owned());
+        next
+    }
+
+    /// Bytes the index takes beyond the table, about.
+    #[cfg(test)]
+    fn index_bytes(&self) -> usize {
+        let entry = std::mem::size_of::<(u64, u32)>() + 1;
+        let lists: usize = self.collided.values().map(|v| v.capacity() * 4).sum();
+        self.index.capacity() * entry + self.collided.capacity() * (entry + 24) + lists
     }
 
     pub fn len(&self) -> usize {
@@ -945,6 +982,78 @@ mod tests {
         b.push(0, logic.clone());
         b.push(1, logic.clone());
         assert_eq!(b.finish().table.len(), 1);
+    }
+
+    #[test]
+    fn wide_and_unknown_values_share_a_copy_and_the_index_stays_small() {
+        let wide = |n: u32| {
+            let mut bytes = vec![0xa5; 64];
+            bytes[60..].copy_from_slice(&n.to_be_bytes());
+            Value::Bits(Bits::Packed {
+                width: 512,
+                bytes: bytes.into(),
+            })
+        };
+        let unknown = |n: u32| {
+            let mut bits = vec![Logic::Z; 512];
+            bits[0] = Logic::X;
+            bits[480..].iter_mut().enumerate().for_each(|(i, b)| {
+                *b = if n >> (31 - i) & 1 == 1 {
+                    Logic::One
+                } else {
+                    Logic::Zero
+                };
+            });
+            Value::Bits(Bits::Logic(bits.into()))
+        };
+        let real = |v: f64| Value::Real(v);
+        let mut b = DerivedBuilder::new();
+        let list = [
+            wide(1),
+            unknown(1),
+            wide(2),
+            wide(1),
+            unknown(1),
+            real(0.0),
+            real(-0.0),
+            wide(2),
+        ];
+        for (t, v) in list.iter().enumerate() {
+            b.push(t as Time, v.clone());
+        }
+        let s = b.finish();
+        assert_eq!(s.table.len(), 5, "wide 1 and 2, unknown 1, 0 and -0");
+        for (k, v) in list.iter().enumerate() {
+            assert!(same(&s.value(k), v), "{k}");
+        }
+
+        // Every 512 bit beat unique: the index takes less than the values.
+        let mut b = DerivedBuilder::new();
+        for n in 0..1000 {
+            b.push(Time::from(2 * n), wide(n));
+            b.push(Time::from(2 * n + 1), unknown(n));
+        }
+        assert!(b.index_bytes() < 2000 * 64, "{} bytes", b.index_bytes());
+        let s = b.finish();
+        assert_eq!(s.table.len(), 2000);
+        assert_eq!(s.value(1998), wide(999));
+        assert_eq!(s.value(1999), unknown(999));
+    }
+
+    #[test]
+    fn values_with_the_same_hash_keep_their_own_entries() {
+        let (a, c) = (
+            Value::Bits(Bits::from_str_msb("0x")),
+            Value::Bits(Bits::from_str_msb("x0")),
+        );
+        let mut b = DerivedBuilder::new();
+        assert_eq!(b.intern(7, a.clone()), 0);
+        assert_eq!(b.intern(7, c.clone()), 1);
+        assert_eq!(b.intern(7, Value::Gap), 2);
+        assert_eq!(b.intern(7, c.clone()), 1);
+        assert_eq!(b.intern(7, a.clone()), 0);
+        assert_eq!(b.intern(7, Value::Gap), 2);
+        assert_eq!(b.signal.table, [a, c, Value::Gap]);
     }
 
     struct Changes(Vec<(Time, Value<'static>)>);
