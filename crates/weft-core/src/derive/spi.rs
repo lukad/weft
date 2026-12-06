@@ -208,7 +208,9 @@ impl DecoderKind for Spi {
                 bail!("stopped");
             }
             let next = sclk.value(k).as_logic().and_then(Logic::as_bool);
-            let edge = k > 0 && next == Some(rising) && level != Some(rising);
+            // Only a change from the other known level is an edge. A clock
+            // that leaves x or z for the sampling level reads no bit.
+            let edge = next == Some(rising) && level == Some(!rising);
             level = next;
             if !edge {
                 continue;
@@ -366,6 +368,27 @@ mod tests {
     fn mode_one_reads_on_falling_edges() {
         let clk = clock(9);
         // Data changes on the rising edges, at 5, 15 and so on.
+        let mosi = Changes(
+            "11000011"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (5 + 10 * i as Time, crate::derive::testing::bit(c)))
+                .collect(),
+        );
+        let out = run(
+            &[("sclk", &clk), ("mosi", &mosi)],
+            &[("mode", ParamValue::Str("1".into()))],
+        );
+        assert_eq!(changes(&out[0]), vec![(10, word(8, 0xc3)), (90, Value::Gap)]);
+    }
+
+    #[test]
+    fn a_clock_leaving_x_for_its_idle_level_reads_no_bit() {
+        // Mode 1 idles low and reads on falling edges. The clock is x until
+        // 3, as before a reset, then idles low until the first rise at 5.
+        let mut clk = clock(9);
+        clk.0[0].1 = crate::derive::testing::bit('x');
+        clk.0.insert(1, (3, crate::derive::testing::bit('0')));
         let mosi = Changes(
             "11000011"
                 .chars()

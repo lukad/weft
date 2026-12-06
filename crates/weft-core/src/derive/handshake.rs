@@ -143,8 +143,10 @@ impl DecoderKind for Handshake {
                 bail!("stopped");
             }
             let next = clk.value(k).as_logic().and_then(Logic::as_bool);
-            // The first value is where the trace starts, not an edge.
-            let edge = k > 0 && next == Some(rising) && level != Some(rising);
+            // Only a change from the other known level is an edge. The first
+            // value is where the trace starts, and a clock that leaves x or z
+            // for the edge's level, as before a reset, makes no transfer.
+            let edge = next == Some(rising) && level == Some(!rising);
             level = next;
             if !edge {
                 continue;
@@ -356,6 +358,24 @@ mod tests {
         let valid = levels("1", 1);
         let out = run(&clk, &valid, None, None, "rising");
         assert_eq!(changes(&out[0]), vec![(5, Value::Event)]);
+    }
+
+    #[test]
+    fn a_clock_leaving_x_is_no_edge() {
+        // x until 3, then high: the first rising edge is the one at 15.
+        let clk = Changes(vec![
+            (0, bit('x')),
+            (3, bit('1')),
+            (10, bit('0')),
+            (15, bit('1')),
+            (20, bit('0')),
+        ]);
+        // Valid is x until the reset lets go at 5, which would show an x
+        // transfer at 3 were that an edge.
+        let valid = Changes(vec![(0, bit('x')), (5, bit('1'))]);
+        let data = Changes(vec![(0, word(7))]);
+        let out = run(&clk, &valid, None, Some(&data), "rising");
+        assert_eq!(changes(&out[0]), vec![(10, word(7)), (15, Value::Gap)]);
     }
 
     #[test]
