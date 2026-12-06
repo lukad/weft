@@ -217,6 +217,9 @@ pub enum Value<'a> {
     Real(f64),
     Str(Cow<'a, str>),
     Event,
+    /// No value: the time between two transactions of a derived signal.
+    /// Files never hold one.
+    Gap,
 }
 
 impl Value<'_> {
@@ -249,7 +252,31 @@ impl Value<'_> {
             Value::Real(v) => Value::Real(v),
             Value::Str(s) => Value::Str(Cow::Owned(s.into_owned())),
             Value::Event => Value::Event,
+            Value::Gap => Value::Gap,
         }
+    }
+
+    /// The value, borrowing what it owns.
+    pub fn borrowed(&self) -> Value<'_> {
+        match self {
+            Value::Bits(Bits::Word { width, value }) => Value::Bits(Bits::Word {
+                width: *width,
+                value: *value,
+            }),
+            Value::Bits(Bits::Packed { width, bytes }) => Value::Bits(Bits::Packed {
+                width: *width,
+                bytes: Cow::Borrowed(bytes),
+            }),
+            Value::Bits(Bits::Logic(bits)) => Value::Bits(Bits::Logic(Cow::Borrowed(bits))),
+            Value::Real(v) => Value::Real(*v),
+            Value::Str(s) => Value::Str(Cow::Borrowed(s)),
+            Value::Event => Value::Event,
+            Value::Gap => Value::Gap,
+        }
+    }
+
+    pub fn is_gap(&self) -> bool {
+        matches!(self, Value::Gap)
     }
 }
 

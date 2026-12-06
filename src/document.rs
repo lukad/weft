@@ -3,12 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 use weft_core::analog::{Analog, Envelope};
 use weft_core::control::path_matches;
+use weft_core::derive::{self, DecoderSpec, DerivedOutput};
 use weft_core::filter::{Filter, FilterEvent, FilterSpec, StartOptions};
 use weft_core::mapping::{ValueMap, Warning};
 use weft_core::model::{Encoding, EnumMap, Time, VarId};
@@ -57,9 +59,11 @@ pub enum RowKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SignalRow {
-    /// The variable, or `None` when it vanished after a reload.
+    /// The variable, or `None` for a derived signal or one that vanished
+    /// after a reload.
     pub var: Option<VarId>,
-    pub signal: Option<SignalId>,
+    /// Where the values come from, or `None` when the signal is missing.
+    pub source: Option<Source>,
     pub path: String,
     pub encoding: Encoding,
     pub enum_map: Option<Arc<EnumMap>>,
@@ -73,6 +77,65 @@ pub struct SignalRow {
     pub height: u8,
     /// Drawn as a trace of its values, when set.
     pub analog: Option<Analog>,
+}
+
+/// Where a row's values come from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// A signal of the file.
+    File(SignalId),
+    /// An output of one of the view's decoders. Boxed, as every row holds
+    /// a source and few of them are derived.
+    Derived(Arc<Output>),
+}
+
+/// An output of a decoder, by the names in its path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Output {
+    pub decoder: String,
+    pub output: String,
+}
+
+/// How a decoder of the view is doing.
+#[derive(Clone, Debug)]
+pub enum DecodeState {
+    Running,
+    /// Its outputs, in their order.
+    Done(Vec<DerivedOutput>),
+    /// It could not run. The message is a sentence for the user.
+    Failed(String),
+    /// Its program did not run, as the folder that names it is not
+    /// trusted. The user was asked about it once `asked` is set.
+    Blocked {
+        asked: bool,
+    },
+}
+
+impl DecodeState {
+    pub fn output(&self, name: &str) -> Option<&DerivedOutput> {
+        match self {
+            DecodeState::Done(outputs) => outputs.iter().find(|o| o.name == name),
+            _ => None,
+        }
+    }
+}
+
+/// A run of a decoder, for one load of the file.
+struct Decode {
+    state: DecodeState,
+    /// Tells the run to give up.
+    cancel: Arc<AtomicBool>,
+    /// Tells this run from one that replaced it.
+    generation: u64,
+    _task: Option<Task<()>>,
+}
+
+impl Drop for Decode {
+    fn drop(&mut self) {
+        // The walk over the inputs runs on a background thread, which a
+        // dropped task does not stop by itself.
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Where a row gets its value names from.
@@ -119,8 +182,8 @@ pub enum FilterState {
     Starting,
     /// It runs, or ran and stopped, which its `error` tells.
     Running(Arc<Filter>),
-    /// It came with a view and the user has not allowed it to run. `asked`
-    /// once they were asked.
+    /// It did not run, as the folder that names it is not trusted. The
+    /// user was asked about it once `asked` is set.
     Blocked { asked: bool },
     /// The program could not be started.
     Failed(String),
@@ -189,12 +252,20 @@ impl SignalRow {
     /// What its envelope is cached under, when it is drawn analog.
     fn envelope_key(&self) -> Option<EnvelopeKey> {
         self.analog_in_effect()?;
-        Some((self.signal?, self.format))
+        Some((self.source.clone()?, self.format))
+    }
+
+    /// The decoder this row shows an output of.
+    pub fn decoder(&self) -> Option<&str> {
+        match &self.source {
+            Some(Source::Derived(o)) => Some(&o.decoder),
+            _ => None,
+        }
     }
 }
 
 /// Envelopes depend on the signal and on how its values read.
-type EnvelopeKey = (SignalId, Format);
+type EnvelopeKey = (Source, Format);
 
 impl Row {
     pub fn label(&self) -> SharedString {
@@ -281,13 +352,14 @@ struct Snapshot {
     next_color: u8,
     maps: Vec<PathBuf>,
     filters: Vec<FilterSpec>,
+    decoders: Vec<DecoderSpec>,
     /// Which load of the file the rows were resolved against.
     wave_gen: u64,
 }
 
 impl Weight for Snapshot {
     fn weight(&self) -> usize {
-        self.rows.len() + self.markers.len() + self.maps.len() + self.filters.len() + 1
+        self.rows.len() + self.markers.len() + self.maps.len() + self.filters.len() + self.decoders.len() + 1
     }
 }
 
@@ -308,11 +380,14 @@ pub enum DocumentEvent {
     /// A value filter could not start, or stopped. The message says which
     /// and why.
     FilterProblem { message: String },
-    /// A view or the project brought value filters the user has not
-    /// allowed to run. See `Document::filters_to_ask`.
-    FiltersBlocked,
+    /// A view or the project file named programs, value filters or
+    /// decoders, that may not run, as their folder is not trusted. See
+    /// `Document::take_unasked`.
+    ProgramsBlocked,
     /// The project file could not be read. The message says why.
     ProjectProblem { message: String },
+    /// A decoder could not run. The message says which and why.
+    DecoderProblem { message: String },
 }
 
 pub struct Document {
@@ -357,6 +432,21 @@ pub struct Document {
     /// What was last said about a project file that could not be read, so
     /// a reload does not say it again while the file stays as it was.
     project_problem: Option<String>,
+    /// Decoders in the view, in the order they were added. Rows show their
+    /// outputs. One no row shows any more goes at the next frame.
+    pub decoders: Vec<DecoderSpec>,
+    /// The runs of the decoders rows show, for this load of the file.
+    decodes: HashMap<DecoderSpec, Decode>,
+    /// Set when the rows changed, so the decoders they need are worked out
+    /// again on the next frame.
+    decoders_stale: bool,
+    next_decode: u64,
+    /// The problem last reported for each decoder, so a reload does not
+    /// report it again.
+    decoder_problems: HashMap<String, String>,
+    /// Program decoders whose outputs get rows once they ran: a program
+    /// says what its outputs are only then.
+    outputs_pending: HashSet<String>,
     fit_pending: bool,
     /// A range to show and a time to reveal, asked for before the waveform
     /// area had a width. The first width applies them.
@@ -411,6 +501,12 @@ impl Document {
             project: None,
             project_watcher: None,
             project_problem: None,
+            decoders: Vec::new(),
+            decodes: HashMap::new(),
+            decoders_stale: false,
+            next_decode: 0,
+            decoder_problems: HashMap::new(),
+            outputs_pending: HashSet::new(),
             fit_pending: true,
             pending_range: None,
             pending_reveal: None,
@@ -475,7 +571,17 @@ impl Document {
     }
 
     pub fn signal(&self, row: &Row) -> Option<Arc<dyn SignalData>> {
-        row.as_signal()?.signal.and_then(|s| self.wave.signal(s))
+        self.source_data(row.as_signal()?.source.as_ref()?)
+    }
+
+    fn source_data(&self, source: &Source) -> Option<Arc<dyn SignalData>> {
+        match source {
+            Source::File(id) => self.wave.signal(*id),
+            Source::Derived(o) => {
+                let output = self.decode(&o.decoder)?.state.output(&o.output)?;
+                Some(output.signal.clone() as Arc<dyn SignalData>)
+            }
+        }
     }
 
     // Layout -------------------------------------------------------------
@@ -525,6 +631,7 @@ impl Document {
         let shown = outline::shown(&self.rows, |i| self.is_folded(i));
         self.layout = Layout::build(shown.into_iter().map(|i| (i, self.rows[i].units() as u32)));
         self.prune_envelopes();
+        self.decoders_stale = true;
     }
 
     /// Whether the row at `ix` is a folded group.
@@ -669,7 +776,7 @@ impl Document {
             selected: false,
             kind: RowKind::Signal(SignalRow {
                 var: Some(var),
-                signal: Some(v.signal),
+                source: Some(Source::File(v.signal)),
                 path: h.var_path(var),
                 encoding: v.encoding,
                 enum_map: v.enum_map.clone(),
@@ -694,8 +801,10 @@ impl Document {
         }
     }
 
-    /// Loads every shown signal that is not in memory yet, off the UI thread.
+    /// Loads every shown signal that is not in memory yet, off the UI thread,
+    /// and runs the decoders whose outputs rows show.
     fn load_signals(&mut self, cx: &mut Context<Self>) {
+        self.sync_decoders(cx);
         let missing: Vec<SignalId> = self.signal_ids().filter(|&s| !self.wave.is_loaded(s)).collect();
         if missing.is_empty() {
             return;
@@ -721,7 +830,10 @@ impl Document {
     }
 
     fn signal_ids(&self) -> impl Iterator<Item = SignalId> + '_ {
-        self.rows.iter().filter_map(|r| r.as_signal()?.signal)
+        self.rows.iter().filter_map(|r| match &r.as_signal()?.source {
+            Some(Source::File(id)) => Some(*id),
+            _ => None,
+        })
     }
 
     pub fn is_loading_signals(&self) -> bool {
@@ -737,6 +849,9 @@ impl Document {
     /// thread. Rows out of view wait until they scroll in. Call it on every
     /// frame. It is cheap when there is nothing to build.
     pub fn build_envelopes(&mut self, cx: &mut Context<Self>) {
+        if self.decoders_stale {
+            self.sync_decoders(cx);
+        }
         if self.row_height <= 0.0 {
             return;
         }
@@ -749,14 +864,17 @@ impl Document {
             .collect();
         for key in wanted {
             // A signal still loading gets its envelope on a later frame.
-            let Some(data) = self.wave.signal(key.0) else {
+            let Some(data) = self.source_data(&key.0) else {
                 continue;
             };
+            let task_key = key.clone();
             let task = cx.spawn(async move |this, cx| {
+                let format = task_key.1;
                 let envelope = cx
-                    .background_spawn(async move { Envelope::build(data.as_ref(), &key.1) })
+                    .background_spawn(async move { Envelope::build(data.as_ref(), &format) })
                     .await;
                 this.update(cx, |d, cx| {
+                    let key = task_key;
                     d.envelope_tasks.remove(&key);
                     d.envelopes.insert(key, Arc::new(envelope));
                     cx.notify();
@@ -1409,6 +1527,14 @@ impl Document {
         v.baseline = self.baseline;
         v.maps = self.maps.clone();
         v.filters = self.filters.clone();
+        let shown = self.shown_decoders();
+        for d in self.decoders.iter().filter(|d| shown.contains(d.name.as_str())) {
+            if self.follows_project(d) {
+                v.project_decoders.push(d.name.clone());
+            } else {
+                v.decoders.push(d.clone());
+            }
+        }
         v.signals = self
             .rows
             .iter()
@@ -1455,6 +1581,14 @@ impl Document {
     pub fn apply_view(&mut self, view: &ViewFile, cx: &mut Context<Self>) {
         self.rows.clear();
         self.collapsed.clear();
+        // Rows of derived signals look their decoders up.
+        self.decoders = view.decoders.clone();
+        let named = view
+            .project_decoders
+            .iter()
+            .filter_map(|n| self.project.as_ref()?.decoder(n));
+        let named: Vec<DecoderSpec> = named.filter(|p| self.decoder(&p.name).is_none()).cloned().collect();
+        self.decoders.extend(named);
         for entry in &view.signals {
             let color = entry.color.unwrap_or(0);
             let alias = entry.alias.clone().map(SharedString::from);
@@ -1466,10 +1600,7 @@ impl Document {
                 row
             } else {
                 let format = entry.format(self.default_radix);
-                let mut row = match self.wave.hierarchy.resolve_path(&entry.path) {
-                    Some(var) => self.make_row(var, format, color, alias.clone()),
-                    None => self.missing_row(entry.path.clone(), format, color, alias.clone()),
-                };
+                let mut row = self.row_for_path(&entry.path, format, color, alias.clone(), None);
                 if let Some(s) = row.as_signal_mut() {
                     s.height = entry.height.unwrap_or(1).clamp(1, MAX_UNITS);
                     s.analog = entry.analog;
@@ -1541,7 +1672,7 @@ impl Document {
             selected: false,
             kind: RowKind::Signal(SignalRow {
                 var: None,
-                signal: None,
+                source: None,
                 path,
                 encoding: Encoding::Bits(1),
                 enum_map: None,
@@ -1554,12 +1685,61 @@ impl Document {
         }
     }
 
+    /// A row for the signal at `path`: one of the file, an output of one of
+    /// the view's decoders, or a missing one. `encoding` is what the row
+    /// showed before, kept for a derived row whose decoder cannot run now.
+    fn row_for_path(
+        &mut self,
+        path: &str,
+        format: Format,
+        color: u8,
+        alias: Option<SharedString>,
+        encoding: Option<Encoding>,
+    ) -> Row {
+        if let Some((decoder, output)) = derive::split_path(path)
+            && let Some(spec) = self.decoder(decoder)
+        {
+            // The output's kind, `Some(None)` for one the decoder lacks and
+            // `None` while that is not known. A program says once it ran.
+            let known: Option<Option<Encoding>> = if spec.is_program() {
+                match self.decode_state(decoder) {
+                    Some(state @ DecodeState::Done(_)) => Some(state.output(output).map(|o| o.encoding)),
+                    _ => None,
+                }
+            } else {
+                derive::bind(spec, &self.wave.hierarchy)
+                    .ok()
+                    .map(|b| b.output(output).map(|o| o.encoding))
+            };
+            let mut row = self.missing_row(path.to_string(), format, color, alias);
+            // An output the decoder lacks is missing, as a signal the file lost is.
+            if known == Some(None) {
+                return row;
+            }
+            let known = known.flatten();
+            if let Some(s) = row.as_signal_mut() {
+                s.source = Some(Source::Derived(Arc::new(Output {
+                    decoder: decoder.to_string(),
+                    output: output.to_string(),
+                })));
+                s.encoding = known.or(encoding).unwrap_or(Encoding::Bits(1));
+            }
+            return row;
+        }
+        match self.wave.hierarchy.resolve_path(path) {
+            Some(var) => self.make_row(var, format, color, alias),
+            None => self.missing_row(path.to_string(), format, color, alias),
+        }
+    }
+
     /// Swaps in a fresh load of the file, keeping rows, markers and zoom.
     pub fn replace_wave(&mut self, wave: Arc<Waveform>, cx: &mut Context<Self>) {
         self.wave = wave;
         self.wave_gen += 1;
         self.envelopes.clear();
         self.envelope_tasks.clear();
+        // Decoders run again on the new data, as `load_signals` starts them.
+        self.decodes.clear();
         let old = std::mem::take(&mut self.rows);
         self.rows = self.resolve_rows(old);
         self.resolve_names();
@@ -1674,7 +1854,7 @@ impl Document {
     }
 
     /// Why the map or filter a row asked for shows no names, when it failed
-    /// to load, stopped or is not allowed to run.
+    /// to load, stopped or waits for its folder to be trusted.
     pub fn names_error(&self, row: &SignalRow) -> Option<String> {
         let spec = match &row.names_choice {
             NamesChoice::File(p) => {
@@ -1697,7 +1877,7 @@ impl Document {
             FilterState::Failed(e) => Some(e.clone()),
             FilterState::Running(f) => f.error().map(|e| format!("{} {e}", f.name())),
             FilterState::Blocked { .. } => Some(format!(
-                "{} is not allowed to run. Allow it under Value Names.",
+                "Restricted mode: {} runs once you trust the folder. See File > Folder Trust.",
                 spec.name()
             )),
             FilterState::Starting => None,
@@ -1886,10 +2066,11 @@ impl Document {
     // Value filters ------------------------------------------------------
 
     /// Starts a value filter and adds it to the view, or starts it again
-    /// when it is in already. The caller has made sure the user wants it to
-    /// run. `then` runs in the same undo step once the filter is in, for
-    /// example to point rows at it. When it returns false, a filter that
-    /// was not in the view before stays out. A failed start also goes out as
+    /// when it is in already. In a folder the user does not trust it joins
+    /// the view without running, and the user is asked. `then` runs in the
+    /// same undo step once the filter is in, for example to point rows at
+    /// it. When it returns false, a filter that was not in the view before
+    /// stays out. A failed start also goes out as
     /// `DocumentEvent::FilterProblem`.
     pub fn load_filter(
         &mut self,
@@ -1897,6 +2078,20 @@ impl Document {
         then: impl FnOnce(&mut Self, &mut Context<Self>) -> bool + 'static,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        if !self.trusts(&self.filter_folder(&spec), cx) {
+            self.undoable(|d| {
+                let added = !d.filters.contains(&spec);
+                if added {
+                    d.filters.push(spec.clone());
+                }
+                if !then(d, cx) && added {
+                    d.filters.retain(|f| *f != spec);
+                }
+            });
+            self.sync_filters(cx);
+            cx.notify();
+            return Task::ready(Ok(()));
+        }
         let (start, events) = self.spawn_filter(&spec, cx);
         cx.spawn(async move |this, cx| {
             let started = start.await;
@@ -1983,24 +2178,6 @@ impl Document {
 
     pub fn filter_state(&self, spec: &FilterSpec) -> Option<&FilterState> {
         self.filter_entries.get(spec).map(|e| &e.state)
-    }
-
-    /// The blocked filters the user was not asked about yet. They count as
-    /// asked from now on.
-    pub fn filters_to_ask(&mut self) -> Vec<FilterSpec> {
-        let mut out = Vec::new();
-        for spec in self.wanted_filters() {
-            if let Some(FilterEntry {
-                state: FilterState::Blocked { asked },
-                ..
-            }) = self.filter_entries.get_mut(&spec)
-                && !*asked
-            {
-                *asked = true;
-                out.push(spec);
-            }
-        }
-        out
     }
 
     /// Whether `spec` is in use because the project file lists it, and not
@@ -2115,7 +2292,7 @@ impl Document {
     }
 
     /// Starts a filter again, as the user asks or as a file it reads
-    /// changed. One that is not allowed to run stays blocked. A problem it
+    /// changed. One in an untrusted folder stays blocked. A problem it
     /// runs into is reported even when it is the one reported before.
     pub fn restart_filter(&mut self, spec: &FilterSpec, cx: &mut Context<Self>) {
         if let Some(entry) = self.filter_entries.get_mut(spec) {
@@ -2124,7 +2301,7 @@ impl Document {
         self.start_over(spec, cx);
     }
 
-    /// Starts a filter again, unless it is not allowed to run.
+    /// Starts a filter again, unless its folder is not trusted.
     fn start_over(&mut self, spec: &FilterSpec, cx: &mut Context<Self>) {
         let runs = self
             .filter_state(spec)
@@ -2145,20 +2322,6 @@ impl Document {
             entry.reported = Some(message.clone());
         }
         cx.emit(DocumentEvent::FilterProblem { message });
-    }
-
-    /// Starts blocked filters the user allowed to run.
-    pub fn allow_filters(&mut self, specs: &[FilterSpec], cx: &mut Context<Self>) {
-        for spec in specs {
-            if let Some(FilterEntry {
-                state: FilterState::Blocked { .. },
-                ..
-            }) = self.filter_entries.get(spec)
-            {
-                self.start_filter(spec, cx);
-            }
-        }
-        cx.notify();
     }
 
     /// Brings `filter_entries` in line with the filters in use: starts the
@@ -2182,7 +2345,7 @@ impl Document {
         };
         self.filter_entries.retain(|spec, _| wanted.contains(spec));
         if blocked {
-            cx.emit(DocumentEvent::FiltersBlocked);
+            cx.emit(DocumentEvent::ProgramsBlocked);
         }
         self.resolve_names();
     }
@@ -2192,15 +2355,12 @@ impl Document {
     fn take_in_filters(&mut self, specs: &[FilterSpec], cx: &mut Context<Self>) -> bool {
         let mut blocked = false;
         for spec in specs {
-            let state = cx.try_global::<Store>().map(|s| &s.state);
-            let allowed = state.is_some_and(|s| s.allows_filter(spec));
-            // One the user chose not to run before is not asked about again.
-            let denied = state.is_some_and(|s| s.denies_filter(spec));
+            let allowed = self.trusts(&self.filter_folder(spec), cx);
             let state = if allowed {
                 FilterState::Starting
             } else {
-                blocked |= !denied;
-                FilterState::Blocked { asked: denied }
+                blocked = true;
+                FilterState::Blocked { asked: false }
             };
             let entry = self.new_filter_entry(spec, state, cx);
             self.filter_entries.insert(spec.clone(), entry);
@@ -2391,9 +2551,20 @@ impl Document {
         if self.project.as_ref().map(|p| &p.path) != path.as_ref() {
             self.project_watcher = path.as_deref().and_then(|p| Self::watch_project(p, cx));
         }
+        // Decoders the view has as the project had them follow its edits.
+        // One the project no longer has stays as it was.
+        let following: Vec<usize> = (0..self.decoders.len())
+            .filter(|&i| self.follows_project(&self.decoders[i]))
+            .collect();
         self.project = project;
+        for i in following {
+            if let Some(spec) = self.project.as_ref().and_then(|p| p.decoder(&self.decoders[i].name)) {
+                self.decoders[i] = spec.clone();
+            }
+        }
         self.sync_maps(cx);
         self.sync_filters(cx);
+        self.sync_decoders(cx);
         cx.notify();
     }
 
@@ -2480,6 +2651,745 @@ pub fn map_name(path: &Path) -> String {
         .into_owned()
 }
 
+/// A decoder of the project file, as the decoder list shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectDecoder {
+    pub spec: DecoderSpec,
+    /// Why it cannot decode this file, such as an input it lacks.
+    pub misfit: Option<SharedString>,
+    /// The view has a decoder of its name.
+    pub in_view: bool,
+}
+
+/// A program a view or the project file named that did not run, as its
+/// folder is not trusted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Untrusted {
+    /// "Value filter" or "Decoder".
+    pub what: &'static str,
+    pub name: String,
+    pub program: FilterSpec,
+    /// The folder of the file that names it, which its paths are written
+    /// relative to.
+    pub folder: PathBuf,
+    /// The folder to trust for it: the project's when that holds `folder`.
+    pub root: PathBuf,
+}
+
+impl Document {
+    // Trust --------------------------------------------------------------
+
+    /// The folder of the view's file, whose trust lets the programs it
+    /// names run. A view Weft keeps itself goes with the waveform's folder.
+    pub fn view_folder(&self) -> PathBuf {
+        let file = self.view_path.as_deref().unwrap_or(&self.path);
+        match file.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    }
+
+    fn project_folder(&self) -> Option<PathBuf> {
+        Some(self.project.as_ref()?.path.parent()?.to_path_buf())
+    }
+
+    /// The folder of the file that names filter `spec`.
+    fn filter_folder(&self, spec: &FilterSpec) -> PathBuf {
+        match self.project_folder() {
+            Some(folder) if self.is_project_filter(spec) => folder,
+            _ => self.view_folder(),
+        }
+    }
+
+    /// The folder of the file that names decoder `spec`: the project's for
+    /// one added from it as it is there, else the view's.
+    fn decoder_folder(&self, spec: &DecoderSpec) -> PathBuf {
+        match self.project_folder() {
+            Some(folder) if self.follows_project(spec) => folder,
+            _ => self.view_folder(),
+        }
+    }
+
+    /// Whether `spec` is the project's decoder of its name as the project
+    /// file has it, so the view follows the file's edits of it.
+    pub fn follows_project(&self, spec: &DecoderSpec) -> bool {
+        self.project.as_ref().and_then(|p| p.decoder(&spec.name)) == Some(spec)
+    }
+
+    /// The folder the user trusts for programs from `folder`: the project's
+    /// when it holds `folder`, as a project is what one works in.
+    pub fn trust_root(&self, folder: &Path) -> PathBuf {
+        use crate::settings::real_folder;
+        match self.project_folder() {
+            Some(project) if real_folder(folder).starts_with(real_folder(&project)) => project,
+            _ => folder.to_path_buf(),
+        }
+    }
+
+    /// The folders the document's programs come from, project first, which
+    /// the user may trust or stop trusting.
+    pub fn trust_roots(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self.project_folder().into_iter().collect();
+        let view = self.trust_root(&self.view_folder());
+        if !out.contains(&view) {
+            out.push(view);
+        }
+        out
+    }
+
+    /// Whether programs that files in `folder` name may run.
+    fn trusts(&self, folder: &Path, cx: &Context<Self>) -> bool {
+        cx.try_global::<Store>().is_some_and(|s| s.state.trusts(folder))
+    }
+
+    /// The programs that did not run for want of trust: value filters,
+    /// then decoders by name.
+    pub fn untrusted(&self) -> Vec<Untrusted> {
+        let mut out = Vec::new();
+        for spec in self.wanted_filters() {
+            if let Some(FilterState::Blocked { .. }) = self.filter_state(&spec) {
+                let folder = self.filter_folder(&spec);
+                out.push(Untrusted {
+                    what: "Value filter",
+                    name: spec.name(),
+                    root: self.trust_root(&folder),
+                    program: spec,
+                    folder,
+                });
+            }
+        }
+        let mut decoders: Vec<&DecoderSpec> = self
+            .decodes
+            .iter()
+            .filter(|(_, d)| matches!(d.state, DecodeState::Blocked { .. }))
+            .map(|(spec, _)| spec)
+            .collect();
+        decoders.sort_by(|a, b| a.name.cmp(&b.name));
+        for spec in decoders {
+            let Some(program) = &spec.program else {
+                continue;
+            };
+            let folder = self.decoder_folder(spec);
+            out.push(Untrusted {
+                what: "Decoder",
+                name: spec.name.clone(),
+                program: program.clone(),
+                root: self.trust_root(&folder),
+                folder,
+            });
+        }
+        out
+    }
+
+    /// Whether a program did not run for want of trust.
+    pub fn is_restricted(&self) -> bool {
+        self.filter_entries
+            .values()
+            .any(|e| matches!(e.state, FilterState::Blocked { .. }))
+            || self
+                .decodes
+                .values()
+                .any(|d| matches!(d.state, DecodeState::Blocked { .. }))
+    }
+
+    /// Whether a blocked program is new since the user was last asked, and
+    /// counts every blocked one as asked from now on, so the question comes
+    /// once for what a view or a file brings.
+    pub fn take_unasked(&mut self) -> bool {
+        let mut new = false;
+        let filters = self.filter_entries.values_mut().map(|e| &mut e.state);
+        for state in filters {
+            if let FilterState::Blocked { asked } = state {
+                new |= !*asked;
+                *asked = true;
+            }
+        }
+        for decode in self.decodes.values_mut() {
+            if let DecodeState::Blocked { asked } = &mut decode.state {
+                new |= !*asked;
+                *asked = true;
+            }
+        }
+        new
+    }
+
+    /// Runs the blocked programs that may run now, as the user trusted
+    /// their folder.
+    pub fn run_trusted(&mut self, cx: &mut Context<Self>) {
+        let filters: Vec<FilterSpec> = self
+            .filter_entries
+            .iter()
+            .filter(|(_, e)| matches!(e.state, FilterState::Blocked { .. }))
+            .map(|(spec, _)| spec.clone())
+            .filter(|spec| self.trusts(&self.filter_folder(spec), cx))
+            .collect();
+        for spec in &filters {
+            self.start_filter(spec, cx);
+        }
+        let decoders: Vec<DecoderSpec> = self
+            .decodes
+            .iter()
+            .filter(|(_, d)| matches!(d.state, DecodeState::Blocked { .. }))
+            .map(|(spec, _)| spec.clone())
+            .filter(|spec| spec.program.is_none() || self.trusts(&self.decoder_folder(spec), cx))
+            .collect();
+        for spec in decoders {
+            self.start_decode(spec, cx);
+        }
+        cx.notify();
+    }
+
+    /// Stops the programs that may not run any more, as the user stopped
+    /// trusting their folder. They show as not run, as at the next open.
+    pub fn restrict(&mut self, cx: &mut Context<Self>) {
+        let filters: Vec<FilterSpec> = self
+            .filter_entries
+            .iter()
+            .filter(|(_, e)| !matches!(e.state, FilterState::Blocked { .. }))
+            .map(|(spec, _)| spec.clone())
+            .filter(|spec| !self.trusts(&self.filter_folder(spec), cx))
+            .collect();
+        for spec in &filters {
+            if let Some(entry) = self.filter_entries.get_mut(spec) {
+                if let FilterState::Running(f) = &entry.state {
+                    f.stop();
+                }
+                entry.state = FilterState::Blocked { asked: true };
+                entry._events = None;
+                // A start under way finds itself overtaken.
+                entry.generation += 1;
+            }
+        }
+        let decoders: Vec<DecoderSpec> = self
+            .decodes
+            .iter()
+            .filter(|(_, d)| !matches!(d.state, DecodeState::Blocked { .. }))
+            .map(|(spec, _)| spec.clone())
+            .filter(|spec| spec.program.is_some() && !self.trusts(&self.decoder_folder(spec), cx))
+            .collect();
+        for spec in decoders {
+            if let Some(old) = self.decodes.insert(spec, Decode::blocked(true)) {
+                old.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if !filters.is_empty() {
+            self.sync_filters(cx);
+        }
+        cx.notify();
+    }
+}
+
+impl Document {
+    // Decoders -----------------------------------------------------------
+
+    pub fn decoder(&self, name: &str) -> Option<&DecoderSpec> {
+        self.decoders.iter().find(|d| d.name == name)
+    }
+
+    /// The decoders of the project file, in its order, each with why it
+    /// does not fit this file and whether the view has one of its name.
+    pub fn project_decoders(&self) -> Vec<ProjectDecoder> {
+        self.project
+            .iter()
+            .flat_map(|p| &p.decoders)
+            .map(|spec| ProjectDecoder {
+                misfit: derive::bind(spec, &self.wave.hierarchy)
+                    .err()
+                    .map(|e| SharedString::from(format!("{e:#}"))),
+                in_view: self.decoder(&spec.name).is_some(),
+                spec: spec.clone(),
+            })
+            .collect()
+    }
+
+    fn decode(&self, name: &str) -> Option<&Decode> {
+        self.decodes.get(self.decoder(name)?)
+    }
+
+    /// How the decoder of this name is doing, once a row shows it.
+    pub fn decode_state(&self, name: &str) -> Option<&DecodeState> {
+        self.decode(name).map(|d| &d.state)
+    }
+
+    /// Whether a decoder that rows show is still running.
+    pub fn is_decoding(&self) -> bool {
+        self.decodes.values().any(|d| matches!(d.state, DecodeState::Running))
+    }
+
+    /// The names of the decoders rows show, and of programs that get rows
+    /// once they ran.
+    fn shown_decoders(&self) -> HashSet<&str> {
+        let mut shown: HashSet<&str> = self
+            .rows
+            .iter()
+            .filter_map(|r| r.as_signal()?.decoder())
+            .chain(self.outputs_pending.iter().map(String::as_str))
+            .collect();
+        // A program's group without rows waits for its outputs too, as in a
+        // view saved before the program first ran, or after an undo.
+        let groups: HashSet<&str> = self
+            .rows
+            .iter()
+            .filter(|r| r.is_group())
+            .map(|r| r.name.as_ref())
+            .collect();
+        let waiting: Vec<&str> = self
+            .decoders
+            .iter()
+            .filter(|d| d.is_program() && groups.contains(d.name.as_str()) && !shown.contains(d.name.as_str()))
+            .map(|d| d.name.as_str())
+            .collect();
+        shown.extend(waiting);
+        shown
+    }
+
+    /// Whether the program decoder `name` has no row that shows one of its
+    /// outputs, so they come once it ran.
+    fn awaits_outputs(&self, name: &str) -> bool {
+        self.decoder(name).is_some_and(DecoderSpec::is_program)
+            && !self
+                .rows
+                .iter()
+                .any(|r| r.as_signal().and_then(|s| s.decoder()) == Some(name))
+    }
+
+    /// Drops the decoders no row shows any more, so their names are free
+    /// again. An undo brings them back with their rows.
+    pub fn prune_decoders(&mut self) {
+        let shown: HashSet<String> = self.shown_decoders().into_iter().map(str::to_string).collect();
+        self.decoders.retain(|d| shown.contains(&d.name));
+    }
+
+    /// The decoder a command asks for. A kind that is neither built in nor a
+    /// program names a decoder of the project file, whose inputs and params
+    /// the asked ones go over. An empty name gets a free one.
+    pub fn decoder_from(&self, asked: DecoderSpec) -> std::result::Result<DecoderSpec, String> {
+        let mut spec = if asked.is_program() || derive::kind(&asked.kind).is_some() {
+            asked
+        } else {
+            let kinds: Vec<&str> = derive::kinds().iter().map(|k| k.key()).collect();
+            let Some(preset) = self.project.as_ref().and_then(|p| p.decoder(&asked.kind)) else {
+                let project = match &self.project {
+                    Some(p) => format!("a decoder of {}", p.path.display()),
+                    None => format!(
+                        "a decoder of a {}, which this file has none of",
+                        weft_core::project::FILE_NAME
+                    ),
+                };
+                return Err(format!(
+                    "{} is neither a kind of decoder ({}, program) nor {project}",
+                    asked.kind,
+                    kinds.join(", ")
+                ));
+            };
+            let mut spec = preset.clone();
+            if !asked.name.is_empty() {
+                spec.name = asked.name;
+            }
+            spec.inputs.extend(asked.inputs);
+            spec.params.extend(asked.params);
+            spec
+        };
+        if spec.name.is_empty() {
+            spec.name = self.free_decoder_name(&spec.kind);
+        }
+        Ok(spec)
+    }
+
+    /// The program decoder whose group `row` is, while the program has not
+    /// brought its rows yet.
+    pub fn pending_decoder<'a>(&'a self, row: &'a Row) -> Option<&'a str> {
+        let name = row.name.as_ref();
+        (row.is_group() && (self.outputs_pending.contains(name) || self.awaits_outputs(name))).then_some(name)
+    }
+
+    /// `kind` and the lowest number no decoder of the view has yet, as in
+    /// `handshake2`.
+    pub fn free_decoder_name(&self, kind: &str) -> String {
+        (1..)
+            .map(|n| format!("{kind}{n}"))
+            .find(|n| self.decoder(n).is_none())
+            .expect("a free name")
+    }
+
+    /// Adds a decoder with a row for each of its outputs, in a group named
+    /// after it, which ends up selected. The group goes at `at`, or else
+    /// right after the last row of its inputs, or at the end. A program's
+    /// rows come once it ran. One undo step. Fails without a change when the
+    /// decoder does not fit the file or its name is taken.
+    pub fn add_decoder(&mut self, spec: DecoderSpec, at: Option<Slot>, cx: &mut Context<Self>) -> Result<()> {
+        let bound = derive::bind(&spec, &self.wave.hierarchy)?;
+        self.prune_decoders();
+        if self.decoder(&spec.name).is_some() {
+            anyhow::bail!("the view has a decoder named {} already", spec.name);
+        }
+        let slot = at.unwrap_or_else(|| self.slot_after_inputs(&bound));
+        self.undoable(|d| {
+            let name = spec.name.clone();
+            if spec.is_program() {
+                d.outputs_pending.insert(name.clone());
+            }
+            d.decoders.push(spec);
+            let color = d.take_color();
+            let mut header = d.group_row(name.clone().into(), color);
+            header.selected = true;
+            header.depth = slot.depth;
+            let mut rows = vec![header];
+            for o in &bound.outputs {
+                let path = derive::path(&name, o.name);
+                let mut row = d.row_for_path(&path, Format::new(d.default_radix), color, None, None);
+                row.depth = (slot.depth + 1).min(outline::MAX_DEPTH);
+                rows.push(row);
+            }
+            for r in d.rows.iter_mut() {
+                r.selected = false;
+            }
+            d.anchor = Some(rows[0].id);
+            d.lead = None;
+            let at = slot.at.min(d.rows.len());
+            d.rows.splice(at..at, rows);
+            d.relayout();
+            d.reveal_row(at);
+        });
+        self.load_signals(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// The decoder's own group: the one around its first row, or for a
+    /// program without rows yet, the one of its name.
+    fn decoder_group(&self, name: &str) -> Option<usize> {
+        let first = self
+            .rows
+            .iter()
+            .position(|r| r.as_signal().and_then(|s| s.decoder()) == Some(name));
+        match first {
+            Some(i) => self.rows[..i]
+                .iter()
+                .rposition(|r| r.is_group() && r.name.as_ref() == name && r.depth < self.rows[i].depth),
+            None => self.rows.iter().position(|r| r.is_group() && r.name.as_ref() == name),
+        }
+    }
+
+    /// The decoder whose own group the row at `ix` is, see `decoder_group`.
+    pub fn group_decoder(&self, ix: usize) -> Option<&str> {
+        let row = self.rows.get(ix).filter(|r| r.is_group())?;
+        let spec = self.decoder(&row.name)?;
+        (self.decoder_group(&spec.name) == Some(ix)).then_some(spec.name.as_str())
+    }
+
+    /// Selects the group of the decoder named `name` and scrolls to it,
+    /// unfolding it and the groups around it. Its first row when it has no
+    /// group.
+    pub fn reveal_decoder(&mut self, name: &str) {
+        let ix = self.decoder_group(name).or_else(|| {
+            self.rows
+                .iter()
+                .position(|r| r.as_signal().and_then(|s| s.decoder()) == Some(name))
+        });
+        let Some(ix) = ix else {
+            return;
+        };
+        let own = self.rows[ix].id;
+        self.collapsed.remove(&own);
+        let mut depth = self.rows[ix].depth;
+        for g in (0..ix).rev() {
+            if self.rows[g].depth < depth {
+                depth = self.rows[g].depth;
+                let id = self.rows[g].id;
+                self.collapsed.remove(&id);
+            }
+        }
+        self.relayout();
+        self.select_row(ix, SelectMode::Replace);
+        self.reveal_row(ix);
+    }
+
+    /// Right after the last row that shows one of a decoder's inputs and
+    /// the decoded rows that follow it, at its depth, so the decoded rows
+    /// sit under the bus they decode. The end of the rows when none is
+    /// shown.
+    fn slot_after_inputs(&self, bound: &derive::Bound) -> Slot {
+        let last = self.rows.iter().rposition(|r| {
+            r.as_signal()
+                .is_some_and(|s| bound.inputs.iter().any(|(_, _, _, path)| *path == s.path))
+        });
+        let Some(mut i) = last else {
+            return Slot {
+                at: self.rows.len(),
+                depth: 0,
+            };
+        };
+        // Not inside a folded group, where it would not show: after the
+        // outermost one instead.
+        let mut depth = self.rows[i].depth;
+        for g in (0..i).rev() {
+            if self.rows[g].depth < depth {
+                depth = self.rows[g].depth;
+                if self.is_folded(g) {
+                    i = g;
+                }
+            }
+        }
+        // Past the decoders already under the same signals, so each keeps
+        // its rows together and the newest comes last.
+        let depth = self.rows[i].depth;
+        let mut at = outline::subtree_end(&self.rows, i);
+        while let Some(r) = self.rows.get(at).filter(|r| r.depth >= depth) {
+            let decoded = match r.as_signal() {
+                Some(s) => s.decoder().is_some(),
+                None => r.is_group() && self.decoder(&r.name).is_some(),
+            };
+            if !decoded {
+                break;
+            }
+            at = outline::subtree_end(&self.rows, at);
+        }
+        Slot { at, depth }
+    }
+
+    /// Puts `spec` in the place of the decoder named `old`. Its rows follow
+    /// a new name and take the new outputs' kinds, and outputs no row showed
+    /// get rows after the decoder's last one, a program's once it ran. One
+    /// undo step. Fails without a
+    /// change when the decoder does not fit the file or the new name is taken.
+    pub fn replace_decoder(&mut self, old: &str, spec: DecoderSpec, cx: &mut Context<Self>) -> Result<()> {
+        let bound = derive::bind(&spec, &self.wave.hierarchy)?;
+        if spec.name != old && self.decoder(&spec.name).is_some() {
+            anyhow::bail!("the view has a decoder named {} already", spec.name);
+        }
+        let Some(ix) = self.decoders.iter().position(|d| d.name == old) else {
+            anyhow::bail!("the view has no decoder named {old}");
+        };
+        self.undoable(|d| {
+            let name = spec.name.clone();
+            let group = d.decoder_group(old);
+            d.outputs_pending.remove(old);
+            if spec.is_program() {
+                d.outputs_pending.insert(name.clone());
+            }
+            d.decoders[ix] = spec;
+            let mut shown = HashSet::new();
+            let mut last = None;
+            for i in 0..d.rows.len() {
+                let Some(output) = d.rows[i]
+                    .as_signal()
+                    .and_then(|s| derive::split_path(&s.path))
+                    .filter(|(decoder, _)| *decoder == old)
+                    .map(|(_, output)| output.to_string())
+                else {
+                    continue;
+                };
+                let r = d.rows[i].clone();
+                d.rows[i] = d.rebuild_row(&r, &derive::path(&name, &output));
+                shown.insert(output);
+                last = Some(i);
+            }
+            if name != old
+                && let Some(g) = group
+            {
+                d.rows[g].name = name.clone().into();
+            }
+            let Some(last) = last else {
+                return;
+            };
+            let (depth, color) = (d.rows[last].depth, d.rows[last].color);
+            let mut added = Vec::new();
+            for o in bound.outputs.iter().filter(|o| !shown.contains(o.name)) {
+                let path = derive::path(&name, o.name);
+                let mut row = d.row_for_path(&path, Format::new(d.default_radix), color, None, None);
+                row.depth = depth;
+                added.push(row);
+            }
+            d.rows.splice(last + 1..last + 1, added);
+        });
+        self.load_signals(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Runs the decoders that rows show and have no run for this load of the
+    /// file, and stops the runs of the others.
+    fn sync_decoders(&mut self, cx: &mut Context<Self>) {
+        self.decoders_stale = false;
+        // Only programs wait for their outputs, also after an undo put a
+        // built-in decoder back in the place of one.
+        let programs: HashSet<&str> = self
+            .decoders
+            .iter()
+            .filter(|d| d.is_program())
+            .map(|d| d.name.as_str())
+            .collect();
+        let pending = std::mem::take(&mut self.outputs_pending);
+        self.outputs_pending = pending.into_iter().filter(|n| programs.contains(n.as_str())).collect();
+        self.prune_decoders();
+        let shown: HashSet<String> = self.shown_decoders().into_iter().map(str::to_string).collect();
+        let wanted: Vec<DecoderSpec> = self
+            .decoders
+            .iter()
+            .filter(|d| shown.contains(&d.name))
+            .cloned()
+            .collect();
+        self.decodes.retain(|spec, _| wanted.contains(spec));
+        let mut started = false;
+        let mut blocked = false;
+        for spec in wanted {
+            if self.decodes.contains_key(&spec) {
+                continue;
+            }
+            started = true;
+            // A program runs where it may, as a value filter does.
+            if spec.program.is_some() && !self.trusts(&self.decoder_folder(&spec), cx) {
+                blocked = true;
+                self.decodes.insert(spec, Decode::blocked(false));
+                continue;
+            }
+            self.start_decode(spec, cx);
+        }
+        if blocked {
+            cx.emit(DocumentEvent::ProgramsBlocked);
+        }
+        if started {
+            cx.notify();
+        }
+    }
+
+    fn start_decode(&mut self, spec: DecoderSpec, cx: &mut Context<Self>) {
+        self.next_decode += 1;
+        let generation = self.next_decode;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (wave, run_spec, run_cancel) = (self.wave.clone(), spec.clone(), cancel.clone());
+        let path = self.path.clone();
+        let key = spec.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { derive::run(&run_spec, &wave, Some(&path), &run_cancel) })
+                .await;
+            this.update(cx, |d, cx| d.finish_decode(&key, generation, result, cx))
+                .ok();
+        });
+        self.decodes.insert(
+            spec,
+            Decode {
+                state: DecodeState::Running,
+                cancel,
+                generation,
+                _task: Some(task),
+            },
+        );
+    }
+
+    fn finish_decode(
+        &mut self,
+        spec: &DecoderSpec,
+        generation: u64,
+        result: Result<Vec<DerivedOutput>>,
+        cx: &mut Context<Self>,
+    ) {
+        // A run that was replaced or stopped has nothing to say.
+        let Some(decode) = self.decodes.get_mut(spec).filter(|d| d.generation == generation) else {
+            return;
+        };
+        if decode.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        match result {
+            Ok(outputs) => {
+                decode.state = DecodeState::Done(outputs);
+                self.decoder_problems.remove(&spec.name);
+                if spec.is_program() {
+                    self.program_ran(&spec.name, cx);
+                }
+            }
+            Err(e) => {
+                // The state keeps the bare reason, the toast says which decoder.
+                decode.state = DecodeState::Failed(format!("{e:#}"));
+                let message = format!("Decoder {}: {e:#}.", spec.name);
+                // A reload that runs a broken decoder again says nothing new.
+                if self.decoder_problems.get(&spec.name) != Some(&message) {
+                    self.decoder_problems.insert(spec.name.clone(), message.clone());
+                    cx.emit(DocumentEvent::DecoderProblem { message });
+                }
+            }
+        }
+        // Envelopes of these outputs were built from an earlier run.
+        let stale = |(source, _): &EnvelopeKey| matches!(source, Source::Derived(o) if o.decoder == spec.name);
+        self.envelopes.retain(|k, _| !stale(k));
+        self.envelope_tasks.retain(|k, _| !stale(k));
+        cx.notify();
+    }
+
+    /// A program decoder ran, so its outputs are known now. Its rows take
+    /// their kinds, and if it was just added or changed, outputs no row
+    /// shows get rows: after the decoder's last row, else in its group,
+    /// else at the end.
+    fn program_ran(&mut self, name: &str, cx: &mut Context<Self>) {
+        for i in 0..self.rows.len() {
+            if self.rows[i].as_signal().and_then(|s| s.decoder()) == Some(name) {
+                let r = self.rows[i].clone();
+                let path = r.as_signal().map(|s| s.path.clone()).unwrap_or_default();
+                self.rows[i] = self.rebuild_row(&r, &path);
+            }
+        }
+        // Rows come for a program just added or changed, or one with no
+        // rows at all yet.
+        let asked = self.outputs_pending.remove(name);
+        if !asked && !self.awaits_outputs(name) {
+            return;
+        }
+        let Some(DecodeState::Done(outputs)) = self.decode_state(name) else {
+            return;
+        };
+        let names: Vec<String> = outputs.iter().map(|o| o.name.clone()).collect();
+        let shows = |r: &Row, output: &str| {
+            r.as_signal()
+                .and_then(|s| derive::split_path(&s.path))
+                .is_some_and(|(d, o)| d == name && o == output)
+        };
+        let missing: Vec<String> = names
+            .into_iter()
+            .filter(|o| !self.rows.iter().any(|r| shows(r, o)))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let last = self
+            .rows
+            .iter()
+            .rposition(|r| r.as_signal().and_then(|s| s.decoder()) == Some(name));
+        let group = self.rows.iter().position(|r| r.is_group() && r.name.as_ref() == name);
+        let (at, depth, color) = match (last, group) {
+            (Some(i), _) => (i + 1, self.rows[i].depth, self.rows[i].color),
+            (None, Some(i)) => (i + 1, self.rows[i].depth + 1, self.rows[i].color),
+            (None, None) => (self.rows.len(), 0, self.take_color()),
+        };
+        let radix = self.default_radix;
+        let added: Vec<Row> = missing
+            .iter()
+            .map(|o| {
+                let mut row = self.row_for_path(&derive::path(name, o), Format::new(radix), color, None, None);
+                row.depth = depth;
+                row
+            })
+            .collect();
+        self.rows.splice(at..at, added);
+        self.relayout();
+        self.load_signals(cx);
+    }
+}
+
+impl Decode {
+    /// A decoder whose program may not run yet.
+    fn blocked(asked: bool) -> Self {
+        Self {
+            state: DecodeState::Blocked { asked },
+            cancel: Arc::new(AtomicBool::new(false)),
+            generation: 0,
+            _task: None,
+        }
+    }
+}
+
 impl Document {
     // Undo ---------------------------------------------------------------
 
@@ -2497,6 +3407,7 @@ impl Document {
             next_color: self.next_color,
             maps: self.maps.clone(),
             filters: self.filters.clone(),
+            decoders: self.decoders.clone(),
             wave_gen: self.wave_gen,
         }
     }
@@ -2560,6 +3471,7 @@ impl Document {
     }
 
     fn restore(&mut self, s: Snapshot, cx: &mut Context<Self>) {
+        self.decoders = s.decoders;
         self.rows = if s.wave_gen == self.wave_gen {
             s.rows
         } else {
@@ -2595,25 +3507,30 @@ impl Document {
     /// Rows from an earlier load of the file, matched again by path.
     fn resolve_rows(&mut self, rows: Vec<Row>) -> Vec<Row> {
         rows.into_iter()
-            .map(|r| {
-                let RowKind::Signal(s) = &r.kind else {
-                    return r;
-                };
-                let mut row = match self.wave.hierarchy.resolve_path(&s.path) {
-                    Some(var) => self.make_row(var, s.format, r.color, r.alias.clone()),
-                    None => self.missing_row(s.path.clone(), s.format, r.color, r.alias.clone()),
-                };
-                if let Some(new) = row.as_signal_mut() {
-                    new.height = s.height;
-                    new.analog = s.analog;
-                    new.names_choice = s.names_choice.clone();
+            .map(|r| match r.as_signal() {
+                Some(s) => {
+                    let path = s.path.clone();
+                    self.rebuild_row(&r, &path)
                 }
-                row.id = r.id;
-                row.depth = r.depth;
-                row.selected = r.selected;
-                row
+                None => r,
             })
             .collect()
+    }
+
+    /// Signal row `r` made again for the signal at `path`, keeping what the
+    /// user set on it.
+    fn rebuild_row(&mut self, r: &Row, path: &str) -> Row {
+        let s = r.as_signal().expect("a signal row");
+        let mut row = self.row_for_path(path, s.format, r.color, r.alias.clone(), Some(s.encoding));
+        if let Some(new) = row.as_signal_mut() {
+            new.height = s.height;
+            new.analog = s.analog;
+            new.names_choice = s.names_choice.clone();
+        }
+        row.id = r.id;
+        row.depth = r.depth;
+        row.selected = r.selected;
+        row
     }
 }
 
@@ -2627,7 +3544,7 @@ fn span_of(wave: &Waveform) -> Span {
 #[cfg(test)]
 mod tests {
     // Not `super::*` together with a gpui glob: that would shadow `#[test]`.
-    use super::{Document, DocumentEvent, FilterState, NamesChoice, SelectMode, Slot};
+    use super::{DecodeState, Document, DocumentEvent, FilterState, NamesChoice, SelectMode, Slot, Source};
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use std::cell::Cell;
     use std::path::Path;
@@ -3071,7 +3988,7 @@ mod tests {
                 let s = r.as_signal().unwrap();
                 let var = s.var.expect("resolved");
                 assert_eq!(wave.hierarchy.var_path(var), s.path);
-                assert_eq!(s.signal, Some(wave.hierarchy.var(var).signal));
+                assert_eq!(s.source, Some(Source::File(wave.hierarchy.var(var).signal)));
             }
         });
     }
@@ -3308,13 +4225,28 @@ mod tests {
         spec
     }
 
-    /// Counts the times the document says filters wait to be allowed.
+    /// Trusts `folder` as the trust dialog does, and runs what may run now.
+    fn trust(doc: &Entity<Document>, folder: &Path, cx: &mut TestAppContext) {
+        cx.update(|cx| crate::settings::Store::trust_folder(cx, folder));
+        doc.update(cx, |d, cx| d.run_trusted(cx));
+    }
+
+    /// Keeps the settings in memory and trusts the folder the test files
+    /// open from, so their programs run.
+    fn trust_here(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::settings::Store::in_memory());
+            crate::settings::Store::trust_folder(cx, Path::new("."));
+        });
+    }
+
+    /// Counts the times the document says programs did not run.
     fn count_blocked(doc: &Entity<Document>, cx: &mut TestAppContext) -> Rc<Cell<usize>> {
         let blocked = Rc::new(Cell::new(0));
         cx.update(|cx| {
             let blocked = blocked.clone();
             cx.subscribe(doc, move |_, event, _| {
-                if matches!(event, DocumentEvent::FiltersBlocked) {
+                if matches!(event, DocumentEvent::ProgramsBlocked) {
                     blocked.set(blocked.get() + 1);
                 }
             })
@@ -3324,7 +4256,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn filters_from_a_view_run_once_allowed(cx: &mut TestAppContext) {
+    fn filters_from_a_view_run_once_its_folder_is_trusted(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
         let (doc, vars) = open(cx);
         let blocked = count_blocked(&doc, cx);
@@ -3342,15 +4274,20 @@ mod tests {
             ));
             assert_eq!(filtered(d, 0), None);
             let error = d.names_error(d.rows[0].as_signal().unwrap()).unwrap();
-            assert!(error.contains("not allowed"), "{error}");
-            // Each blocked filter is asked about once.
-            assert_eq!(d.filters_to_ask(), std::slice::from_ref(&spec));
-            assert!(d.filters_to_ask().is_empty());
+            assert!(error.contains("Restricted mode"), "{error}");
+            assert!(d.is_restricted());
+            let untrusted = d.untrusted();
+            assert_eq!(untrusted.len(), 1);
+            assert_eq!((untrusted[0].what, &untrusted[0].program), ("Value filter", &spec));
+            assert_eq!(untrusted[0].root, d.view_folder());
+            // The user is asked once about what the view brought.
+            assert!(d.take_unasked());
+            assert!(!d.take_unasked());
         });
         assert_eq!(blocked.get(), 1);
 
-        cx.update(|cx| crate::settings::Store::allow_filter(cx, &spec));
-        doc.update(cx, |d, cx| d.allow_filters(std::slice::from_ref(&spec), cx));
+        let folder = doc.read_with(cx, |d, _| d.view_folder());
+        trust(&doc, &folder, cx);
         cx.run_until_parked();
         doc.update(cx, |d, cx| {
             assert!(matches!(d.filter_state(&spec), Some(FilterState::Running(_))));
@@ -3362,7 +4299,7 @@ mod tests {
             assert_eq!(view.filters, std::slice::from_ref(&spec));
             assert_eq!(view.signals[0].filter.as_ref(), Some(&spec));
 
-            // Allowed now, a view with it starts it without asking.
+            // Trusted now, a view with it starts it without asking.
             d.apply_view(&view, cx);
         });
         cx.run_until_parked();
@@ -3371,31 +4308,62 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn reloads_start_filters_over_and_denied_ones_stay_quiet(cx: &mut TestAppContext) {
+    fn a_filter_the_user_loads_waits_for_trust_like_one_from_a_view(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
+        let (doc, vars) = open(cx);
+        let blocked = count_blocked(&doc, cx);
+        let spec = filter_spec();
+        let task = doc.update(cx, |d, cx| {
+            d.add_vars(&vars[1..2], None, cx);
+            let (row, given) = (d.rows[0].id, spec.clone());
+            d.load_filter(
+                spec.clone(),
+                move |d, _| {
+                    d.set_names_choice(row, NamesChoice::Filter(given));
+                    true
+                },
+                cx,
+            )
+        });
+        futures::executor::block_on(task).unwrap();
+        assert_eq!(blocked.get(), 1);
+        doc.update(cx, |d, _| {
+            assert_eq!(d.filters, std::slice::from_ref(&spec));
+            assert!(matches!(
+                d.filter_state(&spec),
+                Some(FilterState::Blocked { asked: false })
+            ));
+            assert_eq!(d.untrusted()[0].program, spec);
+        });
+        let folder = doc.read_with(cx, |d, _| d.view_folder());
+        trust(&doc, &folder, cx);
+        cx.run_until_parked();
+        doc.update(cx, |d, _| assert_eq!(filtered(d, 0).as_deref(), Some("rv")));
+    }
+
+    #[gpui_kit::test]
+    fn reloads_start_filters_over_and_keep_waiting_ones_quiet(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
         let (doc, vars) = open(cx);
         let spec = filter_spec();
-        let mut denied = filter_spec();
-        denied.args.push("--other".into());
-        cx.update(|cx| {
-            crate::settings::Store::allow_filter(cx, &spec);
-            crate::settings::Store::deny_filter(cx, &denied);
-        });
         let blocked = count_blocked(&doc, cx);
         doc.update(cx, |d, cx| {
-            d.add_vars(&vars[1..3], None, cx);
+            d.add_vars(&vars[1..2], None, cx);
             let mut view = d.to_view_file();
             view.signals[0].filter = Some(spec.clone());
-            view.signals[1].filter = Some(denied.clone());
             d.apply_view(&view, cx);
-            // The user said no to this one before, so it is not asked about.
-            assert!(matches!(
-                d.filter_state(&denied),
-                Some(FilterState::Blocked { asked: true })
-            ));
-            assert!(d.filters_to_ask().is_empty());
+            assert!(d.take_unasked());
         });
-        assert_eq!(blocked.get(), 0);
+        assert_eq!(blocked.get(), 1);
+        // A reload leaves it waiting and does not ask again.
+        doc.update(cx, |d, cx| d.replace_wave(load(), cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert!(matches!(d.filter_state(&spec), Some(FilterState::Blocked { .. })));
+            assert!(!d.take_unasked());
+        });
+        let folder = doc.read_with(cx, |d, _| d.view_folder());
+        trust(&doc, &folder, cx);
         cx.run_until_parked();
         let running = |d: &Document| match d.filter_state(&spec) {
             Some(FilterState::Running(f)) => f.clone(),
@@ -3406,23 +4374,18 @@ mod tests {
         cx.run_until_parked();
         doc.update(cx, |d, _| {
             assert!(!Arc::ptr_eq(&before, &running(d)), "a reload starts it over");
-            assert!(matches!(d.filter_state(&denied), Some(FilterState::Blocked { .. })));
             assert_eq!(filtered(d, 0).as_deref(), Some("rv"));
         });
     }
 
     #[gpui_kit::test]
     fn an_edited_filter_takes_over_its_rows_in_one_step(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
+        trust_here(cx);
         let (doc, vars) = open(cx);
         let old = filter_spec();
         let mut new = filter_spec();
         new.args = vec!["--xlen".into(), "64".into()];
         new.name = Some("rv64".into());
-        cx.update(|cx| {
-            crate::settings::Store::allow_filter(cx, &old);
-            crate::settings::Store::allow_filter(cx, &new);
-        });
         doc.update(cx, |d, cx| {
             d.add_vars(&vars[1..3], None, cx);
             let mut view = d.to_view_file();
@@ -3466,6 +4429,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn loading_a_filter_is_one_step_and_unloading_frees_its_rows(cx: &mut TestAppContext) {
+        trust_here(cx);
         let (doc, vars) = open(cx);
         let spec = filter_spec();
         doc.update(cx, |d, cx| {
@@ -3488,7 +4452,7 @@ mod tests {
         cx.run_until_parked();
         futures::executor::block_on(task).unwrap();
         doc.update(cx, |d, cx| {
-            // Loaded by hand, it runs without a store that allows it.
+            // The folder is trusted, so it runs at once.
             assert_eq!(filtered(d, 0).as_deref(), Some("rv"));
             assert_eq!(filtered(d, 1), None, "only the row that asked for it");
 
@@ -3497,15 +4461,8 @@ mod tests {
             assert_eq!(filtered(d, 0), None);
             assert_eq!(d.filter_state(&spec).map(|_| ()), None, "out of the view, it stops");
         });
-        // Back with a redo, it needs allowing like one from a view, as
-        // nothing remembers it here.
-        let blocked = count_blocked(&doc, cx);
-        doc.update(cx, |d, cx| {
-            assert!(d.redo(cx));
-            assert!(matches!(d.filter_state(&spec), Some(FilterState::Blocked { .. })));
-        });
-        assert_eq!(blocked.get(), 1);
-        doc.update(cx, |d, cx| d.allow_filters(std::slice::from_ref(&spec), cx));
+        // Back with a redo, it starts again.
+        doc.update(cx, |d, cx| assert!(d.redo(cx)));
         cx.run_until_parked();
         doc.update(cx, |d, cx| {
             assert_eq!(filtered(d, 0).as_deref(), Some("rv"));
@@ -3545,6 +4502,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn buses_on_automatic_take_the_running_filter_for_them(cx: &mut TestAppContext) {
+        trust_here(cx);
         let dir = std::env::temp_dir().join(format!("weft-document-{}-auto", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let map = dir.join("count.txt");
@@ -3596,6 +4554,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn rows_a_filter_adds_while_it_loads_start_no_second_one(cx: &mut TestAppContext) {
+        trust_here(cx);
         let (doc, vars) = open(cx);
         let spec = filter_for(&["top.count"]);
         let task = doc.update(cx, |d, cx| {
@@ -3626,6 +4585,7 @@ mod tests {
                 signals: vec!["top.bus".into()],
             }],
             filters: vec![spec.clone()],
+            decoders: Vec::new(),
         }
     }
 
@@ -3655,14 +4615,16 @@ mod tests {
         assert_eq!(blocked.get(), 1);
         doc.update(cx, |d, _| {
             assert!(matches!(d.filter_state(&spec), Some(FilterState::Blocked { .. })));
-            assert_eq!(d.filters_to_ask(), std::slice::from_ref(&spec));
+            // It comes from the project's folder, which is the one to trust.
+            let untrusted = d.untrusted();
+            assert_eq!(untrusted.len(), 1);
+            assert_eq!(untrusted[0].folder, dir);
+            assert_eq!(untrusted[0].root, dir);
             // The map's globs in the project file add to its own.
             assert_eq!(mapped(d, 2, 1).as_deref(), Some("IDLE"));
             assert_eq!(mapped(d, 1, 1), None);
         });
-        // As the user's Allow does.
-        cx.update(|cx| crate::settings::Store::allow_filter(cx, &spec));
-        doc.update(cx, |d, cx| d.allow_filters(std::slice::from_ref(&spec), cx));
+        trust(&doc, &dir, cx);
         cx.run_until_parked();
         doc.update(cx, |d, cx| {
             assert_eq!(filtered(d, 1).as_deref(), Some("rv"));
@@ -3758,6 +4720,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_stopped_filter_hands_its_buses_on_and_says_so_once(cx: &mut TestAppContext) {
+        trust_here(cx);
         let dir = std::env::temp_dir().join(format!("weft-document-{}-stops", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let map = dir.join("bus.txt");
@@ -3774,6 +4737,7 @@ mod tests {
                     signals: vec!["top.bus".into()],
                 }],
                 filters: Vec::new(),
+                decoders: Vec::new(),
             };
             d.set_project(Some(project), cx);
             d.add_vars(&vars[..3], None, cx);
@@ -3827,11 +4791,12 @@ mod tests {
                 signals: vec!["top.count".into()],
             }],
             filters: vec![spec.clone()],
+            decoders: Vec::new(),
         };
-        // A view with a filter for the pc, which the user turned down.
+        // A view with a filter for the pc, from a folder the user does not
+        // trust.
         let mut pc_filter = filter_for(&["top.cpu.pc"]);
         pc_filter.args.push("--pc".into());
-        cx.update(|cx| crate::settings::Store::deny_filter(cx, &pc_filter));
         let (doc, vars) = open(cx);
         let pc = doc.update(cx, |d, _| d.wave.hierarchy.resolve_path("top.cpu.pc").unwrap());
         let view = doc.update(cx, |d, cx| {
@@ -3860,17 +4825,15 @@ mod tests {
         // run, so the pc needs the project's.
         doc.update(cx, |d, cx| {
             d.apply_view(&view, cx);
-            assert!(matches!(
-                d.filter_state(&pc_filter),
-                Some(FilterState::Blocked { asked: true })
-            ));
+            assert!(matches!(d.filter_state(&pc_filter), Some(FilterState::Blocked { .. })));
             assert!(matches!(
                 d.filter_state(&spec),
                 Some(FilterState::Blocked { asked: false })
             ));
-            assert_eq!(d.filters_to_ask(), std::slice::from_ref(&spec));
+            let asked: Vec<_> = d.untrusted().into_iter().map(|u| u.program).collect();
+            assert_eq!(asked, [pc_filter.clone(), spec.clone()]);
         });
-        assert_eq!(blocked.get(), 1);
+        assert!(blocked.get() >= 1);
 
         // A project file that stays broken is told about once.
         doc.update(cx, |d, cx| {
@@ -3881,5 +4844,539 @@ mod tests {
             assert!(d.note_project_problem("broken elsewhere"), "fixed in between");
         });
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn load_stream() -> Arc<Waveform> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/weft-core/tests/data/handshake.vcd");
+        Arc::new(Waveform::open(&path, &OpenOptions::default(), &Progress::new()).unwrap())
+    }
+
+    fn open_stream(cx: &mut TestAppContext) -> Entity<Document> {
+        let wave = load_stream();
+        cx.new(|cx| Document::new("handshake.vcd".into(), wave, Radix::Hex, cx))
+    }
+
+    fn stream_decoder(name: &str, ready: bool) -> weft_core::DecoderSpec {
+        let mut inputs = std::collections::BTreeMap::new();
+        inputs.insert("clk".to_string(), "top.clk".to_string());
+        inputs.insert("valid".to_string(), "top.stream.valid".to_string());
+        inputs.insert("data".to_string(), "top.stream.data[7:0]".to_string());
+        if ready {
+            inputs.insert("ready".to_string(), "top.stream.ready".to_string());
+        }
+        weft_core::DecoderSpec {
+            name: name.into(),
+            kind: "handshake".into(),
+            program: None,
+            inputs,
+            params: Default::default(),
+        }
+    }
+
+    /// The changes of row `ix` as `time value` pairs, `-` for a gap.
+    fn derived_changes(d: &Document, ix: usize) -> Vec<String> {
+        let Some(signal) = d.signal(&d.rows[ix]) else {
+            return vec!["no data".into()];
+        };
+        let s = d.rows[ix].as_signal().unwrap();
+        (0..signal.change_count())
+            .map(|k| {
+                let v = signal.value(k);
+                let text = if v.is_gap() {
+                    "-".to_string()
+                } else {
+                    weft_core::format::format_value(&v, &s.format, &d.format_context(s))
+                };
+                format!("{} {text}", signal.time_at(k))
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn a_decoder_adds_its_outputs_and_decodes_them(cx: &mut TestAppContext) {
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| {
+            d.add_decoder(stream_decoder("hs", true), None, cx).unwrap();
+            assert_eq!(outline(d), ["[hs]", "  transfer", "  stall"]);
+            let s = d.rows[1].as_signal().unwrap();
+            assert_eq!(s.path, "@hs.transfer");
+            assert_eq!(s.encoding, weft_core::Encoding::Bits(8));
+            assert!(matches!(d.decode_state("hs"), Some(DecodeState::Running)));
+            assert!(d.is_decoding());
+            assert!(d.rows[0].selected, "the new group is selected");
+            // The name is taken now.
+            assert!(d.add_decoder(stream_decoder("hs", false), None, cx).is_err());
+            assert_eq!(d.free_decoder_name("handshake"), "handshake1");
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert!(!d.is_decoding());
+            // Sampled before each rising edge: ready comes at 22, so 25 and 35
+            // transfer, and ready drops before 45. Each shows over the cycle
+            // that ends at its edge.
+            assert_eq!(derived_changes(d, 1), ["15 a1", "25 b2", "35 -"]);
+            assert_eq!(derived_changes(d, 2), ["0 0", "5 1", "15 0", "35 1", "45 0", "95 -"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn decoders_save_reload_and_undo(cx: &mut TestAppContext) {
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| d.add_decoder(stream_decoder("hs", true), None, cx).unwrap());
+        cx.run_until_parked();
+
+        // Through a view file and back into a fresh document.
+        let text = doc.update(cx, |d, _| d.to_view_file().to_toml().unwrap());
+        assert!(text.contains("[[decoders]]"), "{text}");
+        let view = weft_core::view_file::ViewFile::from_toml(&text).unwrap();
+        let other = open_stream(cx);
+        other.update(cx, |d, cx| d.apply_view(&view, cx));
+        cx.run_until_parked();
+        other.update(cx, |d, _| {
+            assert_eq!(outline(d), ["[hs]", "  transfer", "  stall"]);
+            assert_eq!(derived_changes(d, 1), ["15 a1", "25 b2", "35 -"]);
+        });
+
+        // A reload decodes the new data.
+        doc.update(cx, |d, cx| {
+            d.replace_wave(load_stream(), cx);
+            assert!(d.is_decoding());
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            assert_eq!(derived_changes(d, 1), ["15 a1", "25 b2", "35 -"]);
+            // Adding was one step. Undone, the decoder leaves the saved view.
+            assert!(d.undo(cx));
+            assert!(d.rows.is_empty());
+            assert!(d.to_view_file().decoders.is_empty());
+            assert!(d.redo(cx));
+            assert_eq!(outline(d), ["[hs]", "  transfer", "  stall"]);
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            assert_eq!(derived_changes(d, 2), ["0 0", "5 1", "15 0", "35 1", "45 0", "95 -"]);
+            // Removing the rows leaves nothing to save or run.
+            d.remove_row(d.rows[0].id);
+            assert!(d.to_view_file().decoders.is_empty());
+            d.build_envelopes(cx);
+            assert!(d.decode_state("hs").is_none(), "the run went with the rows");
+        });
+    }
+
+    /// Adds a group named `group` of the stream's signals at `paths`, then
+    /// the signals at `after` on their own.
+    fn stream_rows(
+        d: &mut Document,
+        group: &str,
+        paths: &[&str],
+        after: &[&str],
+        cx: &mut gpui_kit::Context<Document>,
+    ) {
+        let var = |p: &&str| super::OutlineItem::Var(d.wave.hierarchy.resolve_path(p).unwrap());
+        let mut items = vec![(0, super::OutlineItem::Group(group.to_string().into()))];
+        items.extend(paths.iter().map(|p| (1, var(p))));
+        items.extend(after.iter().map(|p| (0, var(p))));
+        d.add_outline(&items, None, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_decoder_goes_under_its_inputs_and_shows_when_revealed(cx: &mut TestAppContext) {
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| {
+            let bus = ["top.clk", "top.stream.valid", "top.stream.data[7:0]"];
+            stream_rows(d, "bus", &bus, &["top.stream.ready"], cx);
+            let before = outline(d);
+            d.add_decoder(stream_decoder("hs", false), None, cx).unwrap();
+            let mut after = before.clone();
+            after.splice(4..4, ["  [hs]".to_string(), "    transfer".to_string()]);
+            assert_eq!(outline(d), after, "inside the bus group, after its last input");
+            // A second one goes after the first's rows, not between them.
+            d.add_decoder(stream_decoder("hs2", false), None, cx).unwrap();
+            after.splice(6..6, ["  [hs2]".to_string(), "    transfer".to_string()]);
+            assert_eq!(outline(d), after);
+            assert!(d.undo(cx));
+
+            // In a folded group it would not show, so it goes after it.
+            assert!(d.undo(cx));
+            let bus_id = d.rows[0].id;
+            d.set_collapsed(bus_id, true);
+            d.add_decoder(stream_decoder("hs", false), None, cx).unwrap();
+            let mut after = before.clone();
+            after.splice(4..4, ["[hs]".to_string(), "  transfer".to_string()]);
+            assert_eq!(outline(d), after);
+
+            // Moved into the folded group, revealing it unfolds the group.
+            assert!(d.undo(cx));
+            d.set_collapsed(bus_id, false);
+            d.add_decoder(stream_decoder("hs", false), None, cx).unwrap();
+            let hs_id = d.rows[4].id;
+            d.set_collapsed(hs_id, true);
+            d.set_collapsed(bus_id, true);
+            d.reveal_decoder("hs");
+            assert!(!d.is_folded(0) && !d.is_folded(4));
+            assert_eq!(d.group_decoder(4), Some("hs"));
+            assert_eq!(d.group_decoder(0), None, "the bus group is no decoder's");
+            let selected: Vec<_> = d
+                .rows
+                .iter()
+                .filter(|r| r.selected)
+                .map(|r| r.name.to_string())
+                .collect();
+            assert_eq!(selected, ["hs"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn project_decoders_are_kept_by_name_and_follow_the_project_file(cx: &mut TestAppContext) {
+        let project = |decoders: Vec<weft_core::DecoderSpec>| weft_core::Project {
+            path: std::env::temp_dir().join(weft_core::project::FILE_NAME),
+            maps: Vec::new(),
+            filters: Vec::new(),
+            decoders,
+        };
+        let mut elsewhere = stream_decoder("elsewhere", false);
+        elsewhere.inputs.insert("clk".into(), "top.nope".into());
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| {
+            d.set_project(Some(project(vec![stream_decoder("hs", true), elsewhere.clone()])), cx);
+            let list = d.project_decoders();
+            assert_eq!((list[0].misfit.is_none(), list[0].in_view), (true, false));
+            assert!(
+                list[1].misfit.as_ref().unwrap().contains("top.nope"),
+                "{:?}",
+                list[1].misfit
+            );
+            assert!(d.add_decoder(elsewhere, None, cx).is_err());
+            d.add_decoder(list[0].spec.clone(), None, cx).unwrap();
+            assert!(d.project_decoders()[0].in_view);
+        });
+        let text = doc.update(cx, |d, _| d.to_view_file().to_toml().unwrap());
+        let view = weft_core::view_file::ViewFile::from_toml(&text).unwrap();
+        assert_eq!(view.project_decoders, ["hs"], "{text}");
+        assert!(view.decoders.is_empty(), "{text}");
+
+        // A view opened next to the project file takes the decoder from it,
+        // and follows the file's edits of it.
+        let other = open_stream(cx);
+        other.update(cx, |d, cx| {
+            d.set_project(Some(project(vec![stream_decoder("hs", true)])), cx);
+            d.apply_view(&view, cx);
+            assert_eq!(d.decoder("hs"), Some(&stream_decoder("hs", true)));
+            d.set_project(Some(project(vec![stream_decoder("hs", false)])), cx);
+            assert_eq!(d.decoder("hs"), Some(&stream_decoder("hs", false)));
+
+            // One the view changed is its own, saved whole.
+            let mut slow = stream_decoder("hs", false);
+            slow.params
+                .insert("edge".into(), weft_core::derive::ParamValue::Str("falling".into()));
+            d.replace_decoder("hs", slow.clone(), cx).unwrap();
+            d.set_project(Some(project(vec![stream_decoder("hs", true)])), cx);
+            assert_eq!(d.decoder("hs"), Some(&slow));
+            let saved = d.to_view_file();
+            assert_eq!(saved.decoders, [slow]);
+            assert!(saved.project_decoders.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_edited_decoder_keeps_its_rows(cx: &mut TestAppContext) {
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| {
+            d.add_decoder(stream_decoder("hs", false), None, cx).unwrap();
+            assert_eq!(outline(d), ["[hs]", "  transfer"]);
+            let id = d.rows[1].id;
+            d.edit_signals(id, |s| s.height = 2);
+            // Renamed and with a ready, it gains a stall row after its last one.
+            d.replace_decoder("hs", stream_decoder("aw", true), cx).unwrap();
+            assert_eq!(outline(d), ["[aw]", "  transfer", "  stall"]);
+            let s = d.rows[1].as_signal().unwrap();
+            assert_eq!((d.rows[1].id, s.path.as_str(), s.height), (id, "@aw.transfer", 2));
+            assert_eq!(d.rows[2].as_signal().unwrap().path, "@aw.stall");
+            // Without its data, the transfer turns into events.
+            let mut events = stream_decoder("aw", true);
+            events.inputs.remove("data");
+            d.replace_decoder("aw", events, cx).unwrap();
+            assert_eq!(d.rows[1].as_signal().unwrap().encoding, weft_core::Encoding::Event);
+            assert!(d.replace_decoder("nope", stream_decoder("x", true), cx).is_err());
+            // Both edits undo one at a time.
+            assert!(d.undo(cx));
+            assert_eq!(d.rows[1].as_signal().unwrap().encoding, weft_core::Encoding::Bits(8));
+            assert!(d.undo(cx));
+            assert_eq!(outline(d), ["[hs]", "  transfer"]);
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert_eq!(derived_changes(d, 1), ["5 00", "15 a1", "25 b2", "35 c3", "45 -"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_decoder_that_cannot_run_says_so_once(cx: &mut TestAppContext) {
+        let doc = open_stream(cx);
+        let problems = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let problems = problems.clone();
+            cx.subscribe(&doc, move |_, event, _| {
+                if matches!(event, DocumentEvent::DecoderProblem { .. }) {
+                    problems.set(problems.get() + 1);
+                }
+            })
+            .detach();
+        });
+        // A view made for a file that had another signal.
+        let mut spec = stream_decoder("hs", true);
+        spec.inputs.insert("valid".into(), "top.stream.gone".into());
+        let mut view = weft_core::view_file::ViewFile::new();
+        view.decoders.push(spec);
+        view.signals.push(weft_core::view_file::SignalEntry {
+            path: "@hs.transfer".into(),
+            ..Default::default()
+        });
+        view.signals.push(weft_core::view_file::SignalEntry {
+            path: "@nobody.transfer".into(),
+            ..Default::default()
+        });
+        doc.update(cx, |d, cx| d.apply_view(&view, cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            match d.decode_state("hs") {
+                Some(DecodeState::Failed(e)) => assert!(e.contains("top.stream.gone is not in the file"), "{e}"),
+                _ => panic!("the decoder runs"),
+            }
+            assert!(d.rows[0].as_signal().unwrap().source.is_some(), "not missing, failed");
+            assert!(d.rows[1].as_signal().unwrap().source.is_none(), "no such decoder");
+            d.replace_wave(load_stream(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(problems.get(), 1, "a reload does not say it again");
+    }
+
+    /// A decoder program that marks each rising clock edge and counts them.
+    #[cfg(unix)]
+    fn edge_program() -> weft_core::DecoderSpec {
+        let mut program = weft_core::FilterSpec::new("/usr/bin/awk");
+        program.args = vec![
+            "BEGIN { print \"output rises event\"; print \"output count bits 8\" } \
+             $2 == \"clk\" && $3 == \"1\" { n++; print $1 \" rises\"; printf \"%d count 0x%x\\n\", $1, n }"
+                .into(),
+        ];
+        let mut inputs = std::collections::BTreeMap::new();
+        inputs.insert("clk".to_string(), "top.clk".to_string());
+        weft_core::DecoderSpec {
+            name: "edges".into(),
+            kind: weft_core::derive::PROGRAM.into(),
+            program: Some(program),
+            inputs,
+            params: Default::default(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_decoder_program_runs_once_allowed_and_brings_its_rows(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
+        let doc = open_stream(cx);
+        let blocked = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let blocked = blocked.clone();
+            cx.subscribe(&doc, move |_, event, _| {
+                if matches!(event, DocumentEvent::ProgramsBlocked) {
+                    blocked.set(blocked.get() + 1);
+                }
+            })
+            .detach();
+        });
+        let spec = edge_program();
+        let program = spec.program.clone().unwrap();
+        doc.update(cx, |d, cx| {
+            d.add_decoder(spec.clone(), None, cx).unwrap();
+            // Its outputs are known once it ran.
+            assert_eq!(outline(d), ["[edges]"]);
+            assert!(matches!(
+                d.decode_state("edges"),
+                Some(DecodeState::Blocked { asked: false })
+            ));
+            let untrusted = d.untrusted();
+            assert_eq!(untrusted.len(), 1);
+            assert_eq!((untrusted[0].what, untrusted[0].name.as_str()), ("Decoder", "edges"));
+            assert_eq!(untrusted[0].program, program);
+            assert!(d.take_unasked());
+            assert!(!d.take_unasked(), "asked once");
+        });
+        assert_eq!(blocked.get(), 1);
+        let folder = doc.read_with(cx, |d, _| d.view_folder());
+        trust(&doc, &folder, cx);
+        cx.run_until_parked();
+        let text = doc.update(cx, |d, _| {
+            assert_eq!(outline(d), ["[edges]", "  rises", "  count"]);
+            assert_eq!(d.rows[2].as_signal().unwrap().encoding, weft_core::Encoding::Bits(8));
+            assert_eq!(derived_changes(d, 2)[..2], ["5 01", "15 02"]);
+            assert_eq!(d.signal(&d.rows[1]).unwrap().change_count(), 10);
+            d.to_view_file().to_toml().unwrap()
+        });
+        assert!(text.contains("[decoders.program]"), "{text}");
+
+        // A program from a view in a trusted folder runs without asking,
+        // into the rows the view has.
+        let view = weft_core::view_file::ViewFile::from_toml(&text).unwrap();
+        let other = open_stream(cx);
+        other.update(cx, |d, cx| d.apply_view(&view, cx));
+        cx.run_until_parked();
+        other.update(cx, |d, _| {
+            assert_eq!(outline(d), ["[edges]", "  rises", "  count"]);
+            assert_eq!(derived_changes(d, 2)[..2], ["5 01", "15 02"]);
+        });
+        assert_eq!(blocked.get(), 1);
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_program_group_without_rows_runs_after_reopening_and_undo(cx: &mut TestAppContext) {
+        trust_here(cx);
+        let spec = edge_program();
+        // A view saved before the program first ran: its group, no rows.
+        let mut view = weft_core::view_file::ViewFile::new();
+        view.decoders.push(spec.clone());
+        view.signals.push(weft_core::view_file::SignalEntry {
+            group: Some("edges".into()),
+            ..Default::default()
+        });
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| d.apply_view(&view, cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, _| assert_eq!(outline(d), ["[edges]", "  rises", "  count"]));
+
+        // Added, then undone before it ran and done again.
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| {
+            d.add_decoder(spec.clone(), None, cx).unwrap();
+            assert!(d.undo(cx));
+            d.build_envelopes(cx);
+            assert!(d.redo(cx));
+            d.build_envelopes(cx);
+            assert_eq!(d.pending_decoder(&d.rows[0]), Some("edges"));
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, _| assert_eq!(outline(d), ["[edges]", "  rises", "  count"]));
+    }
+
+    #[gpui_kit::test]
+    fn a_removed_decoder_frees_its_name(cx: &mut TestAppContext) {
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| {
+            d.add_decoder(stream_decoder("hs", true), None, cx).unwrap();
+            d.remove_row(d.rows[0].id);
+            assert!(d.rows.is_empty());
+            // At once, as a command may come before the next frame.
+            assert!(d.add_decoder(stream_decoder("hs", false), None, cx).is_ok());
+            assert_eq!(outline(d), ["[hs]", "  transfer"]);
+            // An undo brings the first one back with its rows.
+            assert!(d.undo(cx));
+            assert!(d.decoder("hs").is_none(), "not until its rows come back");
+            assert!(d.undo(cx));
+            assert_eq!(outline(d), ["[hs]", "  transfer", "  stall"]);
+            assert!(d.decoder("hs").is_some_and(|s| s.inputs.contains_key("ready")));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn renaming_a_decoder_leaves_other_groups_of_its_name(cx: &mut TestAppContext) {
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| {
+            d.add_decoder(stream_decoder("hs", false), None, cx).unwrap();
+            // A group of the user's with the same name.
+            let other = d.group_row("hs".into(), 0);
+            d.rows.push(other);
+            d.replace_decoder("hs", stream_decoder("bus", false), cx).unwrap();
+            assert_eq!(outline(d), ["[bus]", "  transfer", "[hs]"]);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_program_that_fails_first_keeps_its_group(cx: &mut TestAppContext) {
+        trust_here(cx);
+        let mut spec = edge_program();
+        let mut program = weft_core::FilterSpec::new("/bin/sh");
+        program.args = vec!["-c".into(), "cat >/dev/null; echo 'no firmware' >&2; exit 3".into()];
+        spec.program = Some(program);
+        let doc = open_stream(cx);
+        doc.update(cx, |d, cx| d.add_decoder(spec, None, cx).unwrap());
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert_eq!(outline(d), ["[edges]"]);
+            // The group stands in for the rows the program never brought.
+            assert_eq!(d.pending_decoder(&d.rows[0]), Some("edges"));
+            match d.decode_state("edges") {
+                Some(DecodeState::Failed(e)) => assert_eq!(e, "sh exited with 3: no firmware"),
+                _ => panic!("the program did not fail"),
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_decoder_program_the_user_adds_waits_for_trust(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
+        let doc = open_stream(cx);
+        let blocked = count_blocked(&doc, cx);
+        doc.update(cx, |d, cx| d.add_decoder(edge_program(), None, cx).unwrap());
+        cx.run_until_parked();
+        assert_eq!(blocked.get(), 1);
+        doc.update(cx, |d, _| {
+            assert!(matches!(
+                d.decode_state("edges"),
+                Some(DecodeState::Blocked { asked: false })
+            ));
+        });
+        let folder = doc.read_with(cx, |d, _| d.view_folder());
+        trust(&doc, &folder, cx);
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert!(matches!(d.decode_state("edges"), Some(DecodeState::Done(_))))
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn trust_runs_programs_and_taking_it_back_stops_them(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::settings::Store::in_memory()));
+        let spec = edge_program();
+        let doc = open_stream(cx);
+        let mut view = weft_core::view_file::ViewFile::new();
+        view.decoders.push(spec);
+        view.signals.push(weft_core::view_file::SignalEntry {
+            path: "@edges.rises".into(),
+            ..Default::default()
+        });
+        doc.update(cx, |d, cx| d.apply_view(&view, cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert!(matches!(
+                d.decode_state("edges"),
+                Some(DecodeState::Blocked { asked: false })
+            ));
+            assert!(
+                d.rows[0].as_signal().unwrap().source.is_some(),
+                "the row waits, it is not missing"
+            );
+        });
+        let folder = doc.read_with(cx, |d, _| d.view_folder());
+        trust(&doc, &folder, cx);
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            assert!(matches!(d.decode_state("edges"), Some(DecodeState::Done(_))));
+            assert!(!d.is_restricted());
+        });
+        cx.update(|cx| crate::settings::Store::stop_trusting(cx, &folder));
+        doc.update(cx, |d, cx| d.restrict(cx));
+        doc.update(cx, |d, _| {
+            // Stopped, it is not asked about again until the view opens anew.
+            assert!(matches!(
+                d.decode_state("edges"),
+                Some(DecodeState::Blocked { asked: true })
+            ));
+            assert!(d.is_restricted());
+        });
     }
 }

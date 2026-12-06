@@ -60,7 +60,7 @@ pub fn to_f64(value: &Value, format: &Format) -> Option<f64> {
             let transformed = format.transform(bits);
             bits_to_f64(transformed.as_ref().unwrap_or(bits), format)
         }
-        Value::Str(_) | Value::Event => None,
+        Value::Str(_) | Value::Event | Value::Gap => None,
     }
 }
 
@@ -289,11 +289,14 @@ impl Envelope {
     }
 }
 
-/// The exact range of changes `k0..k1`.
+/// The exact range of changes `k0..k1`. A gap holds no value, known or not.
 fn decode(signal: &dyn SignalData, format: &Format, k0: usize, k1: usize) -> Range {
     let mut r = Range::EMPTY;
     for k in k0..k1 {
-        r.add(to_f64(&signal.value(k), format));
+        let value = signal.value(k);
+        if !value.is_gap() {
+            r.add(to_f64(&value, format));
+        }
     }
     r
 }

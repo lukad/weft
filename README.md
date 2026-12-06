@@ -128,9 +128,9 @@ relative to itself when they are near it, so a view kept with its project works 
 program found on the PATH is kept by its name, as `python3`, and found on the PATH again where the view
 opens.
 
-As a view can come from anyone, a filter it brings runs only once you allow it: Weft asks when the
-view opens and remembers your answer. A filter you turned down can still be allowed under Value Names.
-Filters you start yourself are allowed from then on.
+As a view can come from anyone, a filter it brings runs only once you trust the view's folder, see
+[Folder trust](#folder-trust). A filter you start yourself goes into the view too, so it follows the same
+rule.
 
 ### Project file
 
@@ -149,20 +149,111 @@ args = ["tools/rv-disasm.py", "--elf=./build/fw.elf"]
 signals = ["top.cpu.**.instr_q"]
 radix = "hex"                     # optional, as is name
 name = "rv-disasm"
+
+[[decoders]]                      # see Decoders
+name = "console"
+kind = "uart"
+inputs = { line = "top.uart.tx" }
+params = { baud = 1000000 }
 ```
 
 - Weft uses the `weft.toml` in the waveform's folder, or else the one in the nearest folder above it.
 - Paths are relative to the project file. A filter's arguments follow the rule of the dialog, from the
   project file's folder: those that start with `./` or `../`, and those that name a file that is there,
   are paths. A program named bare, like `python3`, is found on the PATH.
-- A filter starts once a row needs it, and runs only once you allow it, as one from a view does. Weft
-  remembers your answer.
+- A filter starts once a row needs it, and runs only once you trust the project's folder, as one from
+  a view does.
 - The project's maps and filters show under From weft.toml in Value Names, where a row can pick one by
   hand. Views leave them to the project file, and a row that picked a project filter keeps only its name,
   so it follows edits of the file. That is why two filters need different names: give one a `name` when
   both run the same program.
+- The project's decoders are listed under Decoders in the sidebar, below the signals, and at the top of
+  the Add Decoder dialog. A view shows one once you add it from there or with `weft decode NAME`. The
+  view keeps only its name, so it follows edits of the file, until you change it in the view.
 - Weft reads the file again when it changes, and says in a notification what is wrong with it and on
   which line. A project file that appears or goes away counts from the next reload.
+
+### Decoders
+
+A decoder reads bus signals and shows what goes over them as rows of their own: the bytes of a UART,
+the words of an SPI transfer, the frames of I2C. Select the bus signals, then choose Signal > Add
+Decoder... or Add Decoder... in a row's menu. The dialog picks a kind that fits the selection and fills
+in its inputs, by the usual names of such signals. The decoder's rows show in a group of its name,
+right under its input signals.
+
+Decoders set up in the [project file](#project-file) are listed under Decoders in the sidebar, below
+the signals. Double-click one, or drag it into the rows, to add it. Those the view has show in blue,
+and double-clicking one shows it. Those that cannot decode the file, as it lacks one of their signals,
+are dimmed, and their tooltip says why. The sidebar's search filters them too.
+
+| Kind | Inputs | Settings | Rows |
+| --- | --- | --- | --- |
+| `uart` | line | baud, bits, parity, stop, idle | data, error |
+| `spi` | sclk, and any of mosi, miso, cs | mode (0 to 3), cs_active, order, bits | mosi, miso, error |
+| `i2c` | scl, sda | address (7 or 8) | frames: `S`, `Sr`, the address with `R` or `W`, data bytes, `nack`, `P` |
+| `handshake` | clk, valid, and optionally ready, data | edge | transfer, stall |
+
+`weft decode --list` prints every kind with its inputs and settings, and the decoders of the project
+file for the current folder.
+
+- Clocked decoders sample their inputs just before the edge, as the flip-flop that takes them in does.
+- A transfer of `handshake` shows over the clock cycle that ends at its edge, where valid, ready and data
+  hold it, so a burst shows one value per beat. Valid or ready at `x` shows the transfer and stall as `x`,
+  as a missing reset would.
+- An SPI word that chip select cuts short shows the bits that came, with the rest as `x`, and says so on
+  the error row. Without chip select, words count from the first clock edge, as logic analyzers do, so
+  give it chip select when the design has one.
+- I2C addresses are 7-bit as datasheets write them, or the whole first byte with `address = 8`. A 10-bit
+  address shows as one three digit address. A byte a start or stop cuts short shows the bits that came.
+- A UART line held low through a whole frame is a `break` on the error row, until the line rises.
+
+Decoders are part of the view, so saved views and the view Weft remembers for each file keep them.
+Edit Decoder... in the group header's menu changes one, and removing the group removes it. Both are one
+undo step.
+
+#### Decoder programs
+
+For a protocol of your own, a decoder can be a program in any language. Weft writes the changes of its
+inputs to its stdin and reads the changes of its outputs from its stdout, as lines of text:
+
+```text
+weft-decoder 1                    output packet string
+timescale 1 ns                    output length bits 8
+end 433000                        120000 length 0x03
+param sync a5                     120000 packet 01 02 03
+input clk bits 1 top.bus.clk      126000 packet
+input data bits 8 top.bus.data    126000 length
+changes
+0 clk 0
+0 data xxxxxxxx
+5 clk 1
+```
+
+On the left is what Weft writes, on the right what a program answers. Times are ticks of the timescale.
+The changes at one time come in no set order, so a program that samples at a clock edge reads all of a
+time's changes first and uses the values from before it. Each output is declared before its first change,
+which can be in binary, or in hex with `0x`. A change with no value ends the output's last value. The
+program runs in its own folder, and a program that exits with an error shows the end of its stderr in a
+notification and on the group header.
+
+Add one with Program in the Add Decoder dialog, or with `weft decode --run`. Its settings, `name=value`
+under Settings in the dialog or `-s name=value`, reach it as `param` lines. Weft runs it again when the
+file reloads or the decoder changes.
+
+### Folder trust
+
+Views and project files can name filters and decoder programs, and these can do anything you can. So
+Weft runs them only once you trust the folder they came from: the project file's folder, or the view's.
+Until then the window is in restricted mode. Weft shows what it did not run and asks when the file
+opens, and the rows they fill stay empty, with a Restricted button in the status bar to ask again.
+
+- Trust covers the folders below, and Weft remembers it. "Trust all folders in" trusts a parent folder,
+  like the one you keep your checkouts in, so nothing in it asks again.
+- File > Folder Trust... shows whether the folder is trusted, and takes the trust back. Programs from it
+  stop at once.
+- Filters and decoder programs you add yourself, from a dialog or the command line, follow the same rule.
+  In a folder you do not trust, Weft asks at once, and the command line warns that the program waits.
+- Maps and built-in decoders run no programs, so they always work.
 
 ## Controlling Weft from other tools
 
@@ -189,6 +280,10 @@ weft filter python3 'top.**.ir' --name rv -- disasm.py  # a script and its argum
 weft filter ./fsm-names --radix bin top.fsm.state       # writes values to it in binary
 weft filter ./rv-disasm --signals 'top.**.instr_q'      # for buses on Automatic, see Value filters
 weft add top.cpu.instr --filter ./rv-disasm
+weft decode uart -i line=top.uart.tx -s baud=115200   # a built-in decoder, see Decoders
+weft decode console                                   # a decoder of weft.toml, by its name
+weft decode console --name slow -s baud=500000        # a copy with other settings
+weft decode --run ./packets.py -i clk=top.clk -i data=top.bus.data
 weft list
 ```
 

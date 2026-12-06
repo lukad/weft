@@ -16,6 +16,7 @@ use gpui_kit::*;
 use weft_core::control::path_matches;
 use weft_core::filter::{find_program, split_command};
 use weft_core::mapping::split_globs;
+use weft_core::view_file::command_line_in;
 use weft_core::{FilterRadix, FilterSpec};
 
 use crate::ui::wave_view::focus_field;
@@ -142,7 +143,9 @@ struct FilterForm {
 
 impl FilterForm {
     fn new(editing: Option<&FilterSpec>, target: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let line = editing.map(FilterSpec::command_line).unwrap_or_default();
+        // As the user would write it in the waveform's folder, which the
+        // command is read back from.
+        let line = editing.map(|e| command_line_in(e, &target.base)).unwrap_or_default();
         // An edited filter has its program found already.
         let default_name = editing
             .map(|s| {

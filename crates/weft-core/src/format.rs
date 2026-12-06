@@ -266,6 +266,7 @@ pub fn format_value(value: &Value, format: &Format, ctx: &FormatContext) -> Stri
         Value::Real(v) => value::format_real(*v),
         Value::Str(s) => s.to_string(),
         Value::Event => "event".to_string(),
+        Value::Gap => String::new(),
     }
 }
 

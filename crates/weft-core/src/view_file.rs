@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::analog::Analog;
+use crate::derive::DecoderSpec;
 use crate::filter::{FilterSpec, absolute_path, find_program, is_bare, is_marked_relative, map_arg_path};
 use crate::format::{Format, Gray};
 use crate::model::Time;
@@ -16,8 +17,8 @@ use crate::viewport::Viewport;
 
 pub const EXTENSION: &str = "weft";
 /// 2 added groups, row heights and analog rows. 3 added value maps. 4 added
-/// value filters.
-pub const VERSION: u32 = 4;
+/// value filters. 5 added decoders.
+pub const VERSION: u32 = 5;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewFile {
@@ -39,13 +40,21 @@ pub struct ViewFile {
     /// view file is stored relative to it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<FilterSpec>,
+    /// Decoders whose outputs rows show, at `@name.output` paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decoders: Vec<DecoderSpec>,
+    /// Decoders of the project file the view shows, by name. They follow
+    /// edits of the project file, where `decoders` keeps the view's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_decoders: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signals: Vec<SignalEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<MarkerEntry>,
 }
 
-/// One row: a signal by its path, or a group header when `group` is set.
+/// One row: a signal by its path, or a group header when `group` is set. A
+/// derived signal's path starts with `@`, see [`crate::derive`].
 /// The rows after a group that are deeper than it are inside it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignalEntry {
@@ -185,12 +194,13 @@ impl ViewFile {
         Some(resolve(self.waveform.as_ref()?, view_path))
     }
 
-    /// Makes the paths of value maps, filter programs and the files in filter
-    /// arguments relative to `view_path`'s directory where they are near it,
+    /// Makes the paths of value maps, filter and decoder programs and the
+    /// files in their arguments relative to `view_path`'s directory where they are near it,
     /// for a view saved there.
     pub fn relative_files(&mut self, view_path: &Path) {
         let find = |name: &str| find_program(name, false);
-        self.file_paths(|p| relativize(p, view_path), |f| relative_filter(f, view_path, &find));
+        let dir = view_path.parent().unwrap_or(Path::new("."));
+        self.file_paths(|p| relativize(p, view_path), |f| relative_filter(f, dir, &find));
     }
 
     /// Makes the paths of value maps, filter programs and filter arguments of
@@ -214,6 +224,10 @@ impl ViewFile {
             *p = map(p);
         }
         self.filters.iter_mut().for_each(&mut filter);
+        self.decoders
+            .iter_mut()
+            .filter_map(|d| d.program.as_mut())
+            .for_each(&mut filter);
         for e in &mut self.signals {
             if let Some(p) = &mut e.map {
                 *p = map(p);
@@ -229,12 +243,12 @@ impl ViewFile {
 pub(crate) type Find<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
 
 /// Makes a filter's program and the files in its arguments relative to
-/// `view_path`'s directory where they are near it, so a view shared with its
-/// project finds them on other machines. Arguments become `./x` or `../x`,
+/// `dir`, the view's folder, where they are near it, so a view shared with
+/// its project finds them on other machines. Arguments become `./x` or `../x`,
 /// which tells them from other arguments when the view is read. A program
 /// that the PATH finds by its name, such as `python3`, keeps only the name.
-fn relative_filter(spec: &mut FilterSpec, view_path: &Path, find: Find) {
-    if let Some(p) = relativize_link(&spec.program, view_path) {
+fn relative_filter(spec: &mut FilterSpec, dir: &Path, find: Find) {
+    if let Some(p) = relativize_link(&spec.program, dir) {
         // A bare name is for the PATH, so one next to the view says `./`.
         spec.program = if is_bare(&p) { Path::new(".").join(p) } else { p };
     } else if let Some(name) = spec.program.file_name().and_then(|n| n.to_str())
@@ -244,7 +258,7 @@ fn relative_filter(spec: &mut FilterSpec, view_path: &Path, find: Find) {
     }
     for arg in &mut spec.args {
         *arg = map_arg_path(arg, |p| {
-            let rel = relativize_link(Path::new(p), view_path)?;
+            let rel = relativize_link(Path::new(p), dir)?;
             let rel = rel.to_str()?;
             Some(if rel.starts_with("../") {
                 rel.to_string()
@@ -253,6 +267,27 @@ fn relative_filter(spec: &mut FilterSpec, view_path: &Path, find: Find) {
             })
         });
     }
+}
+
+/// `spec`'s command line as a view or project file in `dir` names it: a
+/// program the PATH finds by its name with only the name, and files near
+/// `dir` relative to it. That is what the user wrote, where Weft runs
+/// absolute paths. A relative argument drops its `./` when the file is
+/// there, as `FilterSpec::from_command` reads it back from `dir` either way.
+pub fn command_line_in(spec: &FilterSpec, dir: &Path) -> String {
+    command_line_found(spec, dir, &|name| find_program(name, false))
+}
+
+fn command_line_found(spec: &FilterSpec, dir: &Path, find: Find) -> String {
+    let mut spec = spec.clone();
+    relative_filter(&mut spec, dir, find);
+    for arg in &mut spec.args {
+        *arg = map_arg_path(arg, |p| {
+            let rest = p.strip_prefix("./")?;
+            dir.join(rest).is_file().then(|| rest.to_string())
+        });
+    }
+    spec.command_line()
 }
 
 /// Undoes `relative_filter` for a view loaded from `view_path`. An argument
@@ -284,12 +319,11 @@ pub(crate) fn resolve_filter(spec: &mut FilterSpec, view_path: &Path, find: Find
 
 /// Like `relativize`, for a path whose own name matters because it may be
 /// a link, as a program often is: only its folder is compared as a real
-/// path. `None` when it is not near the view.
-fn relativize_link(path: &Path, view_path: &Path) -> Option<PathBuf> {
+/// path. `None` when it is not near `dir`.
+fn relativize_link(path: &Path, dir: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
-    let dir = view_path.parent()?;
     relative_path(path, dir).or_else(|| {
         let real = |p: &Path| dunce::canonicalize(p).ok();
         relative_path(&real(path.parent()?)?.join(path.file_name()?), &real(dir)?)
@@ -400,8 +434,27 @@ mod tests {
             name: "M1".into(),
             time: 100,
         });
+        let mut decoder = DecoderSpec {
+            name: "axi_aw".into(),
+            kind: "handshake".into(),
+            program: None,
+            inputs: [("clk", "top.clk"), ("valid", "top.awvalid")]
+                .into_iter()
+                .map(|(p, s)| (p.to_string(), s.to_string()))
+                .collect(),
+            params: Default::default(),
+        };
+        decoder
+            .params
+            .insert("edge".into(), crate::derive::ParamValue::Str("falling".into()));
+        v.decoders.push(decoder);
+        v.signals.push(SignalEntry {
+            path: "@axi_aw.transfer".into(),
+            ..Default::default()
+        });
         let text = v.to_toml().unwrap();
         assert_eq!(ViewFile::from_toml(&text).unwrap(), v);
+        assert!(text.contains("[[decoders]]"), "{text}");
         // Defaults stay out of the file.
         assert!(!text.contains("reverse"));
         assert!(text.contains("gray = \"decode\""));
@@ -531,6 +584,55 @@ mod tests {
     }
 
     #[test]
+    fn commands_show_as_written_near_their_file() {
+        let dir = std::env::temp_dir().join(format!("weft-view-{}-written", std::process::id()));
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        std::fs::write(dir.join("tools").join("packets.py"), "").unwrap();
+        let python = abs("/usr/local/bin/python3");
+        let find = |name: &str| (name == "python3").then(|| python.clone());
+        let mut spec = FilterSpec::new(python.clone());
+        let arg = |p: PathBuf| p.to_string_lossy().into_owned();
+        spec.args = vec![
+            arg(dir.join("tools").join("packets.py")),
+            format!("--out={}", arg(dir.join("out.txt"))),
+            "--fast".into(),
+        ];
+        // The script is there, so it needs no `./`. The output file is not.
+        assert_eq!(
+            command_line_found(&spec, &dir, &find),
+            "python3 tools/packets.py --out=./out.txt --fast"
+        );
+        // Far from the folder, paths stay whole.
+        let elsewhere = FilterSpec::new(abs("/opt/venv/bin/python3"));
+        assert_eq!(command_line_found(&elsewhere, &dir, &find), elsewhere.command_line());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn decoder_programs_go_relative_and_back() {
+        let view = abs("/proj/views/a.weft");
+        let mut v = ViewFile::new();
+        let mut program = FilterSpec::new(abs("/proj/tools/frames.py"));
+        program.args = vec!["--fast".into()];
+        let mut inputs = std::collections::BTreeMap::new();
+        inputs.insert("clk".to_string(), "top.clk".to_string());
+        v.decoders.push(crate::derive::DecoderSpec {
+            name: "frames".into(),
+            kind: crate::derive::PROGRAM.into(),
+            program: Some(program.clone()),
+            inputs,
+            params: Default::default(),
+        });
+        v.relative_files(&view);
+        let text = v.to_toml().unwrap();
+        assert!(text.contains("[decoders.program]"), "{text}");
+        assert!(text.contains("program = \"../tools/frames.py\""), "{text}");
+        let mut back = ViewFile::from_toml(&text).unwrap();
+        back.resolve_files(&view);
+        assert_eq!(back.decoders[0].program.as_ref(), Some(&program));
+    }
+
+    #[test]
     fn programs_on_the_path_go_by_name() {
         let view = abs("/proj/views/a.weft");
         let bin = abs("/opt/homebrew/bin");
@@ -544,7 +646,7 @@ mod tests {
         let local = FilterSpec::new(abs("/proj/views/rv-disasm"));
         let mut saved = [python.clone(), venv.clone(), local];
         for spec in &mut saved {
-            relative_filter(spec, &view, &find);
+            relative_filter(spec, view.parent().unwrap(), &find);
         }
         assert_eq!(saved[0].program, PathBuf::from("python3"));
         assert_eq!(saved[0].args, ["../tools/disasm.py"]);

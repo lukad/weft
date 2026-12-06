@@ -665,58 +665,7 @@ impl Filter {
         on_event: impl Fn(FilterEvent) + Send + Sync + 'static,
     ) -> Result<Self> {
         let name = spec.name();
-        // Views and the app give full paths. A bare name comes from a client
-        // of the control socket.
-        let program = if is_bare(&spec.program) {
-            let name = spec.program.to_string_lossy();
-            find_program(&name, true).with_context(|| format!("no program named {name} on PATH"))?
-        } else {
-            spec.program.clone()
-        };
-        let mut command = std::process::Command::new(&program);
-        command
-            .args(&spec.args)
-            .env("PYTHONUNBUFFERED", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(dir) = spec
-            .script()
-            .unwrap_or(&program)
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-        {
-            command.current_dir(dir);
-        }
-        if let Some(waveform) = &options.waveform {
-            command.env("WEFT_WAVEFORM", waveform);
-        }
-        // So `#!/usr/bin/env python3` finds the Python the user's shell does.
-        if let Some(path) = shell_path(true) {
-            command.env("PATH", path);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            // A group of its own, so stopping the filter also stops what it
-            // started, such as the program behind a wrapper script.
-            command.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            // A console program started from a windowed app would open a
-            // console window of its own.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("could not start {}", program.display()))?;
-        let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            unreachable!("all three pipes were asked for");
-        };
+        let (child, stdin, stdout, stderr) = spawn(spec, options.waveform.as_deref())?;
         let process = Process::new(child);
         let shared = Arc::new(Shared {
             name: name.clone(),
@@ -743,7 +692,7 @@ impl Filter {
             spawn(
                 "stderr",
                 Box::new(move || {
-                    read_stderr(stderr, &s.name, &t);
+                    read_stderr(stderr, &format!("filter {}", s.name), &t);
                     let _ = stderr_done_tx.send(());
                 }),
             )?;
@@ -902,8 +851,69 @@ impl Shared {
     }
 }
 
-/// A filter's program, with what it started.
-struct Process {
+/// Starts `spec`'s program with its three pipes, in the folder of its
+/// script or its own. `waveform` goes to it in `WEFT_WAVEFORM`.
+pub(crate) fn spawn(
+    spec: &FilterSpec,
+    waveform: Option<&Path>,
+) -> Result<(Child, ChildStdin, ChildStdout, ChildStderr)> {
+    // Views and the app give full paths. A bare name comes from a client
+    // of the control socket.
+    let program = if is_bare(&spec.program) {
+        let name = spec.program.to_string_lossy();
+        find_program(&name, true).with_context(|| format!("no program named {name} on PATH"))?
+    } else {
+        spec.program.clone()
+    };
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(&spec.args)
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = spec
+        .script()
+        .unwrap_or(&program)
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+    {
+        command.current_dir(dir);
+    }
+    if let Some(waveform) = waveform {
+        command.env("WEFT_WAVEFORM", waveform);
+    }
+    // So `#!/usr/bin/env python3` finds the Python the user's shell does.
+    if let Some(path) = shell_path(true) {
+        command.env("PATH", path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // A group of its own, so stopping the program also stops what it
+        // started, such as the program behind a wrapper script.
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // A console program started from a windowed app would open a
+        // console window of its own.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("could not start {}", program.display()))?;
+    let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        unreachable!("all three pipes were asked for");
+    };
+    Ok((child, stdin, stdout, stderr))
+}
+
+/// A started program, with what it started in turn.
+pub(crate) struct Process {
     child: Child,
     /// Whether the program was waited for. Until then its id cannot go to
     /// another process, so neither can its process group's.
@@ -915,7 +925,7 @@ struct Process {
 }
 
 impl Process {
-    fn new(child: Child) -> Self {
+    pub(crate) fn new(child: Child) -> Self {
         Self {
             #[cfg(windows)]
             job: job::Job::new(&child),
@@ -924,8 +934,15 @@ impl Process {
         }
     }
 
+    /// The program's exit status once it ended, without waiting.
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait();
+        self.reaped |= matches!(status, Ok(Some(_)));
+        status
+    }
+
     /// Stops the program and everything it started that is still running.
-    fn kill(&mut self) {
+    pub(crate) fn kill(&mut self) {
         #[cfg(unix)]
         if !self.reaped
             && let Ok(group) = libc::pid_t::try_from(self.child.id())
@@ -1095,8 +1112,8 @@ fn read_answers(stdout: ChildStdout, shared: &Shared, tail: &Mutex<VecDeque<Stri
     shared.fail(reason);
 }
 
-/// Logs what the program writes to stderr and keeps the last lines.
-fn read_stderr(stderr: ChildStderr, name: &str, tail: &Mutex<VecDeque<String>>) {
+/// Logs what the program writes to stderr under `name`, and keeps the last lines.
+pub(crate) fn read_stderr(stderr: ChildStderr, name: &str, tail: &Mutex<VecDeque<String>>) {
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
     loop {
@@ -1109,7 +1126,7 @@ fn read_stderr(stderr: ChildStderr, name: &str, tail: &Mutex<VecDeque<String>>) 
         if text.is_empty() {
             continue;
         }
-        log::debug!("filter {name}: {text}");
+        log::debug!("{name}: {text}");
         let mut tail = lock(tail);
         if tail.len() == STDERR_LINES {
             tail.pop_front();
@@ -1132,7 +1149,7 @@ fn parse_answer(line: &str) -> Option<Label> {
     })
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

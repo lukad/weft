@@ -1,20 +1,24 @@
-//! The signal browser: a virtualized scope tree plus fuzzy search over full paths.
+//! The signal browser: a virtualized scope tree plus fuzzy search over full
+//! paths, and below it the decoders of the project file.
 
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::Waveform;
+use weft_core::derive::DecoderSpec;
 use weft_core::model::{Encoding, Hierarchy, ScopeId, VarId, VarKind};
 use weft_core::search::SearchHit;
 
 use crate::actions::*;
-use crate::document::{Document, DocumentEvent, OutlineItem};
+use crate::document::{Document, DocumentEvent, OutlineItem, ProjectDecoder};
 use crate::workspace::group_thousands;
 
 const ROW_HEIGHT: f32 = 24.0;
@@ -84,6 +88,13 @@ pub fn scope_outline(h: &Hierarchy, id: ScopeId, recursive: bool) -> Vec<(u8, Ou
     out
 }
 
+/// A decoder of the project file dragged onto the waveform rows.
+#[derive(Clone)]
+pub struct DecoderDrag {
+    pub spec: DecoderSpec,
+    pub label: SharedString,
+}
+
 struct DragPreview(SharedString);
 
 impl Render for DragPreview {
@@ -117,6 +128,11 @@ pub struct HierarchyPanel {
     scroll: UniformListScrollHandle,
     /// The item a context menu was opened on.
     menu_item: Option<usize>,
+    /// Whether the decoder list is open.
+    decoders_open: bool,
+    /// The decoder picked in the list, by name. Picking one clears the
+    /// tree's selection and the other way round.
+    decoder_pick: Option<SharedString>,
     searching: bool,
     _search: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -146,8 +162,9 @@ impl HierarchyPanel {
                 DocumentEvent::SourceChanged
                 | DocumentEvent::MapProblems { .. }
                 | DocumentEvent::FilterProblem { .. }
-                | DocumentEvent::FiltersBlocked
-                | DocumentEvent::ProjectProblem { .. } => {}
+                | DocumentEvent::ProgramsBlocked
+                | DocumentEvent::ProjectProblem { .. }
+                | DocumentEvent::DecoderProblem { .. } => {}
             }),
         ];
         let wave = doc.read(cx).wave.clone();
@@ -164,6 +181,8 @@ impl HierarchyPanel {
             anchor: None,
             scroll: UniformListScrollHandle::new(),
             menu_item: None,
+            decoders_open: true,
+            decoder_pick: None,
             searching: false,
             _search: None,
             _subscriptions: subscriptions,
@@ -300,6 +319,7 @@ impl HierarchyPanel {
             return;
         };
         self.focus.focus(window, cx);
+        self.decoder_pick = None;
         match item {
             // Toggled in `click_scope`, on release, so dragging a scope
             // leaves it as it is.
@@ -353,6 +373,7 @@ impl HierarchyPanel {
             return;
         };
         self.focus.focus(window, cx);
+        self.decoder_pick = None;
         if let Some(var) = item.var()
             && !self.marked.contains(&var)
         {
@@ -376,6 +397,10 @@ impl HierarchyPanel {
     /// Adds the marked signals, or the selected module's own signals. With
     /// `recursive`, a selected module brings its submodules' signals too.
     fn add_marked(&mut self, recursive: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(name) = self.decoder_pick.clone() {
+            self.add_decoder(&name, cx);
+            return;
+        }
         match self.selected.and_then(|i| self.items.get(i)).cloned() {
             Some(Item::Scope { id, .. }) => self.add_scope(id, recursive, window, cx),
             selected => {
@@ -434,6 +459,7 @@ impl HierarchyPanel {
         if self.items.is_empty() {
             return;
         }
+        self.decoder_pick = None;
         let cur = self.selected.map_or(-1, |s| s as isize);
         let next = (cur + delta).clamp(0, self.items.len() as isize - 1) as usize;
         self.selected = Some(next);
@@ -571,6 +597,183 @@ impl HierarchyPanel {
             .collect()
     }
 
+    /// The project's decoders the search lets through: those whose name or
+    /// kind holds the query, ignoring case.
+    fn shown_decoders(&self, cx: &App) -> Vec<ProjectDecoder> {
+        let query = self.query.trim().to_lowercase();
+        self.doc
+            .read(cx)
+            .project_decoders()
+            .into_iter()
+            .filter(|d| {
+                query.is_empty()
+                    || d.spec.name.to_lowercase().contains(&query)
+                    || kind_label(&d.spec).to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    fn pick_decoder(&mut self, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        self.selected = None;
+        self.marked.clear();
+        self.decoder_pick = Some(name);
+        cx.notify();
+    }
+
+    /// Adds the project's decoder named `name` after its inputs, or shows
+    /// the one the view has.
+    fn add_decoder(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(d) = self
+            .doc
+            .read(cx)
+            .project_decoders()
+            .into_iter()
+            .find(|d| d.spec.name == name)
+        else {
+            return;
+        };
+        if d.misfit.is_some() {
+            return;
+        }
+        self.doc.update(cx, |doc, cx| {
+            if d.in_view {
+                doc.reveal_decoder(name);
+            } else if let Err(e) = doc.add_decoder(d.spec, None, cx) {
+                log::warn!("cannot add the project's decoder: {e:#}");
+            }
+            cx.notify();
+        });
+    }
+
+    /// The decoders of the project file, under a header that folds them.
+    /// Nothing without a project file that has decoders.
+    fn render_decoders(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let all = self.doc.read(cx).project_decoders().len();
+        if all == 0 {
+            return None;
+        }
+        let decoders = self.shown_decoders(cx);
+        let theme = cx.theme().clone();
+        let open = self.decoders_open;
+        let count = if decoders.len() == all {
+            all.to_string()
+        } else {
+            format!("{} of {all}", decoders.len())
+        };
+        let header = h_flex()
+            .id("decoders-header")
+            .flex_none()
+            .h(px(ROW_HEIGHT))
+            .px_2()
+            .gap_1p5()
+            .items_center()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.decoders_open = !this.decoders_open;
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall(),
+            )
+            .child("Decoders")
+            .child(div().text_xs().font_weight(FontWeight::NORMAL).child("from weft.toml"))
+            .child(div().ml_auto().font_weight(FontWeight::NORMAL).child(count));
+        let rows = decoders.into_iter().enumerate().map(|(ix, d)| {
+            let name: SharedString = d.spec.name.clone().into();
+            let picked = self.decoder_pick.as_ref() == Some(&name);
+            let fits = d.misfit.is_none();
+            let tip: SharedString = match (&d.misfit, d.in_view) {
+                (Some(why), _) => format!("Cannot decode this file: {why}").into(),
+                (None, true) => "In the view. Double-click to show it.".into(),
+                (None, false) => "Double-click or drag to add it.".into(),
+            };
+            let drag = (fits && !d.in_view).then(|| DecoderDrag {
+                spec: d.spec.clone(),
+                label: name.clone(),
+            });
+            let (pick_name, add_name, menu_name) = (name.clone(), name.clone(), name.clone());
+            h_flex()
+                .id(("decoder-item", ix))
+                .h(px(ROW_HEIGHT))
+                .w_full()
+                .pl(px(6.))
+                .pr_2()
+                .gap_1p5()
+                .items_center()
+                .text_sm()
+                .rounded(theme.radius)
+                .when(picked, |r| r.bg(theme.list_active))
+                .when(!picked, |r| r.hover(|s| s.bg(theme.list_hover)))
+                .when(!fits, |r| r.opacity(0.5))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.pick_decoder(pick_name.clone(), window, cx);
+                        if ev.click_count >= 2 {
+                            this.add_decoder(&add_name, cx);
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        this.pick_decoder(menu_name.clone(), window, cx)
+                    }),
+                )
+                .when_some(drag, |row, drag| {
+                    row.on_drag(drag, |d: &DecoderDrag, _, _, cx| {
+                        cx.new(|_| DragPreview(d.label.clone()))
+                    })
+                })
+                .child(Icon::new(Lucide::Binary).xsmall().text_color(theme.cyan))
+                .child(
+                    div()
+                        .truncate()
+                        .when(d.in_view, |t| t.text_color(theme.blue))
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(kind_label(&d.spec).to_string()),
+                )
+        });
+        let panel = cx.entity();
+        Some(
+            v_flex()
+                .flex_none()
+                .max_h(relative(0.4))
+                .border_t_1()
+                .border_color(theme.sidebar_border)
+                .child(header)
+                .when(open, |section| {
+                    section.child(
+                        v_flex()
+                            .id("decoder-list")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_1()
+                            .pb_1()
+                            .children(rows)
+                            .context_menu(move |menu, _, cx| decoder_menu(menu, &panel, cx)),
+                    )
+                }),
+        )
+    }
+
     /// Drags the marked set when the row is part of it, otherwise just the row.
     fn drag_payload(&self, var: VarId, label: SharedString) -> VarDrag {
         if self.marked.contains(&var) && self.marked.len() > 1 {
@@ -648,6 +851,41 @@ fn item_menu(menu: PopupMenu, panel: &Entity<HierarchyPanel>, cx: &App) -> Popup
         PopupMenuItem::new("Copy Path")
             .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))),
     )
+}
+
+/// The context menu of a decoder in the list.
+fn decoder_menu(menu: PopupMenu, panel: &Entity<HierarchyPanel>, cx: &App) -> PopupMenu {
+    let this = panel.read(cx);
+    let Some(name) = this.decoder_pick.clone() else {
+        return menu;
+    };
+    let Some(d) = this
+        .doc
+        .read(cx)
+        .project_decoders()
+        .into_iter()
+        .find(|d| d.spec.name == name.as_ref())
+    else {
+        return menu;
+    };
+    let panel = panel.clone();
+    let add = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+        panel.update(cx, |this, cx| this.add_decoder(&name, cx));
+    };
+    match (&d.misfit, d.in_view) {
+        (Some(_), _) => menu.item(PopupMenuItem::new("Does Not Fit This File").disabled(true)),
+        (None, true) => menu.item(PopupMenuItem::new("Show in View").on_click(add)),
+        (None, false) => menu.item(PopupMenuItem::new("Add to View").on_click(add)),
+    }
+}
+
+/// The kind a decoder list entry shows, as weft.toml names it.
+fn kind_label(spec: &DecoderSpec) -> &str {
+    if spec.is_program() {
+        weft_core::derive::PROGRAM
+    } else {
+        &spec.kind
+    }
 }
 
 fn var_icon(kind: VarKind, encoding: Encoding, theme: &gpui_kit::component::Theme) -> impl IntoElement {
@@ -774,6 +1012,7 @@ impl Render for HierarchyPanel {
                         move |menu, _, cx| item_menu(menu, &panel, cx)
                     }),
             )
+            .children(self.render_decoders(cx))
             .child(
                 h_flex()
                     .px_3()

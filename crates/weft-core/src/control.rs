@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::derive::DecoderSpec;
 use crate::filter::FilterSpec;
 use crate::model::{Hierarchy, ScopeId, Time, VarId};
 use crate::timefmt::TimeFormat;
@@ -22,7 +23,7 @@ use crate::viewport::Span;
 
 /// Bumped on every change a client or server of the previous version would
 /// misread.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -52,7 +53,7 @@ pub enum Command {
     /// Scopes come in as groups, with their submodules when `recursive`.
     /// `all` allows imports larger than the app's usual limit. With `map`,
     /// the value map file is loaded first and the added rows use it, and so
-    /// with `filter`, which also counts as allowed to run.
+    /// with `filter`.
     Add {
         paths: Vec<String>,
         #[serde(default)]
@@ -98,12 +99,21 @@ pub enum Command {
         rows: Vec<String>,
     },
     /// Starts a value filter in the view, or starts it again. The signal
-    /// rows whose path matches `rows` use it from then on. A filter asked for
-    /// here counts as allowed to run.
+    /// rows whose path matches `rows` use it from then on. Like every program
+    /// it runs only where the folder is trusted, and the reply warns while it
+    /// waits.
     Filter {
         filter: FilterSpec,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rows: Vec<String>,
+    },
+    /// Adds a decoder to the view, or changes the one of the same name. An
+    /// empty name gets a free one. A kind that is neither built in nor
+    /// [`crate::derive::PROGRAM`] names a decoder of the project file, and
+    /// the inputs and params given here go over its own. A program runs once
+    /// its folder is trusted, and the reply warns while it waits.
+    Decode {
+        decoder: DecoderSpec,
     },
 }
 
@@ -524,6 +534,16 @@ mod tests {
             filter: Some(spec),
         });
         assert_eq!(decode::<Request>(&encode(&add_filter)).unwrap(), add_filter);
+        let decode_uart: Request = decode(
+            r#"{"cmd":"decode","decoder":{"name":"","kind":"uart","inputs":{"line":"top.tx"},"params":{"baud":9600}}}"#,
+        )
+        .unwrap();
+        let Command::Decode { decoder } = &decode_uart.command else {
+            panic!("{decode_uart:?}")
+        };
+        assert_eq!(decoder.inputs["line"], "top.tx");
+        assert_eq!(decoder.params["baud"], crate::derive::ParamValue::Int(9600));
+        assert_eq!(decode::<Request>(&encode(&decode_uart)).unwrap(), decode_uart);
     }
 
     #[test]

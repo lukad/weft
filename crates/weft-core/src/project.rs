@@ -1,5 +1,5 @@
-//! The project file, `weft.toml`: value maps and filters for every waveform
-//! in its folder and the folders below it. Kept with the code that writes
+//! The project file, `weft.toml`: value maps, filters and decoders for
+//! every waveform in its folder and the folders below it. Kept with the code that writes
 //! the waveforms, it gives everyone who works on it the same value names,
 //! on every simulation run, without setting up a view first.
 //!
@@ -12,6 +12,18 @@
 //! program = "python3"
 //! args = ["tools/rv-disasm.py", "--elf=./build/fw.elf"]
 //! signals = ["top.cpu.**.instr_q"]
+//!
+//! [[decoders]]
+//! name = "console"
+//! kind = "uart"
+//! inputs = { line = "top.uart.tx" }
+//! params = { baud = 1000000 }
+//!
+//! [[decoders]]
+//! name = "frames"
+//! program = "python3"
+//! args = ["tools/frames.py"]
+//! inputs = { clk = "top.clk", data = "top.link.data" }
 //! ```
 //!
 //! Paths are relative to the project file. In filter arguments, one that
@@ -19,18 +31,25 @@
 //! and another one is a path when it names a file that is. A map's `signals`
 //! add to those of its own `# signals:` lines.
 //!
+//! A decoder with a `program` is a decoder program, see
+//! [`crate::derive::program`]. Decoders show in a view once it adds them by
+//! name, from the sidebar's decoder list, the Add Decoder dialog or with
+//! `weft decode NAME`. The view keeps the name, so it follows edits here.
+//!
 //! A row on automatic, which only a bus can be, takes its value names from
 //! the first of these whose signals take it in: the view's maps, the view's
 //! filters, the project's maps, the project's filters. A filter that is not
-//! running, because it is starting, failed or is not allowed to run, is
-//! passed over.
+//! running, because it is starting, failed or waits for its folder to be
+//! trusted, is passed over.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::control::path_matches;
+use crate::derive::{self, DecoderSpec, ParamValue};
 use crate::filter::{FilterRadix, FilterSpec, find_program};
 use crate::mapping::ValueMap;
 use crate::view_file::{Find, resolve, resolve_filter};
@@ -44,6 +63,8 @@ pub struct Project {
     pub path: PathBuf,
     pub maps: Vec<ProjectMap>,
     pub filters: Vec<FilterSpec>,
+    /// Decoders a view can add by name.
+    pub decoders: Vec<DecoderSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +90,23 @@ struct File {
     maps: Vec<MapEntry>,
     #[serde(default)]
     filters: Vec<FilterEntry>,
+    #[serde(default)]
+    decoders: Vec<DecoderEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecoderEntry {
+    name: String,
+    /// A built-in kind. Left out for a decoder with a program.
+    kind: Option<String>,
+    #[serde(default)]
+    inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    params: BTreeMap<String, ParamValue>,
+    program: Option<PathBuf>,
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +165,7 @@ impl Project {
             path: path.to_path_buf(),
             maps: Vec::new(),
             filters: Vec::new(),
+            decoders: Vec::new(),
         };
         for entry in file.maps {
             if entry.path.as_os_str().is_empty() {
@@ -165,6 +204,13 @@ impl Project {
             }
             project.filters.push(spec);
         }
+        for entry in file.decoders {
+            let decoder = decoder_entry(entry, path, find)?;
+            if project.decoder(&decoder.name).is_some() {
+                bail!("two decoders are named {}", decoder.name);
+            }
+            project.decoders.push(decoder);
+        }
         Ok(project)
     }
 
@@ -177,6 +223,58 @@ impl Project {
     pub fn filter(&self, name: &str) -> Option<&FilterSpec> {
         self.filters.iter().find(|f| f.name() == name)
     }
+
+    /// The project's decoder named `name`.
+    pub fn decoder(&self, name: &str) -> Option<&DecoderSpec> {
+        self.decoders.iter().find(|d| d.name == name)
+    }
+}
+
+/// A decoder of the project file, checked as far as it can be without a
+/// waveform: a valid name, and a known kind or a program.
+fn decoder_entry(entry: DecoderEntry, path: &Path, find: Find) -> Result<DecoderSpec> {
+    let name = entry.name.trim().to_string();
+    if !derive::is_valid_name(&name) {
+        bail!("\"{name}\" cannot name a decoder, use letters, digits, _ and - only");
+    }
+    // `weft decode NAME` takes a kind before a project decoder.
+    if derive::kind(&name).is_some() || name == derive::PROGRAM {
+        bail!("{name} is a kind of decoder, so it cannot name one of the project");
+    }
+    let kind = match (entry.kind, &entry.program) {
+        (None, Some(_)) => derive::PROGRAM.to_string(),
+        (Some(kind), Some(_)) if kind != derive::PROGRAM => {
+            bail!("decoder {name} has a program, so its kind is program, not {kind}")
+        }
+        (Some(kind), _) => kind,
+        (None, None) => bail!("decoder {name} needs a kind, such as uart, or a program"),
+    };
+    let program = match entry.program {
+        Some(program) if program.as_os_str().is_empty() => bail!("decoder {name} has an empty program"),
+        Some(program) => {
+            let mut spec = FilterSpec::new(program);
+            spec.args = entry.args;
+            resolve_filter(&mut spec, path, find);
+            Some(spec)
+        }
+        None if kind == derive::PROGRAM => bail!("decoder {name} needs a program"),
+        None if !entry.args.is_empty() => bail!("decoder {name} has args but no program"),
+        None => None,
+    };
+    if program.is_none() && derive::kind(&kind).is_none() {
+        let kinds: Vec<&str> = derive::kinds().iter().map(|k| k.key()).collect();
+        bail!(
+            "decoder {name} has the kind {kind}, which is none of {}",
+            kinds.join(", ")
+        );
+    }
+    Ok(DecoderSpec {
+        name,
+        kind,
+        program,
+        inputs: entry.inputs,
+        params: entry.params,
+    })
 }
 
 /// Signal globs as written, without blanks.
@@ -282,6 +380,30 @@ mod tests {
         assert!(!disasm.applies_to("top.cpu.core0.instr_addr"));
         assert_eq!(direct.program, root.join("tools/rv-disasm.py"));
         std::fs::remove_dir_all(root).unwrap();
+
+        let decoders = r#"
+            [[decoders]]
+            name = "console"
+            kind = "uart"
+            inputs = { line = "top.uart.tx" }
+            params = { baud = 1000000, parity = "even" }
+
+            [[decoders]]
+            name = "frames"
+            program = "python3"
+            args = ["tools/frames.py"]
+            inputs = { clk = "top.clk" }
+        "#;
+        let project = Project::parse(decoders, &file, &find).unwrap();
+        let console = project.decoder("console").unwrap();
+        assert_eq!(console.kind, "uart");
+        assert_eq!(console.params.get("baud"), Some(&ParamValue::Int(1_000_000)));
+        let frames = project.decoder("frames").unwrap();
+        assert!(frames.is_program());
+        let program = frames.program.as_ref().unwrap();
+        assert_eq!(program.program, python);
+        // Not there, so not made a path.
+        assert_eq!(program.args, ["tools/frames.py"]);
     }
 
     #[test]
@@ -306,6 +428,16 @@ mod tests {
         assert_eq!(
             project.filter("rv64").map(|f| f.args.as_slice()),
             Some(&["64".to_string()][..])
+        );
+        let dup = "[[decoders]]\nname = \"a\"\nkind = \"uart\"\n[[decoders]]\nname = \"a\"\nkind = \"spi\"\n";
+        assert_eq!(error(dup), "two decoders are named a");
+        assert!(error("[[decoders]]\nname = \"a\"\n").contains("needs a kind"));
+        assert!(error("[[decoders]]\nname = \"a\"\nkind = \"can\"\n").contains("none of handshake, uart, spi, i2c"));
+        assert!(error("[[decoders]]\nname = \"a\"\nkind = \"program\"\n").contains("needs a program"));
+        assert!(error("[[decoders]]\nname = \"a b\"\nkind = \"uart\"\n").contains("cannot name a decoder"));
+        assert!(error("[[decoders]]\nname = \"uart\"\nkind = \"uart\"\n").contains("uart is a kind of decoder"));
+        assert!(
+            error("[[decoders]]\nname = \"a\"\nkind = \"uart\"\nprogram = \"/t/x\"\n").contains("its kind is program")
         );
         // An empty file is a project without maps or filters.
         let empty = Project::parse("", file, &no_path).unwrap();

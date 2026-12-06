@@ -1,0 +1,77 @@
+$date
+  2026-12-05
+$end
+$version
+  handwritten for weft tests: a valid/ready stream
+$end
+$timescale 1ns $end
+$scope module top $end
+$var wire 1 ! clk $end
+$scope module stream $end
+$var wire 1 " valid $end
+$var wire 1 # ready $end
+$var wire 8 $ data [7:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+0"
+0#
+b0 $
+$end
+#5
+1!
+#10
+0!
+#12
+1"
+#15
+1!
+b10100001 $
+#20
+0!
+#22
+1#
+#25
+1!
+b10110010 $
+#30
+0!
+#35
+1!
+b11000011 $
+#40
+0!
+#42
+0#
+#45
+1!
+b11010100 $
+#50
+0!
+#52
+0"
+#55
+1!
+#60
+0!
+#62
+1#
+#65
+1!
+#70
+0!
+#75
+1!
+#80
+0!
+#85
+1!
+#90
+0!
+#95
+1!
+#100
+0!

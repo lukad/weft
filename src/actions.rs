@@ -14,6 +14,8 @@ actions!(
         SaveViewAs,
         LoadValueMap,
         LoadValueFilter,
+        AddDecoder,
+        FolderTrust,
         CloseFile,
         OpenPreferences,
         ToggleTheme,

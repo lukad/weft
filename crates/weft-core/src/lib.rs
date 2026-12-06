@@ -4,6 +4,7 @@
 
 pub mod analog;
 pub mod control;
+pub mod derive;
 pub mod filter;
 pub mod format;
 pub mod formats;
@@ -19,6 +20,7 @@ pub mod view_file;
 pub mod viewport;
 
 pub use analog::{Analog, Envelope, Interpolation, Scale};
+pub use derive::{DecoderSpec, DerivedSignal};
 pub use filter::{Filter, FilterRadix, FilterSpec};
 pub use format::{Format, FormatContext, Gray, ValueNames};
 pub use mapping::{Label, MapColor, ValueMap};

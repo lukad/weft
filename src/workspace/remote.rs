@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 use weft_core::control::{self, Command, Match, Reply};
+use weft_core::derive::DecoderSpec;
 use weft_core::mapping::Warning;
 use weft_core::model::Hierarchy;
 use weft_core::view_file::{self, ViewFile};
@@ -17,9 +18,9 @@ use weft_core::{FilterSpec, Time, VarId, Waveform};
 use super::{Workspace, group_thousands};
 use crate::control::ControlRequest;
 use crate::control::server::lock;
-use crate::document::{Document, NamesChoice, OutlineItem, Row, map_name};
-use crate::settings::Store;
+use crate::document::{Document, NamesChoice, OutlineItem, Row, Untrusted, map_name};
 use crate::ui::hierarchy::{LARGE_IMPORT, scope_outline};
+use crate::ui::trust_dialog::home_relative;
 
 impl Workspace {
     /// Applies a command. Ones that need the file wait while it loads, and
@@ -103,6 +104,10 @@ impl Workspace {
             Command::Filter { filter, rows } => {
                 let (filter, rows) = (filter.clone(), rows.clone());
                 load_filter(doc, filter, rows, request, cx);
+            }
+            Command::Decode { decoder } => {
+                let decoder = decoder.clone();
+                request.answer(add_decoder(doc, decoder, cx).unwrap_or_else(Reply::error));
             }
             Command::Reload => {
                 self.reload(window, cx);
@@ -204,6 +209,7 @@ fn apply(d: &mut Document, command: &Command) -> Result<Reply, String> {
         | Command::Add { .. }
         | Command::Map { .. }
         | Command::Filter { .. }
+        | Command::Decode { .. }
         | Command::View { .. }
         | Command::Reload => {
             return Err("this command is handled elsewhere".into());
@@ -265,8 +271,8 @@ enum Names {
 
 /// Matches the patterns off the UI thread, then adds what they found. With
 /// a map or filter, it is loaded and the rows use it, in one undo step.
-/// When the add fails, the map or filter stays out. A filter asked for here
-/// counts as allowed to run.
+/// When the add fails, the map or filter stays out. A filter waits where the
+/// folder is not trusted, and the reply warns about it.
 fn add(
     doc: Entity<Document>,
     paths: Vec<String>,
@@ -335,16 +341,16 @@ fn add(
                     .map(|warnings| with_map_warnings(reply.take(), &name, &warnings))
             }
             Names::Filter(spec) => {
-                let task = cx.update(|cx| {
-                    Store::allow_filter(cx, &spec);
+                let task = doc.update(cx, |d, cx| {
                     let choice = NamesChoice::Filter(spec.clone());
-                    doc.update(cx, |d, cx| d.load_filter(spec, move |d, cx| then(d, choice, cx), cx))
+                    let task = d.load_filter(spec.clone(), move |d, cx| then(d, choice, cx), cx);
+                    (task, untrusted_filter(d, &spec))
                 });
-                let Ok(task) = task else {
+                let Ok((task, waits)) = task else {
                     request.answer(Reply::error("the file was closed"));
                     return;
                 };
-                task.await.map(|()| reply.take())
+                task.await.map(|()| with_warning(reply.take(), waits))
             }
         };
         request.answer(answer.unwrap_or_else(|e| Reply::error(format!("{e:#}"))));
@@ -398,9 +404,9 @@ fn apply_view(doc: Entity<Document>, path: PathBuf, request: ControlRequest, cx:
 }
 
 /// Starts a value filter, points the rows matching `rows` at it, and
-/// answers once it runs. A filter asked for here counts as allowed to run.
+/// answers once it runs, or with a warning when it waits for the folder to
+/// be trusted.
 fn load_filter(doc: Entity<Document>, spec: FilterSpec, rows: Vec<String>, request: ControlRequest, cx: &mut App) {
-    Store::allow_filter(cx, &spec);
     let reply = Rc::new(RefCell::new(Reply::ok()));
     let out = reply.clone();
     let choice = NamesChoice::Filter(spec.clone());
@@ -408,14 +414,60 @@ fn load_filter(doc: Entity<Document>, spec: FilterSpec, rows: Vec<String>, reque
         *out.borrow_mut() = point_rows(d, &rows, choice);
         true
     };
-    let task = doc.update(cx, |d, cx| d.load_filter(spec, then, cx));
+    let (task, waits) = doc.update(cx, |d, cx| {
+        let task = d.load_filter(spec.clone(), then, cx);
+        (task, untrusted_filter(d, &spec))
+    });
     cx.spawn(async move |_| {
         request.answer(match task.await {
-            Ok(()) => reply.take(),
+            Ok(()) => with_warning(reply.take(), waits),
             Err(e) => Reply::error(format!("{e:#}")),
         });
     })
     .detach();
+}
+
+/// Adds a decoder, or changes the one of its name. One of the project file
+/// stands in for a kind Weft does not know. Warns when its program waits for
+/// the folder to be trusted.
+fn add_decoder(doc: Entity<Document>, asked: DecoderSpec, cx: &mut App) -> Result<Reply, String> {
+    let spec = doc.read(cx).decoder_from(asked)?;
+    doc.update(cx, |d, cx| {
+        let name = spec.name.clone();
+        // One whose rows were removed is not in the way.
+        d.prune_decoders();
+        if d.decoder(&name).is_some() {
+            d.replace_decoder(&name, spec, cx)
+        } else {
+            d.add_decoder(spec, None, cx)
+        }
+        .map_err(|e| format!("{e:#}"))?;
+        let waits = untrusted(d, |u| u.what == "Decoder" && u.name == name);
+        Ok(with_warning(Reply::ok(), waits))
+    })
+}
+
+/// Says that the value filter `spec` did not run, as its folder is not
+/// trusted.
+fn untrusted_filter(d: &Document, spec: &FilterSpec) -> Option<String> {
+    untrusted(d, |u| u.what == "Value filter" && u.program == *spec)
+}
+
+/// Says that the first program `is` picks did not run, as its folder is
+/// not trusted. The window asks about the folder.
+fn untrusted(d: &Document, is: impl Fn(&Untrusted) -> bool) -> Option<String> {
+    let u = d.untrusted().into_iter().find(is)?;
+    Some(format!(
+        "{} {} does not run until you trust {}, Weft asks about it in its window",
+        u.what.to_lowercase(),
+        u.name,
+        home_relative(&u.root)
+    ))
+}
+
+fn with_warning(mut reply: Reply, warning: Option<String>) -> Reply {
+    reply.warnings.extend(warning);
+    reply
 }
 
 /// Adds the lines a map file had to skip to a reply, so the command fails

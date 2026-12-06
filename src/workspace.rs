@@ -18,7 +18,6 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::control::{Instance, PROTOCOL};
-use weft_core::filter::shown;
 use weft_core::source::FileStamp;
 use weft_core::view_file::{self, ViewFile};
 use weft_core::{FilterSpec, OpenOptions, Progress, Project, Waveform};
@@ -30,7 +29,8 @@ use crate::document::{Document, DocumentEvent, NamesChoice, project_problem};
 use crate::settings::{Settings, Store, ThemePreference};
 use crate::ui::hierarchy::HierarchyPanel;
 use crate::ui::markers::markers_button;
-use crate::ui::wave_view::{WaveView, load_filter_dialog, load_map_dialog};
+use crate::ui::trust_dialog;
+use crate::ui::wave_view::{WaveView, add_decoder_dialog, load_filter_dialog, load_map_dialog};
 use crate::watch::FileWatcher;
 use crate::{menus, theme};
 
@@ -93,9 +93,11 @@ pub struct Workspace {
     load_waiters: Vec<ControlRequest>,
     /// Remote commands that arrived during a load, run after it.
     queued: Vec<ControlRequest>,
-    /// The user is being asked whether to run value filters.
-    asking_filters: bool,
+    /// The folder trust dialog is open.
+    asking_trust: bool,
     _doc_subscriptions: Vec<Subscription>,
+    /// Runs or stops programs as the trusted folders change.
+    _trust: Subscription,
     _ticker: Option<Task<()>>,
 }
 
@@ -153,8 +155,9 @@ impl Workspace {
             })),
             load_waiters: Vec::new(),
             queued: Vec::new(),
-            asking_filters: false,
+            asking_trust: false,
             _doc_subscriptions: Vec::new(),
+            _trust: cx.observe_global::<trust_dialog::TrustChanged>(|this, cx| this.trust_changed(cx)),
             _ticker: None,
         }
     }
@@ -416,8 +419,10 @@ impl Workspace {
                     }
                     match (view.map(|v| *v), remembered) {
                         (Some((view, view_path)), _) => {
-                            d.apply_view(&view, cx);
+                            // First, as the programs it names may run when
+                            // its folder is trusted.
                             d.view_path = Some(view_path);
+                            d.apply_view(&view, cx);
                         }
                         (None, Some(view)) => d.apply_view(&view, cx),
                         (None, None) => {}
@@ -431,9 +436,9 @@ impl Workspace {
                 self.hierarchy = Some(cx.new(|cx| HierarchyPanel::new(doc.clone(), window, cx)));
                 self.waves = Some(cx.new(|cx| WaveView::new(doc.clone(), window, cx)));
                 self.doc = Some(doc);
-                // The view applied above may bring filters, before anyone
-                // listened to the document.
-                self.ask_to_run_filters(window, cx);
+                // The view applied above may bring filters and decoder
+                // programs, before anyone listened to the document.
+                self.ask_to_trust(false, window, cx);
                 Store::add_recent(cx, &path);
                 menus::set(cx);
                 self.watch(&path, window, cx);
@@ -461,79 +466,91 @@ impl Workspace {
             DocumentEvent::Reloaded => self.ensure_ticker(cx),
             DocumentEvent::SourceChanged => self.source_changed(window, cx),
             DocumentEvent::MapProblems { name, problems } => map_problems(name, problems, window, cx),
-            DocumentEvent::FilterProblem { message } | DocumentEvent::ProjectProblem { message } => {
+            DocumentEvent::FilterProblem { message }
+            | DocumentEvent::ProjectProblem { message }
+            | DocumentEvent::DecoderProblem { message } => {
                 window.push_notification(Notification::warning(message.clone()), cx);
             }
-            DocumentEvent::FiltersBlocked => self.ask_to_run_filters(window, cx),
+            DocumentEvent::ProgramsBlocked => self.ask_to_trust(false, window, cx),
             DocumentEvent::SearchReady => {}
         }
     }
 
-    /// Asks whether to run the value filters a view brought that the user
-    /// has not allowed yet. One question at a time, and each filter once.
-    /// Filters that may run are remembered, so the same view later opens
-    /// without asking.
-    fn ask_to_run_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.asking_filters {
+    /// Asks whether to trust the folders that views and project files
+    /// named programs from, which did not run. Asks once for what a file
+    /// brings, or with `always` as the user asks, then also about a folder
+    /// that is trusted, which the user may stop trusting.
+    pub fn ask_to_trust(&mut self, always: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking_trust {
             return;
         }
         let Some(doc) = self.doc.clone() else {
             return;
         };
-        let specs = doc.update(cx, |d, _| d.filters_to_ask());
-        if specs.is_empty() {
+        let new = doc.update(cx, |d, _| d.take_unasked());
+        if !new && !always {
             return;
         }
-        let message = match specs.as_slice() {
-            [one] => format!("Run the value filter {}?", one.name()),
-            many => format!("Run {} value filters?", many.len()),
+        let d = doc.read(cx);
+        let programs = d.untrusted();
+        let ask = if programs.is_empty() {
+            let roots = d.trust_roots();
+            let state = &Store::global(cx).state;
+            let trusted = roots
+                .iter()
+                .find_map(|r| Some((r.clone(), state.trusted_parent(r)?.to_path_buf())));
+            match trusted {
+                Some((root, by)) => trust_dialog::Ask::Trusted { root, by },
+                None => trust_dialog::Ask::Restricted {
+                    roots: roots.into_iter().take(1).collect(),
+                    programs,
+                },
+            }
+        } else {
+            let mut roots: Vec<PathBuf> = Vec::new();
+            for p in &programs {
+                if !roots.contains(&p.root) {
+                    roots.push(p.root.clone());
+                }
+            }
+            trust_dialog::Ask::Restricted { roots, programs }
         };
-        let commands: Vec<String> = specs.iter().map(|s| s.command_line()).collect();
-        let (from_project, project_file) = {
-            let d = doc.read(cx);
-            let from: Vec<bool> = specs.iter().map(|s| d.is_project_filter(s)).collect();
-            // Folder names may come from anyone, as the filters do.
-            let file = d
-                .project
-                .as_ref()
-                .map(|p| shown(&p.path.to_string_lossy()).into_owned());
-            (from, file)
-        };
-        let source = match (project_file, from_project.iter().filter(|p| **p).count()) {
-            (Some(file), n) if n == specs.len() => format!("The project file {file} names"),
-            (Some(file), n) if n > 0 => format!("The view and the project file {file} name"),
-            _ => "The view names".to_string(),
-        };
-        let detail = format!(
-            "{source} {} to turn values into names:\n\n{}\n\nOnly run programs you trust. Once allowed, \
-             a program runs without asking.",
-            if specs.len() == 1 { "a program" } else { "programs" },
-            commands.join("\n")
-        );
-        self.asking_filters = true;
-        let answers = [PromptButton::ok("Run"), PromptButton::cancel("Don't Run")];
-        let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &answers, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let run = answer.await == Ok(0);
-            this.update_in(cx, |this, window, cx| {
-                this.asking_filters = false;
-                if run {
-                    for spec in &specs {
-                        Store::allow_filter(cx, spec);
-                    }
-                    doc.update(cx, |d, cx| d.allow_filters(&specs, cx));
-                } else {
-                    // Not asked again, also when the view opens next time.
-                    for spec in &specs {
-                        Store::deny_filter(cx, spec);
+        self.asking_trust = true;
+        let closed_this = cx.entity().downgrade();
+        let answered = move |answer: trust_dialog::Answer, _: &mut Window, cx: &mut App| {
+            match answer {
+                trust_dialog::Answer::Trust(folders) => {
+                    for f in &folders {
+                        Store::trust_folder(cx, f);
                     }
                 }
-                // More may have come while the question was open.
-                this.ask_to_run_filters(window, cx);
-            })
-            .ok();
-        })
-        .detach();
+                trust_dialog::Answer::StopTrusting(folder) => Store::stop_trusting(cx, &folder),
+            }
+            // Every window runs or stops what trust lets run, as their
+            // files may be from that folder too.
+            trust_dialog::trust_changed(cx);
+        };
+        let closed = move |window: &mut Window, cx: &mut App| {
+            closed_this
+                .update(cx, |this, cx| {
+                    this.asking_trust = false;
+                    // More may have come while the dialog was open.
+                    cx.defer_in(window, |this, window, cx| this.ask_to_trust(false, window, cx));
+                })
+                .ok();
+        };
+        trust_dialog::open(ask, answered, closed, window, cx);
+    }
+
+    /// The trusted folders changed, maybe in another window: runs what may
+    /// run now and stops what may not.
+    fn trust_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(doc) = &self.doc {
+            doc.update(cx, |d, cx| {
+                d.run_trusted(cx);
+                d.restrict(cx);
+            });
+        }
     }
 
     /// A signal fetch found the file rewritten or gone, so the rows it was
@@ -957,7 +974,7 @@ impl Workspace {
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let mut left = h_flex().gap_4().items_center();
-        let mut right = h_flex().gap_4();
+        let mut right = h_flex().gap_4().items_center();
         if let Some(doc) = &self.doc {
             // The browser toggle sits under the browser, the same on every
             // platform, clear of the traffic lights and the in-window menus.
@@ -998,8 +1015,23 @@ impl Workspace {
                         .child("Click the waves to place the cursor, shift-click for a baseline"),
                 );
             }
+            // Programs from an untrusted folder did not run.
+            if doc.is_restricted() {
+                right = right.child(
+                    Button::new("restricted")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::ShieldAlert)
+                        .label("Restricted")
+                        .text_color(theme.warning)
+                        .tooltip("Programs this folder's files name did not run. Click to trust the folder.")
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(FolderTrust), cx)),
+                );
+            }
             if doc.is_loading_signals() {
                 right = right.child(div().text_color(theme.muted_foreground).child("Loading signals..."));
+            } else if doc.is_decoding() {
+                right = right.child(div().text_color(theme.muted_foreground).child("Decoding..."));
             }
             let meta = &doc.wave.meta;
             right = right
@@ -1117,6 +1149,22 @@ impl Render for Workspace {
                     true
                 };
                 load_filter_dialog(doc, row.is_none(), then, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FolderTrust, window, cx| {
+                this.ask_to_trust(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AddDecoder, window, cx| {
+                let Some(doc) = this.doc.clone() else {
+                    return;
+                };
+                // The inputs start from the selected rows where their names tell.
+                let d = doc.read(cx);
+                let selected = if d.rows.iter().any(|r| r.selected) {
+                    d.selected_signals().iter().filter_map(|r| r.var()).collect()
+                } else {
+                    Vec::new()
+                };
+                add_decoder_dialog(doc, selected, window, cx);
             }))
             .on_action(cx.listener(|_, _: &ClearRecent, _, cx| {
                 Store::update_state(cx, |s| s.recent.clear());

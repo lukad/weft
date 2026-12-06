@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use weft_core::control::{Command, Instance, PROTOCOL, Reply};
+use weft_core::derive::{self, DecoderSpec, ParamValue};
 use weft_core::filter::find_in_path;
+use weft_core::project::Project;
 use weft_core::{FilterRadix, FilterSpec};
 
 use super::client::{Connection, Found, PickError, Selector, discover, normalize, pick};
@@ -141,6 +143,32 @@ pub enum Verb {
         /// Arguments for the program. Those that start with ./ or ../, and others that are files
         /// here, are passed as absolute paths, since the program runs in its own folder.
         #[arg(last = true, value_name = "ARGS")]
+        args: Vec<String>,
+    },
+    /// Add a decoder, or change the one of the same name. KIND is uart, spi, i2c, handshake,
+    /// program, or the name of a decoder in the project's weft.toml.
+    Decode {
+        /// The kind of decoder, or a decoder of weft.toml. Left out with --run.
+        #[arg(required_unless_present_any = ["run", "list"])]
+        kind: Option<String>,
+        /// Print the kinds of decoder with their inputs and settings, and the decoders of the
+        /// weft.toml for this folder.
+        #[arg(long, exclusive = true)]
+        list: bool,
+        /// The decoder's name, which its rows show. Without, Weft picks one.
+        #[arg(long)]
+        name: Option<String>,
+        /// The signal on an input, like line=top.uart.tx. Give it once for each input.
+        #[arg(short = 'i', long = "input", value_name = "PORT=PATH", value_parser = parse_pair)]
+        inputs: Vec<(String, String)>,
+        /// A setting, like baud=9600. Give it once for each setting.
+        #[arg(short = 's', long = "set", value_name = "NAME=VALUE", value_parser = parse_pair)]
+        params: Vec<(String, String)>,
+        /// Run this decoder program, by path or by name on PATH. Its arguments go after --.
+        #[arg(long, value_name = "PROGRAM")]
+        run: Option<String>,
+        /// Arguments for the program, passed as 'weft filter' passes them.
+        #[arg(last = true, value_name = "ARGS", requires = "run")]
         args: Vec<String>,
     },
     /// List the running Weft windows.
@@ -337,6 +365,19 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
                 .collect();
             vec![Command::Filter { filter, rows }]
         }
+        Verb::Decode { list: true, .. } => {
+            print!("{}", decoder_list());
+            return Ok(Plan::Exit(0));
+        }
+        Verb::Decode {
+            kind,
+            name,
+            inputs,
+            params,
+            run,
+            args,
+            ..
+        } => vec![decode_command(kind, name, inputs, params, run, args)?],
     };
     let mut found = running();
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
@@ -410,6 +451,65 @@ fn absolute(path: PathBuf) -> PathBuf {
 fn filter_command(words: &[String]) -> Result<FilterSpec, String> {
     let here = std::env::current_dir().map_err(|e| format!("no current folder: {e}"))?;
     FilterSpec::from_command(words, &here, |name| find_in_path(name, &std::env::var_os("PATH")?))
+}
+
+/// The kinds of decoder, then the decoders of the project file that a
+/// waveform in the current folder would use.
+fn decoder_list() -> String {
+    let mut out = derive::describe_kinds();
+    let here = std::env::current_dir().unwrap_or_default();
+    // Any file in this folder finds the project file a waveform here would.
+    let Some(path) = Project::find(&here.join(weft_core::project::FILE_NAME)) else {
+        return out;
+    };
+    match Project::load(&path) {
+        Ok(project) if project.decoders.is_empty() => {}
+        Ok(project) => {
+            out.push_str(&format!("\nDecoders of {}, added by name:\n", path.display()));
+            for d in &project.decoders {
+                out.push_str(&format!("{:<11}{}\n", d.name, d.kind));
+            }
+        }
+        Err(e) => out.push_str(&format!("\n{}: {e:#}\n", path.display())),
+    }
+    out
+}
+
+fn decode_command(
+    kind: Option<String>,
+    name: Option<String>,
+    inputs: Vec<(String, String)>,
+    params: Vec<(String, String)>,
+    run: Option<String>,
+    args: Vec<String>,
+) -> Result<Command, String> {
+    let kind = kind.unwrap_or_else(|| derive::PROGRAM.to_string());
+    let program = match run {
+        Some(_) if kind != derive::PROGRAM => {
+            return Err(format!(
+                "--run starts a decoder program, so leave out the kind {kind} or say program"
+            ));
+        }
+        Some(program) => Some(filter_command(&[vec![program], args].concat())?),
+        None if kind == derive::PROGRAM => return Err("a decoder program needs --run PROGRAM".into()),
+        None => None,
+    };
+    Ok(Command::Decode {
+        decoder: DecoderSpec {
+            name: name.unwrap_or_default(),
+            kind,
+            program,
+            inputs: inputs.into_iter().collect(),
+            params: params.into_iter().map(|(k, v)| (k, ParamValue::parse(&v))).collect(),
+        },
+    })
+}
+
+fn parse_pair(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.trim().is_empty() => Ok((k.trim().to_string(), v.trim().to_string())),
+        _ => Err(format!("\"{s}\" is not NAME=VALUE")),
+    }
 }
 
 fn parse_radix(s: &str) -> Result<FilterRadix, String> {
@@ -612,6 +712,7 @@ mod tests {
             name,
             signals,
             args,
+            ..
         }) = args.command
         else {
             panic!("not a filter command");
@@ -628,6 +729,81 @@ mod tests {
         );
         assert!(Args::try_parse_from(["weft", "filter", "f", "--radix", "b64"]).is_err());
         assert!(Args::try_parse_from(["weft", "add", "x", "--map", "m", "--filter", "f"]).is_err());
+    }
+
+    #[test]
+    fn decoders_take_inputs_settings_and_programs() {
+        let args = parse(&[
+            "decode",
+            "uart",
+            "-i",
+            "line=top.uart.tx",
+            "--set",
+            "baud=9600",
+            "-s",
+            "parity=even",
+            "--name",
+            "con",
+        ]);
+        let Some(Verb::Decode {
+            kind,
+            name,
+            inputs,
+            params,
+            run,
+            args,
+            ..
+        }) = args.command
+        else {
+            panic!("not a decode command");
+        };
+        let Command::Decode { decoder } = decode_command(kind, name, inputs, params, run, args).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(decoder.name, "con");
+        assert_eq!(decoder.kind, "uart");
+        assert_eq!(decoder.inputs["line"], "top.uart.tx");
+        assert_eq!(decoder.params["baud"], ParamValue::Int(9600));
+        assert_eq!(decoder.params["parity"], ParamValue::Str("even".into()));
+        assert_eq!(decoder.program, None);
+
+        let decode = |words: &[&str]| {
+            let Some(Verb::Decode {
+                kind,
+                name,
+                inputs,
+                params,
+                run,
+                args,
+                ..
+            }) = parse(words).command
+            else {
+                panic!("not a decode command");
+            };
+            decode_command(kind, name, inputs, params, run, args)
+        };
+        // A project decoder goes by its name, which the server looks up.
+        let Ok(Command::Decode { decoder }) = decode(&["decode", "console"]) else {
+            panic!()
+        };
+        assert_eq!((decoder.kind.as_str(), decoder.name.as_str()), ("console", ""));
+        assert!(decode(&["decode", "program"]).unwrap_err().contains("needs --run"));
+        assert!(
+            decode(&["decode", "spi", "--run", "x"])
+                .unwrap_err()
+                .contains("leave out the kind")
+        );
+        assert_eq!(ParamValue::parse("true"), ParamValue::Bool(true));
+        assert!(Args::try_parse_from(["weft", "decode", "uart", "-i", "line"]).is_err());
+        assert!(Args::try_parse_from(["weft", "decode"]).is_err());
+        // --list takes nothing else.
+        assert!(Args::try_parse_from(["weft", "decode", "--list"]).is_ok());
+        assert!(Args::try_parse_from(["weft", "decode", "--list", "uart"]).is_err());
+        let list = decoder_list();
+        assert!(
+            list.contains("  -s baud=       1 to 1000000000 baud, default 115200"),
+            "{list}"
+        );
     }
 
     /// An empty file the system takes for a program.

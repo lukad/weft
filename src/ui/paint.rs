@@ -590,7 +590,12 @@ fn paint_bit<'a>(
                 prev = None;
             }
             Segment::Stable { change, .. } => {
-                let logic = row.format.bit(signal.value(change).as_logic().unwrap_or(Logic::X));
+                let value = signal.value(change);
+                if value.is_gap() {
+                    prev = None;
+                    continue;
+                }
+                let logic = row.format.bit(value.as_logic().unwrap_or(Logic::X));
                 let level = match logic {
                     Logic::One | Logic::H => Level::High,
                     Logic::Zero | Logic::L => Level::Low,
@@ -742,6 +747,10 @@ fn paint_bus<'a>(
             Segment::Dense { .. } => c.dense(window, x0, x1, top, bottom, row.color),
             Segment::Stable { change, .. } => {
                 let value = signal.value(change);
+                // Between transactions there is nothing to draw.
+                if value.is_gap() {
+                    continue;
+                }
                 let unknown = value.unknown();
                 let slant = ((x1 - x0) / 2.0).min(3.0);
                 let pts = [
@@ -963,6 +972,7 @@ fn paint_analog(
         }
         let value = signal.value(k);
         match to_f64(&value, &row.format) {
+            None if value.is_gap() => trace.gap(window),
             None => {
                 let kind = value.unknown();
                 if let Some((a, b)) = trace.unknown(window, c.x(start as f64), c.x(end as f64), kind) {
@@ -1133,6 +1143,13 @@ impl Trace<'_> {
         self.area.add_polygon(&[pa, pb, ba, bb], true);
         self.used = true;
         self.last = Some((yb, yb));
+    }
+
+    /// Lifts the pen over a gap between transactions, which draws nothing.
+    fn gap(&mut self, window: &mut Window) {
+        self.flush(window);
+        self.last = None;
+        self.pen = None;
     }
 
     /// An x or z value from `x0` to `x1`. The trace breaks there. Returns

@@ -31,7 +31,9 @@ gpui_kit::assets::icon_assets!(
         Ruler,
         MoveHorizontal,
         Palette,
-        FolderOpen
+        FolderOpen,
+        ShieldAlert,
+        ShieldCheck
     ]
 );
 

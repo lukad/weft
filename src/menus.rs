@@ -64,6 +64,7 @@ fn menus(cx: &App) -> Vec<Menu> {
         MenuItem::separator(),
         MenuItem::action("Load Value Map...", LoadValueMap),
         MenuItem::action("Load Value Filter...", LoadValueFilter),
+        MenuItem::action("Folder Trust...", FolderTrust),
         MenuItem::separator(),
         MenuItem::action("Close File", CloseFile),
     ];
@@ -127,6 +128,8 @@ fn menus(cx: &App) -> Vec<Menu> {
             MenuItem::action("Ungroup", Ungroup),
             MenuItem::action("Collapse All Groups", CollapseAllGroups),
             MenuItem::action("Expand All Groups", ExpandAllGroups),
+            MenuItem::separator(),
+            MenuItem::action("Add Decoder...", AddDecoder),
             MenuItem::separator(),
             MenuItem::action("Remove Selected Rows", RemoveSelected),
         ]),

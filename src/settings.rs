@@ -2,12 +2,11 @@
 //! directory (`~/Library/Application Support/weft` on macOS).
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use gpui_kit::{App, Global};
 use serde::{Deserialize, Serialize};
+use weft_core::Radix;
 use weft_core::view_file::write_atomic;
-use weft_core::{FilterSpec, Radix};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -94,112 +93,32 @@ pub struct AppState {
     pub window: Option<WindowGeometry>,
     pub sidebar_width: Option<f32>,
     pub sidebar_hidden: bool,
-    /// Value filter commands the user started or allowed. A filter that a
-    /// view brings runs without asking only when it is one of these.
+    /// Folders whose views and project files may run the programs they
+    /// name, subfolders included. Elsewhere Weft is in restricted mode.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub allowed_filters: Vec<FilterCommand>,
-    /// Value filter commands the user chose not to run. A view that brings
-    /// one opens without asking again.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub denied_filters: Vec<FilterCommand>,
-}
-
-/// A program and its arguments, which the user allowed or chose not to run
-/// as a value filter.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FilterCommand {
-    pub program: PathBuf,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
-    /// Its real paths, looked up once, as checks run on the UI thread.
-    #[serde(skip)]
-    real: OnceLock<RealPaths>,
-}
-
-impl PartialEq for FilterCommand {
-    fn eq(&self, other: &Self) -> bool {
-        self.program == other.program && self.args == other.args
-    }
-}
-
-impl Eq for FilterCommand {}
-
-/// The real paths of a command's program and arguments, `None` for one
-/// that is no absolute path of a file that is there.
-#[derive(Clone, Debug)]
-struct RealPaths {
-    program: Option<PathBuf>,
-    args: Vec<Option<PathBuf>>,
-}
-
-impl RealPaths {
-    fn of(program: &Path, args: &[String]) -> Self {
-        let real = |p: &Path| p.is_absolute().then(|| dunce::canonicalize(p).ok()).flatten();
-        Self {
-            program: real(program),
-            args: args.iter().map(|a| real(Path::new(a))).collect(),
-        }
-    }
-}
-
-impl FilterCommand {
-    #[cfg(test)]
-    fn new(program: impl Into<PathBuf>, args: &[&str]) -> Self {
-        Self {
-            program: program.into(),
-            args: args.iter().map(|a| a.to_string()).collect(),
-            real: OnceLock::new(),
-        }
-    }
-
-    fn of(spec: &FilterSpec) -> Self {
-        Self {
-            program: spec.program.clone(),
-            args: spec.args.clone(),
-            real: OnceLock::new(),
-        }
-    }
-
-    /// Whether `spec` runs this command. A path may be written two ways, as
-    /// with `/tmp` and `/private/tmp`, and still be one file. `spec_real`
-    /// keeps the real paths of `spec` for the next command to check.
-    fn matches(&self, spec: &FilterSpec, spec_real: &OnceLock<RealPaths>) -> bool {
-        if self.program == spec.program && self.args == spec.args {
-            return true;
-        }
-        if self.args.len() != spec.args.len() {
-            return false;
-        }
-        let mine = self.real.get_or_init(|| RealPaths::of(&self.program, &self.args));
-        let theirs = spec_real.get_or_init(|| RealPaths::of(&spec.program, &spec.args));
-        let same = |a: &Path, b: &Path, x: &Option<PathBuf>, y: &Option<PathBuf>| a == b || (x.is_some() && x == y);
-        same(&self.program, &spec.program, &mine.program, &theirs.program)
-            && (self.args.iter().zip(&spec.args))
-                .zip(mine.args.iter().zip(&theirs.args))
-                .all(|((a, b), (x, y))| same(Path::new(a), Path::new(b), x, y))
-    }
+    pub trusted_folders: Vec<PathBuf>,
 }
 
 impl AppState {
-    /// Whether `spec` may run without asking. Only what runs counts: the
-    /// radix and name of a filter do not.
-    pub fn allows_filter(&self, spec: &FilterSpec) -> bool {
-        let real = OnceLock::new();
-        self.allowed_filters.iter().any(|c| c.matches(spec, &real))
+    /// The trusted folder that holds `folder`, maybe `folder` itself.
+    pub fn trusted_parent(&self, folder: &Path) -> Option<&Path> {
+        let real = real_folder(folder);
+        self.trusted_folders
+            .iter()
+            .filter(|t| real.starts_with(t))
+            .max_by_key(|t| t.components().count())
+            .map(PathBuf::as_path)
     }
 
-    /// Whether the user chose not to run `spec` and was not asked again.
-    pub fn denies_filter(&self, spec: &FilterSpec) -> bool {
-        let real = OnceLock::new();
-        !self.allowed_filters.iter().any(|c| c.matches(spec, &real))
-            && self.denied_filters.iter().any(|c| c.matches(spec, &real))
+    pub fn trusts(&self, folder: &Path) -> bool {
+        self.trusted_parent(folder).is_some()
     }
+}
 
-    /// Whether the user chose not to run `spec` at some point.
-    fn ever_denied(&self, spec: &FilterSpec) -> bool {
-        let real = OnceLock::new();
-        self.denied_filters.iter().any(|c| c.matches(spec, &real))
-    }
+/// `folder` as trust compares it: its real path, so a link or `/tmp` for
+/// `/private/tmp` names the same place.
+pub fn real_folder(folder: &Path) -> PathBuf {
+    dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf())
 }
 
 #[derive(Clone, Debug)]
@@ -340,29 +259,23 @@ impl Store {
         Self::update_state(cx, |s| s.recent.retain(|p| p != path));
     }
 
-    /// Remembers that `spec`'s command may run, for views that bring it, also
-    /// when the user chose not to run it before.
-    pub fn allow_filter(cx: &mut App, spec: &FilterSpec) {
-        let state = &Self::global(cx).state;
-        if state.allows_filter(spec) && !state.ever_denied(spec) {
+    /// Trusts `folder` and its subfolders. Folders it holds that were
+    /// trusted on their own need no entry of their own any more.
+    pub fn trust_folder(cx: &mut App, folder: &Path) {
+        let folder = real_folder(folder);
+        if Self::global(cx).state.trusts(&folder) {
             return;
         }
         Self::update_state(cx, |s| {
-            let real = OnceLock::new();
-            s.denied_filters.retain(|c| !c.matches(spec, &real));
-            if !s.allows_filter(spec) {
-                s.allowed_filters.push(FilterCommand::of(spec));
-            }
+            s.trusted_folders.retain(|t| !t.starts_with(&folder));
+            s.trusted_folders.push(folder);
         });
     }
 
-    /// Remembers that the user chose not to run `spec`'s command, so views
-    /// that bring it open without asking.
-    pub fn deny_filter(cx: &mut App, spec: &FilterSpec) {
-        if Self::global(cx).state.denies_filter(spec) {
-            return;
-        }
-        Self::update_state(cx, |s| s.denied_filters.push(FilterCommand::of(spec)));
+    /// Stops trusting `folder`, which may be the parent the trust came from.
+    pub fn stop_trusting(cx: &mut App, folder: &Path) {
+        let folder = real_folder(folder);
+        Self::update_state(cx, |s| s.trusted_folders.retain(|t| *t != folder));
     }
 
     /// A store that reads and writes no files, for tests.
@@ -434,58 +347,25 @@ mod tests {
     }
 
     #[test]
-    fn allowed_filters_match_the_command_only() {
-        let mut spec = FilterSpec::new("/opt/rv.py");
-        spec.args = vec!["--xlen".into(), "32".into()];
+    fn trust_covers_subfolders() {
+        let dir = std::env::temp_dir().join(format!("weft-settings-{}-trust", std::process::id()));
+        let (proj, sim) = (dir.join("proj"), dir.join("proj").join("sim"));
+        std::fs::create_dir_all(&sim).unwrap();
         let mut state = AppState::default();
-        assert!(!state.allows_filter(&spec));
-        state
-            .allowed_filters
-            .push(FilterCommand::new("/opt/rv.py", &["--xlen", "32"]));
-        assert!(state.allows_filter(&spec));
-        spec.radix = weft_core::FilterRadix::Bin;
-        spec.name = Some("rv".into());
-        assert!(state.allows_filter(&spec), "radix and name change nothing that runs");
-        spec.args.push("--evil".into());
-        assert!(!state.allows_filter(&spec));
+        assert!(!state.trusts(&sim));
+        state.trusted_folders.push(real_folder(&proj));
+        assert!(state.trusts(&sim) && state.trusts(&proj));
+        assert!(!state.trusts(&dir), "not the parent");
+        assert_eq!(state.trusted_parent(&sim), Some(real_folder(&proj).as_path()));
         let text = toml::to_string(&state).unwrap();
         assert_eq!(toml::from_str::<AppState>(&text).unwrap(), state);
-        let empty = toml::to_string(&AppState::default()).unwrap();
-        assert!(!empty.contains("allowed") && !empty.contains("denied"), "{empty}");
-    }
-
-    #[test]
-    fn a_denied_filter_stays_denied_until_allowed() {
-        let spec = FilterSpec::new("/opt/rv.py");
-        let mut state = AppState {
-            denied_filters: vec![FilterCommand::of(&spec)],
-            ..Default::default()
-        };
-        assert!(state.denies_filter(&spec) && !state.allows_filter(&spec));
-        state.allowed_filters.push(FilterCommand::of(&spec));
-        assert!(!state.denies_filter(&spec), "allowing wins");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn filter_commands_match_one_file_by_two_paths() {
-        let dir = std::env::temp_dir().join(format!("weft-settings-{}-filter", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("rv.py");
-        std::fs::write(&script, "").unwrap();
-        let link = dir.join("tools");
-        std::os::unix::fs::symlink(&dir, &link).unwrap();
-        let mut spec = FilterSpec::new("/usr/bin/python3");
-        spec.args = vec![script.to_string_lossy().into_owned()];
-        let state = AppState {
-            allowed_filters: vec![FilterCommand::of(&spec)],
-            ..Default::default()
-        };
-        spec.args = vec![link.join("rv.py").to_string_lossy().into_owned()];
-        assert!(state.allows_filter(&spec));
-        spec.args = vec![link.join("other.py").to_string_lossy().into_owned()];
-        assert!(!state.allows_filter(&spec));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_denied_filters_are_ignored() {
+        let state: AppState = toml::from_str("[[denied_filters]]\nprogram = \"/opt/rv.py\"\n").unwrap();
+        assert_eq!(state, AppState::default());
     }
 
     #[test]

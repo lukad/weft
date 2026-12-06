@@ -16,23 +16,24 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::analog::{Analog, Interpolation, Scale};
+use weft_core::derive::{self, DecoderSpec};
 use weft_core::format::{Gray, MAX_FRAC_BITS};
 use weft_core::format::{format_value, value_label};
 use weft_core::model::{Encoding, Time};
 use weft_core::value::Unknown;
-use weft_core::{FilterSpec, Format, Radix};
+use weft_core::{FilterSpec, Format, Radix, VarId};
 
 use crate::actions::*;
-use crate::document::{Document, EditStart, FilterState, NamesChoice, RowId, SelectMode, map_name};
+use crate::document::{DecodeState, Document, EditStart, FilterState, NamesChoice, RowId, SelectMode, map_name};
 use crate::layout::Line;
 use crate::outline::Slot;
 use crate::settings::Store;
 use crate::theme::{SIGNAL_COLOR_NAMES, WaveColors};
-use crate::ui::filter_dialog;
-use crate::ui::hierarchy::VarDrag;
+use crate::ui::hierarchy::{DecoderDrag, VarDrag};
 use crate::ui::paint::{self, AnalogLane, Frame, GroupLane, MAX_ACTIVITY, RULER_HEIGHT, RowPaint};
 use crate::ui::scroll_gesture::{ScrollGesture, ScrollMode};
 use crate::ui::scrollbar::{Extent, ScrollAxis, Scrollbars};
+use crate::ui::{decoder_dialog, filter_dialog};
 
 const MIN_NAMES: f32 = 90.0;
 const MIN_VALUES: f32 = 60.0;
@@ -447,6 +448,18 @@ impl WaveView {
         self.focus.focus(window, cx);
     }
 
+    fn drop_decoder(&mut self, drag: &DecoderDrag, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.drop_target(window.mouse_position(), cx).slot;
+        self.drop = None;
+        let spec = drag.spec.clone();
+        self.doc.update(cx, |doc, cx| {
+            if let Err(e) = doc.add_decoder(spec, Some(at), cx) {
+                log::warn!("cannot add the project's decoder: {e:#}");
+            }
+        });
+        self.focus.focus(window, cx);
+    }
+
     fn drop_rows(&mut self, drag: &RowDrag, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.drop_target(window.mouse_position(), cx).slot;
         self.drop = None;
@@ -806,7 +819,7 @@ impl WaveView {
             .map(|line| {
                 let ix = line.row;
                 let row = &doc.rows[ix];
-                let missing = row.as_signal().is_some_and(|s| s.var.is_none());
+                let missing = row.as_signal().is_some_and(|s| s.source.is_none());
                 let label = row.label();
                 let drag = if row.selected && selected_count > 1 {
                     RowDrag {
@@ -835,7 +848,49 @@ impl WaveView {
                     };
                     doc.names_error(s).map(|e| (mark, SharedString::from(e)))
                 });
+                // A derived row says when its decoder runs or could not:
+                // its badge, the badge's tooltip, and whether it is an error.
+                // So does the group of a program with no rows yet.
+                let decoder = row
+                    .as_signal()
+                    .and_then(|s| s.decoder())
+                    .or_else(|| doc.pending_decoder(row));
+                let decoder = decoder.and_then(|name| {
+                    let state = doc.decode_state(name)?;
+                    Some(match state {
+                        DecodeState::Running => ("decoding", None, false),
+                        DecodeState::Failed(e) => ("decoder?", Some(SharedString::from(e.clone())), true),
+                        DecodeState::Blocked { .. } => (
+                            "not run",
+                            Some(SharedString::from(
+                                "Restricted mode: Weft runs the decoder's program once you trust the folder. \
+                                 Click to choose.",
+                            )),
+                            false,
+                        ),
+                        DecodeState::Done(_) => return None,
+                    })
+                });
                 let id = row.id;
+                let decoder = decoder.map(|(badge, tip, failed)| {
+                    let restricted = badge == "not run";
+                    div()
+                        .id(("decoder-state", id.0))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(if failed { colors.x } else { theme.muted_foreground })
+                        .child(badge)
+                        // A program that did not run asks about its folder.
+                        .when(restricted, |d| {
+                            d.cursor_pointer().on_click(|_, window, cx| {
+                                cx.stop_propagation();
+                                window.dispatch_action(Box::new(FolderTrust), cx);
+                            })
+                        })
+                        .when_some(tip, |d, tip| {
+                            d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        })
+                });
                 // A tall row keeps its name in its first unit.
                 let content = h_flex()
                     .h(px(row_h))
@@ -863,6 +918,7 @@ impl WaveView {
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_fold(id, cx))),
                         )
                         .child(div().flex_1().min_w_0().truncate().font_semibold().child(label))
+                        .children(decoder)
                         .child(
                             div()
                                 .flex_none()
@@ -892,6 +948,7 @@ impl WaveView {
                         .when(missing, |r| {
                             r.child(div().flex_none().text_xs().text_color(colors.x).child("missing"))
                         })
+                        .children(decoder)
                         .when_some(names_error, |r, (mark, e)| {
                             r.child(
                                 div()
@@ -1130,6 +1187,20 @@ fn row_menu(
             (f, state)
         })
         .collect();
+    // A new decoder's inputs start from the selection when the row is part
+    // of it, else from the row.
+    let decoder_inputs: Vec<VarId> = if row.selected {
+        doc.selected_signals().iter().filter_map(|r| r.var()).collect()
+    } else {
+        row.var().into_iter().collect()
+    };
+    let decoder_name = row
+        .as_signal()
+        .and_then(|s| s.decoder())
+        .or_else(|| doc.index_of(id).and_then(|ix| doc.group_decoder(ix)))
+        .or_else(|| doc.pending_decoder(&row))
+        .filter(|n| doc.decoder(n).is_some())
+        .map(str::to_string);
     let mut menu = menu;
     if row.is_group() {
         let folded = doc.is_collapsed(id);
@@ -1314,16 +1385,13 @@ fn row_menu(
                 .filter_map(|(spec, blocked)| Some((spec.clone(), (*blocked)?)));
             let all: Vec<(FilterSpec, bool)> = filters.iter().cloned().chain(in_use).collect();
             // A filter that came with a view or the project runs once the
-            // user allows it.
-            for (spec, _) in all.iter().filter(|(_, blocked)| *blocked) {
-                let allow_doc = map_doc.clone();
-                let spec = spec.clone();
-                menu = menu.item(PopupMenuItem::new(format!("Allow {} to Run", spec.name())).on_click(
-                    move |_, _, cx| {
-                        Store::allow_filter(cx, &spec);
-                        allow_doc.update(cx, |d, cx| d.allow_filters(std::slice::from_ref(&spec), cx));
-                    },
-                ));
+            // user trusts its folder.
+            if all.iter().any(|(_, blocked)| *blocked) {
+                menu = menu.item(
+                    PopupMenuItem::new("Trust Folder to Run Filters...").on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(FolderTrust), cx);
+                    }),
+                );
             }
             // A filter that stopped, or reads a file that changed, starts
             // over from here.
@@ -1497,6 +1565,20 @@ fn row_menu(
     }
     if row.as_signal().is_some() {
         menu = menu.separator();
+        let add_doc = doc_entity.clone();
+        menu = menu.item(PopupMenuItem::new("Add Decoder...").on_click(move |_, window, cx| {
+            add_decoder_dialog(add_doc.clone(), decoder_inputs.clone(), window, cx);
+        }));
+    } else if decoder_name.is_some() {
+        menu = menu.separator();
+    }
+    if let Some(name) = decoder_name {
+        let edit_doc = doc_entity.clone();
+        menu = menu.item(
+            PopupMenuItem::new(format!("Edit Decoder {name}...")).on_click(move |_, window, cx| {
+                edit_decoder_dialog(edit_doc.clone(), name.clone(), window, cx);
+            }),
+        );
     }
     if let Some(path) = row.as_signal().map(|s| s.path.clone()) {
         menu = menu.item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
@@ -1594,10 +1676,9 @@ pub fn load_map_dialog(
     .detach();
 }
 
-/// Asks for a filter and starts it in the document's view. Loading it
-/// allows it to run in views that bring it later. `then` runs in the same
-/// undo step once the filter is in, and says whether to keep the filter, as
-/// in `Document::load_filter`. With `needs_signals`, the filter has to name
+/// Asks for a filter and starts it in the document's view where the folder
+/// is trusted, see `Document::load_filter`. `then` runs in the same undo
+/// step once the filter is in, and says whether to keep the filter. With `needs_signals`, the filter has to name
 /// the signals it is for, as no rows are.
 pub fn load_filter_dialog(
     doc: Entity<Document>,
@@ -1608,7 +1689,6 @@ pub fn load_filter_dialog(
 ) {
     let target = filter_target(&doc, needs_signals, cx);
     let done = move |spec: FilterSpec, cx: &mut App| {
-        Store::allow_filter(cx, &spec);
         // Problems with the program reach the user as a notification.
         doc.update(cx, |d, cx| {
             let given = spec.clone();
@@ -1618,14 +1698,78 @@ pub fn load_filter_dialog(
     filter_dialog::open(None, target, done, window, cx);
 }
 
+/// Asks for a decoder and adds it to the view, with its inputs filled in
+/// from the `selected` signals where their names tell.
+pub fn add_decoder_dialog(doc: Entity<Document>, selected: Vec<VarId>, window: &mut Window, cx: &mut App) {
+    let mut target = decoder_target(&doc, selected, None, cx);
+    let project_doc = doc.clone();
+    target.add_project = Some(Rc::new(move |name: &str, cx: &mut App| {
+        project_doc.update(cx, |d, cx| {
+            let spec = d.project_decoders().into_iter().find(|p| p.spec.name == name);
+            let spec = spec.ok_or_else(|| anyhow::anyhow!("weft.toml has no decoder {name} any more"))?;
+            d.add_decoder(spec.spec, None, cx)
+        })
+    }));
+    let done = move |spec: DecoderSpec, cx: &mut App| doc.update(cx, |d, cx| d.add_decoder(spec, None, cx));
+    decoder_dialog::open(None, target, done, window, cx);
+}
+
+/// Asks for changes to the view's decoder `name`, which then takes its place.
+fn edit_decoder_dialog(doc: Entity<Document>, name: String, window: &mut Window, cx: &mut App) {
+    let Some(editing) = doc.read(cx).decoder(&name).cloned() else {
+        return;
+    };
+    let target = decoder_target(&doc, Vec::new(), Some(&name), cx);
+    let done = move |spec: DecoderSpec, cx: &mut App| doc.update(cx, |d, cx| d.replace_decoder(&name, spec, cx));
+    decoder_dialog::open(Some(editing), target, done, window, cx);
+}
+
+/// What the decoder dialog needs to know about the document. `editing` is
+/// the name of the decoder being changed, which its new version may keep.
+fn decoder_target(
+    doc: &Entity<Document>,
+    selected: Vec<VarId>,
+    editing: Option<&str>,
+    cx: &App,
+) -> decoder_dialog::Target {
+    let doc = doc.read(cx);
+    decoder_dialog::Target {
+        wave: doc.wave.clone(),
+        selected,
+        taken: doc
+            .decoders
+            .iter()
+            .map(|d| d.name.clone())
+            .filter(|n| Some(n.as_str()) != editing)
+            .collect(),
+        free_names: derive::kinds()
+            .iter()
+            .map(|k| k.key())
+            .chain([derive::PROGRAM])
+            .map(|key| (key, doc.free_decoder_name(key)))
+            .collect(),
+        base: doc.path.parent().map(std::path::Path::to_path_buf).unwrap_or_default(),
+        failure: editing.and_then(|name| match doc.decode_state(name)? {
+            DecodeState::Failed(e) => Some(e.clone()),
+            _ => None,
+        }),
+        project: if editing.is_none() {
+            doc.project_decoders()
+        } else {
+            Vec::new()
+        },
+        add_project: None,
+        from_project: editing
+            .and_then(|name| doc.decoder(name))
+            .is_some_and(|spec| doc.follows_project(spec)),
+    }
+}
+
 /// Asks for changes to a filter of the view, which then takes its place.
 fn edit_filter_dialog(doc: Entity<Document>, old: FilterSpec, window: &mut Window, cx: &mut App) {
     let target = filter_target(&doc, false, cx);
     let editing = old.clone();
-    let done = move |spec: FilterSpec, cx: &mut App| {
-        Store::allow_filter(cx, &spec);
-        doc.update(cx, |d, cx| d.replace_filter(&old, spec, cx));
-    };
+    let done = move |spec: FilterSpec, cx: &mut App| doc.update(cx, |d, cx| d.replace_filter(&old, spec, cx));
     filter_dialog::open(Some(editing), target, done, window, cx);
 }
 
@@ -1772,7 +1916,13 @@ impl Render for WaveView {
             .on_drag_move(
                 cx.listener(|this, e: &DragMoveEvent<RowDrag>, _, cx| this.drag_over(e.event.position, e.bounds, cx)),
             )
+            .on_drag_move(
+                cx.listener(|this, e: &DragMoveEvent<DecoderDrag>, _, cx| {
+                    this.drag_over(e.event.position, e.bounds, cx)
+                }),
+            )
             .on_drop(cx.listener(|this, d: &VarDrag, window, cx| this.drop_vars(d, window, cx)))
+            .on_drop(cx.listener(|this, d: &DecoderDrag, window, cx| this.drop_decoder(d, window, cx)))
             .on_drop(cx.listener(|this, d: &RowDrag, window, cx| this.drop_rows(d, window, cx)))
             .child(self.render_names(cx))
             .child(self.render_splitter("split-names", Column::Names, cx))
