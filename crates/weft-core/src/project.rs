@@ -133,13 +133,22 @@ struct FilterEntry {
 impl Project {
     /// The project file for a waveform: `weft.toml` in the waveform's folder
     /// or in the nearest folder above it that has one.
+    /// The folder's real path comes first, as `ancestors` of a path with
+    /// `..` in it would pass through folders that are not above it.
+    ///
+    /// On Unix a project file another user owns does not count (root's
+    /// does), the way git ignores a repository another user owns. Else
+    /// anyone could put a `weft.toml` in `/tmp` and name the values of
+    /// every waveform below it.
     pub fn find(waveform: &Path) -> Option<PathBuf> {
-        let waveform = std::path::absolute(waveform).ok()?;
-        waveform
-            .parent()?
-            .ancestors()
+        let dir = waveform.parent()?;
+        let dir = match dunce::canonicalize(dir) {
+            Ok(dir) => dir,
+            Err(_) => crate::filter::absolute_path(dir, &std::env::current_dir().ok()?),
+        };
+        dir.ancestors()
             .map(|dir| dir.join(FILE_NAME))
-            .find(|p| p.is_file())
+            .find(|p| p.is_file() && owned_by_us(p))
     }
 
     /// Reads a project file. A program named bare is looked up on the PATH,
@@ -286,6 +295,20 @@ fn clean(globs: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Whether the user running Weft, or root, owns `file`.
+#[cfg(unix)]
+fn owned_by_us(file: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    std::fs::metadata(file).is_ok_and(|m| m.uid() == me || m.uid() == 0)
+}
+
+#[cfg(not(unix))]
+fn owned_by_us(_: &Path) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +339,20 @@ mod tests {
         // A folder by that name is not a project file.
         std::fs::create_dir_all(deep.join(FILE_NAME)).unwrap();
         assert_eq!(Project::find(&wave), Some(root.join("sim").join(FILE_NAME)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_path_through_a_sibling_folder_finds_no_project_there() {
+        let root = scratch("dotdot");
+        std::fs::create_dir_all(root.join("rtl")).unwrap();
+        std::fs::create_dir_all(root.join("sim")).unwrap();
+        std::fs::write(root.join("rtl").join(FILE_NAME), "").unwrap();
+        // As `weft ../sim/out.vcd` from rtl names it.
+        let wave = root.join("rtl/../sim/out.vcd");
+        assert_eq!(Project::find(&wave), None);
+        std::fs::write(root.join(FILE_NAME), "").unwrap();
+        assert_eq!(Project::find(&wave), Some(root.join(FILE_NAME)));
         std::fs::remove_dir_all(root).unwrap();
     }
 

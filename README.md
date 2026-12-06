@@ -158,6 +158,7 @@ params = { baud = 1000000 }
 ```
 
 - Weft uses the `weft.toml` in the waveform's folder, or else the one in the nearest folder above it.
+  On macOS and Linux it skips one that another user owns, as git does with repositories.
 - Paths are relative to the project file. A filter's arguments follow the rule of the dialog, from the
   project file's folder: those that start with `./` or `../`, and those that name a file that is there,
   are paths. A program named bare, like `python3`, is found on the PATH.
