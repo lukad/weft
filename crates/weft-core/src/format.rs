@@ -52,7 +52,7 @@ impl ValueNames {
     /// yet, and has one later.
     pub fn label(&self, bits: &Bits) -> Option<Label> {
         match self {
-            ValueNames::Map(m) => m.get(bits.to_u128()?).cloned(),
+            ValueNames::Map(m) => m.label(bits).cloned(),
             ValueNames::Filter(f) => f.label(bits),
         }
     }

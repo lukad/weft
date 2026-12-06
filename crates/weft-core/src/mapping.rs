@@ -23,6 +23,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 
 use crate::control::path_matches;
+use crate::value::Bits;
 
 /// The names of the signal palette's colors, in palette order.
 pub const SIGNAL_COLOR_NAMES: [&str; 8] = ["Green", "Blue", "Cyan", "Yellow", "Orange", "Pink", "Purple", "Gray"];
@@ -85,6 +86,9 @@ pub struct ValueMap {
     /// Globs of the signal paths the map attaches itself to.
     pub signals: Vec<String>,
     entries: HashMap<u128, Label>,
+    /// Labels for negative keys, by magnitude. They match by the value's
+    /// two's complement at its own width.
+    negatives: HashMap<u128, Label>,
 }
 
 impl ValueMap {
@@ -111,7 +115,7 @@ impl ValueMap {
         // Some editors on Windows start a UTF-8 file with a byte order mark.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         // The line each key came from, to point at the first one on a repeat.
-        let mut first_line: HashMap<u128, usize> = HashMap::new();
+        let mut first_line: HashMap<(bool, u128), usize> = HashMap::new();
         for (i, line) in text.lines().enumerate() {
             let n = i + 1;
             let mut warn = |message: String| warnings.push(Warning { line: n, message });
@@ -135,7 +139,7 @@ impl ValueMap {
                 continue;
             }
             let (key, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-            let Some(value) = parse_key(key, radix) else {
+            let Some((negative, value)) = parse_signed_key(key, radix) else {
                 warn(format!("\"{key}\" is not a number"));
                 continue;
             };
@@ -153,12 +157,13 @@ impl ValueMap {
                 warn(format!("no label for {key}"));
                 continue;
             }
-            if let Some(first) = first_line.get(&value) {
+            if let Some(first) = first_line.get(&(negative, value)) {
                 warn(format!("{key} is already named on line {first}"));
                 continue;
             }
-            first_line.insert(value, n);
-            map.entries.insert(
+            first_line.insert((negative, value), n);
+            let entries = if negative { &mut map.negatives } else { &mut map.entries };
+            entries.insert(
                 value,
                 Label {
                     text: text.into(),
@@ -169,16 +174,38 @@ impl ValueMap {
         (map, warnings)
     }
 
+    /// The label for an unsigned value. Negative keys need the width, see
+    /// [`ValueMap::label`].
     pub fn get(&self, value: u128) -> Option<&Label> {
         self.entries.get(&value)
     }
 
+    /// The label for `bits`. A key for the value read unsigned wins over a
+    /// negative key, which matches when the top bit is set.
+    pub fn label(&self, bits: &Bits) -> Option<&Label> {
+        let value = bits.to_u128()?;
+        if let Some(label) = self.entries.get(&value) {
+            return Some(label);
+        }
+        let width = bits.width();
+        if self.negatives.is_empty() || width == 0 || width > 128 || value >> (width - 1) == 0 {
+            return None;
+        }
+        // The magnitude of the two's complement, 2^width - value.
+        let magnitude = if width == 128 {
+            value.wrapping_neg()
+        } else {
+            (1 << width) - value
+        };
+        self.negatives.get(&magnitude)
+    }
+
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.negatives.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.negatives.is_empty()
     }
 
     /// Whether the map's `signals` globs take in this signal path.
@@ -202,6 +229,19 @@ fn radix_named(name: &str) -> Option<u32> {
         "bin" => Some(2),
         "oct" => Some(8),
         "dec" => Some(10),
+        _ => None,
+    }
+}
+
+/// A key that may start with `-`, as `(negative, magnitude)`. `-0` is 0, and
+/// a magnitude over 2^127 fits no signal Weft reads.
+fn parse_signed_key(key: &str, radix: u32) -> Option<(bool, u128)> {
+    let Some(rest) = key.strip_prefix('-') else {
+        return parse_key(key, radix).map(|v| (false, v));
+    };
+    match parse_key(rest, radix)? {
+        0 => Some((false, 0)),
+        m if m <= 1 << 127 => Some((true, m)),
         _ => None,
     }
 }
@@ -344,13 +384,32 @@ mod tests {
 
     #[test]
     fn bad_lines_are_skipped_with_their_line_numbers() {
-        let src = "0 IDLE\nxyz what\n-1 minus\nIDLE\n\n0 again\n1 ?red?\n# radix: base64\n";
+        let src = "0 IDLE\nxyz what\n+1 plus\nIDLE\n\n0 again\n1 ?red?\n# radix: base64\n";
         let (map, warnings) = ValueMap::parse(src, "m");
         assert_eq!(map.len(), 1);
         assert_eq!(text(&map, 0), Some("IDLE"));
         let lines: Vec<usize> = warnings.iter().map(|w| w.line).collect();
         assert_eq!(lines, [2, 3, 4, 6, 7, 8]);
         assert_eq!(warnings[3].message, "0 is already named on line 1");
+    }
+
+    #[test]
+    fn negative_keys_match_the_twos_complement_at_the_signals_width() {
+        let src = "# radix: dec\n-1 minus one\n-8 lowest\n15 fifteen\n-0 zero\n-0x80 also lowest\n-1 again\n";
+        let (map, warnings) = ValueMap::parse(src, "m");
+        let at = |bits: &str| map.label(&Bits::from_str_msb(bits)).map(|l| l.text.to_string());
+        assert_eq!(at("1111").as_deref(), Some("fifteen"), "an unsigned key wins");
+        assert_eq!(at("111").as_deref(), Some("minus one"));
+        assert_eq!(at("11111111").as_deref(), Some("minus one"));
+        assert_eq!(at("1000").as_deref(), Some("lowest"));
+        assert_eq!(at("10000000").as_deref(), Some("also lowest"));
+        assert_eq!(at("0000").as_deref(), Some("zero"));
+        // Without the top bit set a value is not negative.
+        assert_eq!(at("0111"), None);
+        assert_eq!(at(&"1".repeat(128)).as_deref(), Some("minus one"));
+        let lines: Vec<usize> = warnings.iter().map(|w| w.line).collect();
+        assert_eq!(lines, [7]);
+        assert_eq!(map.len(), 5);
     }
 
     #[test]

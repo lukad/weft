@@ -63,6 +63,9 @@ a comment. Weft reads two more settings from comment lines, so GTKWave still rea
   is not a number in that radix can set its own with `0x`, `0b`, `0o` or `0d`. In hex, `0b` and `0d` are
   digits, so `0B` is eleven. Weft compares numbers, not text, so the names stay when the row's format
   changes, binary included. Value Names > None in the row's menu shows the number.
+- A key may start with `-` for a negative number. It names the value whose top bit is set and whose two's
+  complement at the bus's width is that number, so `-1` is all ones on a bus of any width. A key for the
+  value read unsigned wins over a negative one.
 - `?color?` before a name colors the value: a palette color (green, blue, cyan, yellow, orange, pink,
   purple, gray), red, or `#rrggbb`.
 
