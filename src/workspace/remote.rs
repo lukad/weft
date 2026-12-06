@@ -390,8 +390,7 @@ fn apply_view(doc: Entity<Document>, path: PathBuf, request: ControlRequest, cx:
         let reply = match read.await {
             Ok(view) => doc
                 .update(cx, |d, cx| {
-                    d.apply_view(&view, cx);
-                    d.view_path = Some(path);
+                    d.open_view(&view, path, cx);
                     cx.notify();
                     Reply::ok()
                 })

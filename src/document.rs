@@ -1578,6 +1578,13 @@ impl Document {
         v
     }
 
+    /// Applies the view saved at `path`. The path is set first, as the
+    /// programs the view names may run only when its folder is trusted.
+    pub fn open_view(&mut self, view: &ViewFile, path: PathBuf, cx: &mut Context<Self>) {
+        self.view_path = Some(path);
+        self.apply_view(view, cx);
+    }
+
     pub fn apply_view(&mut self, view: &ViewFile, cx: &mut Context<Self>) {
         self.rows.clear();
         self.collapsed.clear();
@@ -4253,6 +4260,27 @@ mod tests {
             .detach();
         });
         blocked
+    }
+
+    #[gpui_kit::test]
+    fn a_view_from_another_folder_needs_that_folders_trust(cx: &mut TestAppContext) {
+        // The waveform's folder is trusted, the view's is not.
+        trust_here(cx);
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-view-trust", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (doc, vars) = open(cx);
+        let spec = filter_spec();
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[1..2], None, cx);
+            let mut view = d.to_view_file();
+            view.signals[0].filter = Some(spec.clone());
+            d.open_view(&view, dir.join("x.weft"), cx);
+            assert!(matches!(
+                d.filter_state(&spec),
+                Some(FilterState::Blocked { asked: false })
+            ));
+        });
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[gpui_kit::test]

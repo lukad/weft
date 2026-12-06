@@ -418,12 +418,7 @@ impl Workspace {
                         d.note_project_problem(problem);
                     }
                     match (view.map(|v| *v), remembered) {
-                        (Some((view, view_path)), _) => {
-                            // First, as the programs it names may run when
-                            // its folder is trusted.
-                            d.view_path = Some(view_path);
-                            d.apply_view(&view, cx);
-                        }
+                        (Some((view, view_path)), _) => d.open_view(&view, view_path, cx),
                         (None, Some(view)) => d.apply_view(&view, cx),
                         (None, None) => {}
                     }
