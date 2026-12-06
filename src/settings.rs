@@ -100,9 +100,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// The trusted folder that holds `folder`, maybe `folder` itself.
+    /// The trusted folder that holds `folder`, maybe `folder` itself. None
+    /// when the folder's real path cannot be found: compared as written, a
+    /// path like `/trusted/../elsewhere` would count as inside `/trusted`.
     pub fn trusted_parent(&self, folder: &Path) -> Option<&Path> {
-        let real = real_folder(folder);
+        let real = dunce::canonicalize(folder).ok()?;
         self.trusted_folders
             .iter()
             .filter(|t| real.starts_with(t))
@@ -356,6 +358,9 @@ mod tests {
         state.trusted_folders.push(real_folder(&proj));
         assert!(state.trusts(&sim) && state.trusts(&proj));
         assert!(!state.trusts(&dir), "not the parent");
+        // A folder that is not there is never trusted, even by its name.
+        let gone = real_folder(&proj).join("gone").join("..").join("..").join("elsewhere");
+        assert!(!state.trusts(&gone));
         assert_eq!(state.trusted_parent(&sim), Some(real_folder(&proj).as_path()));
         let text = toml::to_string(&state).unwrap();
         assert_eq!(toml::from_str::<AppState>(&text).unwrap(), state);
