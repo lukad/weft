@@ -6,7 +6,8 @@
 //! bits. The next frame may start from the middle of the last stop bit, so
 //! a sender running a little fast still decodes. A line held low through a
 //! whole frame, stop bits too, is a break, shown on the error row until the
-//! line rises.
+//! line rises. A frame the end of the file cuts short shows with `x` for
+//! the bits it lacks, and the error row says so.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -177,24 +178,48 @@ impl DecoderKind for Uart {
             }
             let start = t as f64;
             let at = |bits: f64| (start + bits * bit).round() as Time;
-            if at(total as f64 - 0.5) > timing.end {
-                // The file ends inside the frame.
+            // The middle of bit `i` of the frame, where it is read.
+            let middle = |i: usize| at(i as f64 + 0.5);
+            if middle(0) > timing.end {
+                // The file ends before the start bit can be told from a
+                // glitch.
                 break;
             }
-            // The level in the middle of bit `i` of the frame.
-            let mut sample = |i: usize| level(sampler.level_before(at(i as f64 + 0.5) + 1));
+            // The level in the middle of bit `i`, x past the end of the file.
+            let mut sample = |i: usize| match middle(i) {
+                m if m > timing.end => Logic::X,
+                m => level(sampler.level_before(m + 1)),
+            };
             if sample(0).as_bool() != Some(false) {
                 // A glitch, not a start bit.
                 continue;
             }
             let mut bits: Vec<Logic> = (1..=width).map(&mut sample).collect();
             let parity_bit = (parity_bits == 1).then(|| sample(1 + width));
-            let stopped = (0..stop_bits).all(|s| sample(1 + width + parity_bits + s).as_bool() == Some(true));
+            // The stop bits the file has.
+            let stops = (0..stop_bits)
+                .map(|s| 1 + width + parity_bits + s)
+                .take_while(|&i| middle(i) <= timing.end);
+            let stopped = stops.clone().all(|i| sample(i).as_bool() == Some(true));
+            // What the file cuts short, if the frame ends after it does.
+            let cut = (middle(total - 1) > timing.end).then(|| {
+                let got = (1..=width).take_while(|&i| middle(i) <= timing.end).count();
+                let got_stops = stops.clone().count();
+                if got < width {
+                    format!("cut short, {got} of {width} bits")
+                } else if parity_bits == 1 && middle(1 + width) > timing.end {
+                    "cut short, no parity bit".to_string()
+                } else if got_stops == 0 {
+                    "cut short, no stop bit".to_string()
+                } else {
+                    format!("cut short, {got_stops} of {stop_bits} stop bits")
+                }
+            });
             // A break: the line held low for longer than a frame, which
             // senders use to reset or wake the other side. It lasts until
             // the line rises again.
             let low = |b: &Logic| b.as_bool() == Some(false);
-            if !stopped && bits.iter().chain(&parity_bit).all(low) {
+            if cut.is_none() && !stopped && bits.iter().chain(&parity_bit).all(low) {
                 let rise = (k + 1..line.change_count())
                     .find(|&j| level(line.value(j).as_logic().unwrap_or(Logic::X)).as_bool() == Some(true))
                     .map_or(timing.end, |j| line.time_at(j));
@@ -223,7 +248,8 @@ impl DecoderKind for Uart {
                 problems.push("framing");
             }
             bits.reverse();
-            let end = at(total as f64);
+            // A frame the file cuts short ends with the file.
+            let end = if cut.is_some() { timing.end } else { at(total as f64) };
             if let Some(last) = data_end.take() {
                 data.push(last.min(t), Value::Gap);
             }
@@ -232,8 +258,13 @@ impl DecoderKind for Uart {
             if let Some(last) = error_end.take() {
                 errors.push(last.min(t), Value::Gap);
             }
+            let mut texts: Vec<String> = Vec::new();
             if !problems.is_empty() {
-                errors.push(t, Value::Str(format!("{} error", problems.join(" and ")).into()));
+                texts.push(format!("{} error", problems.join(" and ")));
+            }
+            texts.extend(cut);
+            if !texts.is_empty() {
+                errors.push(t, Value::Str(texts.join(", ").into()));
                 error_end = Some(end);
             }
             ready = start + (total as f64 - 0.5) * bit;
@@ -362,6 +393,28 @@ mod tests {
         assert!(
             matches!(v, Value::Bits(crate::value::Bits::Logic(b)) if b[6] == Logic::X),
             "{v:?}"
+        );
+    }
+
+    #[test]
+    fn a_frame_the_file_cuts_short_shows_what_came_and_says_so() {
+        // Three bits of 0x05 read at 35, 45 and 55, then the file ends at 58.
+        let l = wave(&[(0, '1'), (20, '0'), (30, '1'), (40, '0'), (50, '1'), (58, '1')]);
+        let out = run(&l, &[]).unwrap();
+        let partial = Value::Bits(crate::value::Bits::from_str_msb("xxxxx101"));
+        assert_eq!(changes(&out[0]), vec![(20, partial), (58, Value::Gap)]);
+        assert_eq!(
+            changes(&out[1]),
+            vec![(20, Value::Str("cut short, 3 of 8 bits".into())), (58, Value::Gap)]
+        );
+
+        // Every data bit, but the file ends before the stop bit's middle.
+        let l = line(&["11", "0", "10000010", "1"]);
+        let out = run(&l, &[]).unwrap();
+        assert_eq!(changes(&out[0]), vec![(20, word(8, 0x41)), (110, Value::Gap)]);
+        assert_eq!(
+            changes(&out[1]),
+            vec![(20, Value::Str("cut short, no stop bit".into())), (110, Value::Gap)]
         );
     }
 
