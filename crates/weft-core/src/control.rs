@@ -9,6 +9,13 @@
 //! {"id":1,"cmd":"add","paths":["top.cpu.pc","top.alu.*"]}
 //! {"id":1,"ok":true,"count":5}
 //! ```
+//!
+//! Commands that read answer in a field of their own:
+//!
+//! ```text
+//! {"id":2,"cmd":"get","paths":["top.cpu.pc"],"time":"1us"}
+//! {"id":2,"ok":true,"time":{"ticks":1000000,"text":"1 us"},"values":[{"path":"top.cpu.pc[31:0]","value":"80000004"}]}
+//! ```
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -19,11 +26,12 @@ use crate::derive::DecoderSpec;
 use crate::filter::FilterSpec;
 use crate::model::{Hierarchy, ScopeId, Time, VarId};
 use crate::timefmt::TimeFormat;
+use crate::value::Radix;
 use crate::viewport::Span;
 
 /// Bumped on every change a client or server of the previous version would
 /// misread.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -45,9 +53,12 @@ pub enum Command {
     /// Who is there. Answered right away, even while the window is busy.
     Hello,
     /// Opens a waveform or a `.weft` view. A file that is already open is
-    /// reloaded if it changed, keeping the view.
+    /// reloaded if it changed, keeping the view. The window comes to the
+    /// front unless `background` is set.
     Open {
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "is_false")]
+        background: bool,
     },
     /// Adds signals by exact path, scope path or glob, see [`match_paths`].
     /// Scopes come in as groups, with their submodules when `recursive`.
@@ -115,6 +126,37 @@ pub enum Command {
     Decode {
         decoder: DecoderSpec,
     },
+    /// Lists the open file's signals, in hierarchy order, answered in
+    /// [`Reply::signals`]. The patterns are those of [`match_paths`], and a
+    /// scope lists its own signals, with its submodules' when `recursive`.
+    /// No pattern lists every signal.
+    Signals {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        patterns: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        recursive: bool,
+    },
+    /// The cursor time, answered in [`Reply::time`].
+    Cursor,
+    /// The values of signals at `time`, or at the cursor, answered in
+    /// [`Reply::values`] with the time in [`Reply::time`]. The paths match
+    /// like those of `signals`, and decoder outputs that rows show match by
+    /// their row's path. No path reads every signal row. A value is written
+    /// as its row shows it, or in `radix` as a plain number.
+    Get {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<TimeArg>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radix: Option<Radix>,
+    },
+    /// The rows of the view, top to bottom, answered in [`Reply::rows`].
+    Rows,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// A time as raw ticks, or as text like `1.2us` read in the timescale of
@@ -179,6 +221,81 @@ pub struct Reply {
     /// The answer to `hello`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<Instance>,
+    /// The answer to `signals`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signals: Option<Vec<SignalInfo>>,
+    /// The answer to `cursor`, and the time `get` read at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<TimeValue>,
+    /// The answer to `get`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<SignalValue>>,
+    /// The answer to `rows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Vec<RowInfo>>,
+}
+
+/// A signal of the file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SignalInfo {
+    /// The full path, as [`Hierarchy::var_path`] writes it.
+    pub path: String,
+    /// The width in bits, `None` for reals, strings and events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+}
+
+/// A time as ticks and as text in the waveform's timescale, like `1.5 us`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimeValue {
+    pub ticks: Time,
+    pub text: String,
+}
+
+impl TimeValue {
+    pub fn new(ticks: Time, tf: &TimeFormat) -> Self {
+        Self {
+            ticks,
+            text: tf.format(ticks),
+        }
+    }
+}
+
+/// A signal's value at a time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SignalValue {
+    pub path: String,
+    /// The value as text, `None` before the signal's first change and where
+    /// a decoder output has none.
+    pub value: Option<String>,
+}
+
+/// A row of the view.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RowInfo {
+    pub kind: RowKind,
+    /// Nesting level, 0 at the top. A group holds the deeper rows after it.
+    pub depth: u8,
+    /// The name the row shows: its alias if it has one, else the signal's
+    /// name or the group's.
+    pub name: String,
+    /// A signal row's full path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// How a signal row shows its values, as the tag next to its name
+    /// reads, like `hex`, `~f32` or `rev sq8.8`. `None` for one bit rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// A signal row whose signal is not in the file, as after a reload.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowKind {
+    Signal,
+    Group,
 }
 
 impl Reply {
@@ -285,6 +402,59 @@ pub fn match_paths(h: &Hierarchy, patterns: &[String]) -> Matched {
                 out.items.push(m);
             }
         }
+    }
+    out
+}
+
+/// What [`signals_of`] found.
+#[derive(Debug, Default, PartialEq)]
+pub struct Listed {
+    /// In the order of the patterns, without repeats.
+    pub vars: Vec<VarId>,
+    /// Patterns that matched nothing.
+    pub unmatched: Vec<String>,
+    /// Scopes that were named but have no signals to give.
+    pub empty_scopes: Vec<String>,
+}
+
+impl Listed {
+    /// What to tell the caller about patterns that found nothing.
+    pub fn warnings(&self) -> Vec<String> {
+        let unmatched = self.unmatched.iter().map(|p| format!("nothing matches \"{p}\""));
+        let empty = self
+            .empty_scopes
+            .iter()
+            .map(|s| format!("{s} has no signals of its own, ask recursively for those of its nested scopes"));
+        unmatched.chain(empty).collect()
+    }
+}
+
+/// The signals that patterns name, as `signals` and `get` read them: a
+/// scope stands for its own signals, and for those of its submodules too
+/// when `recursive`. No pattern means every signal.
+pub fn signals_of(h: &Hierarchy, patterns: &[String], recursive: bool) -> Listed {
+    if patterns.is_empty() {
+        return Listed {
+            vars: h.var_ids().collect(),
+            ..Listed::default()
+        };
+    }
+    let matched = match_paths(h, patterns);
+    let mut out = Listed {
+        unmatched: matched.unmatched,
+        ..Listed::default()
+    };
+    let mut seen = HashSet::new();
+    for m in matched.items {
+        let vars = match m {
+            Match::Var(v) => vec![v],
+            Match::Scope(s) if recursive => h.vars_below(s),
+            Match::Scope(s) => h.scope(s).vars.clone(),
+        };
+        if let (Match::Scope(s), true) = (m, vars.is_empty()) {
+            out.empty_scopes.push(h.scope_path(s));
+        }
+        out.vars.extend(vars.into_iter().filter(|v| seen.insert(*v)));
     }
     out
 }
@@ -558,6 +728,167 @@ mod tests {
         assert_eq!(decoder.inputs["line"], "top.tx");
         assert_eq!(decoder.params["baud"], crate::derive::ParamValue::Int(9600));
         assert_eq!(decode::<Request>(&encode(&decode_uart)).unwrap(), decode_uart);
+    }
+
+    #[test]
+    fn read_commands_round_trip() {
+        let open: Request = decode(r#"{"cmd":"open","path":"/w/sim.fst"}"#).unwrap();
+        assert_eq!(
+            open.command,
+            Command::Open {
+                path: "/w/sim.fst".into(),
+                background: false
+            }
+        );
+        // An open that takes the focus reads as it did before.
+        assert_eq!(encode(&open), "{\"cmd\":\"open\",\"path\":\"/w/sim.fst\"}\n");
+        let quiet = Request::new(Command::Open {
+            path: "/w/sim.fst".into(),
+            background: true,
+        });
+        assert_eq!(
+            encode(&quiet),
+            "{\"cmd\":\"open\",\"path\":\"/w/sim.fst\",\"background\":true}\n"
+        );
+
+        let signals: Request = decode(r#"{"cmd":"signals"}"#).unwrap();
+        assert_eq!(
+            signals.command,
+            Command::Signals {
+                patterns: vec![],
+                recursive: false
+            }
+        );
+        assert_eq!(
+            decode::<Request>(r#"{"cmd":"cursor"}"#).unwrap().command,
+            Command::Cursor
+        );
+        assert_eq!(decode::<Request>(r#"{"cmd":"rows"}"#).unwrap().command, Command::Rows);
+        let get: Request = decode(r#"{"cmd":"get","paths":["top.pc"],"time":"1us","radix":"unsigned"}"#).unwrap();
+        assert_eq!(
+            get.command,
+            Command::Get {
+                paths: vec!["top.pc".into()],
+                time: Some(TimeArg::from("1us")),
+                radix: Some(Radix::Unsigned)
+            }
+        );
+        assert_eq!(decode::<Request>(&encode(&get)).unwrap(), get);
+        let at_cursor = Request::new(Command::Get {
+            paths: vec![],
+            time: None,
+            radix: None,
+        });
+        assert_eq!(encode(&at_cursor), "{\"cmd\":\"get\"}\n");
+    }
+
+    #[test]
+    fn read_replies_carry_their_answers() {
+        let tf = TimeFormat::new(Some(Timescale {
+            factor: 1,
+            unit: TimeUnit::Ps,
+        }));
+        let reply = Reply {
+            time: Some(TimeValue::new(1_500_000, &tf)),
+            values: Some(vec![
+                SignalValue {
+                    path: "top.pc[31:0]".into(),
+                    value: Some("80000004".into()),
+                },
+                SignalValue {
+                    path: "top.late".into(),
+                    value: None,
+                },
+            ]),
+            ..Reply::ok()
+        };
+        let line = encode(&reply);
+        assert_eq!(
+            line,
+            "{\"ok\":true,\"time\":{\"ticks\":1500000,\"text\":\"1.5 us\"},\"values\":[{\"path\":\"top.pc[31:0]\",\
+             \"value\":\"80000004\"},{\"path\":\"top.late\",\"value\":null}]}\n"
+        );
+        assert_eq!(decode::<Reply>(&line).unwrap(), reply);
+        let rows = Reply {
+            rows: Some(vec![
+                RowInfo {
+                    kind: RowKind::Group,
+                    depth: 0,
+                    name: "alu".into(),
+                    path: None,
+                    format: None,
+                    missing: false,
+                },
+                RowInfo {
+                    kind: RowKind::Signal,
+                    depth: 1,
+                    name: "out[7:0]".into(),
+                    path: Some("top.alu.out[7:0]".into()),
+                    format: Some("hex".into()),
+                    missing: false,
+                },
+            ]),
+            ..Reply::ok()
+        };
+        let line = encode(&rows);
+        assert!(
+            line.contains("{\"kind\":\"group\",\"depth\":0,\"name\":\"alu\"}"),
+            "{line}"
+        );
+        assert_eq!(decode::<Reply>(&line).unwrap(), rows);
+        // A reply from a window that knows none of this still reads.
+        let old: Reply = decode(r#"{"id":1,"ok":true,"count":2}"#).unwrap();
+        assert_eq!(old.signals, None);
+    }
+
+    #[test]
+    fn signals_of_lists_scopes_and_globs() {
+        let h = sample();
+        let paths = |patterns: &[&str], recursive: bool| {
+            let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+            let listed = signals_of(&h, &patterns, recursive);
+            let warnings = listed.warnings();
+            (
+                listed.vars.into_iter().map(|v| h.var_path(v)).collect::<Vec<_>>(),
+                warnings,
+            )
+        };
+        assert_eq!(paths(&[], false).0.len(), 6);
+        assert_eq!(
+            paths(&["top.cpu"], false),
+            (vec!["top.cpu.pc[31:0]".into(), "top.cpu.valid".into()], vec![])
+        );
+        assert_eq!(paths(&["top.cpu"], true).0.len(), 4);
+        assert_eq!(
+            paths(&["top.**.valid", "top.cpu.valid", "nope"], false),
+            (
+                vec![
+                    "top.cpu.valid".into(),
+                    "top.cpu.alu.valid".into(),
+                    "top.mem.valid".into()
+                ],
+                vec!["nothing matches \"nope\"".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn signals_of_warns_about_scopes_without_signals() {
+        let mut b = HierarchyBuilder::new();
+        b.push_scope("tb", ScopeKind::Module);
+        b.push_scope("dut", ScopeKind::Module);
+        b.add_var(var("clk", 0, None));
+        b.pop_scope();
+        b.pop_scope();
+        let h = b.finish();
+        let listed = signals_of(&h, &["tb".into()], false);
+        assert!(listed.vars.is_empty());
+        assert!(listed.unmatched.is_empty());
+        let warnings = listed.warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("tb has no signals of its own"));
+        let listed = signals_of(&h, &["tb".into()], true);
+        assert_eq!((listed.vars.len(), listed.warnings().len()), (1, 0));
     }
 
     #[test]

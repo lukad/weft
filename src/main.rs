@@ -43,9 +43,9 @@ fn main() {
     // Commands for a running window end here. So does opening a file when
     // a window is already running, and a start from a terminal, which runs
     // Weft in a process of its own.
-    let file = match cli::plan(cli::Args::parse()) {
+    let (file, focus) = match cli::plan(cli::Args::parse()) {
         Plan::Exit(code) => std::process::exit(code),
-        Plan::App { file } => file,
+        Plan::App { file, focus } => (file, focus),
     };
     console::release();
     #[cfg(target_os = "linux")]
@@ -76,6 +76,8 @@ fn main() {
         options.window_min_size = Some(size(px(760.), px(440.)));
         options.window_bounds = Some(WindowBounds::Windowed(initial_bounds(cx)));
         options.app_id = Some("tech.fnord.weft".into());
+        // Started by a build with --no-focus, it opens behind the window in use.
+        options.focus = focus;
 
         let (window, workspace) =
             match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(window, cx))) {
@@ -171,7 +173,9 @@ fn main() {
         })
         .detach();
 
-        cx.activate(true);
+        if focus {
+            cx.activate(true);
+        }
     });
 }
 

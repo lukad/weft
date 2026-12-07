@@ -7,11 +7,11 @@ use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use weft_core::control::{Command, Instance, PROTOCOL, Reply};
+use weft_core::control::{Command, Instance, PROTOCOL, Reply, RowInfo, RowKind, SignalValue, TimeValue};
 use weft_core::derive::{self, DecoderSpec, ParamValue};
 use weft_core::filter::find_in_path;
 use weft_core::project::Project;
-use weft_core::{FilterRadix, FilterSpec};
+use weft_core::{FilterRadix, FilterSpec, Radix};
 
 use super::client::{Connection, Found, PickError, Selector, discover, normalize, pick};
 use super::{entry_path, instance_dir, now_ms};
@@ -58,6 +58,10 @@ pub struct Args {
     /// otherwise starts in the background and the command returns right away.
     #[arg(long, conflicts_with_all = ["map", "add", "goto", "range", "marker"])]
     pub foreground: bool,
+    /// Leave the focus where it is, so a build that opens or reloads FILE does not pull you out
+    /// of your editor.
+    #[arg(long)]
+    pub no_focus: bool,
     /// The window to control: its process id, or a file it shows.
     #[arg(short, long, global = true, env = "WEFT_WINDOW", value_name = "PID|FILE")]
     pub window: Option<String>,
@@ -85,6 +89,48 @@ pub enum Verb {
         /// names. 'weft filter' takes arguments and a radix for it.
         #[arg(long, value_name = "PROGRAM", conflicts_with = "map")]
         filter: Option<String>,
+        /// Do not print how many signals were added.
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Print the open file's signals, one path per line.
+    Signals {
+        /// Signal paths, scope paths or globs. Without, every signal.
+        #[arg(value_name = "PATH")]
+        patterns: Vec<String>,
+        /// List the signals of nested scopes as well.
+        #[arg(short, long)]
+        recursive: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the cursor time.
+    Cursor {
+        /// Print JSON, with the time in ticks.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print signal values at the cursor, or at @TIME. One signal prints its value alone, more
+    /// print a path and a value per line. Without SIGNAL, every signal row's value.
+    Get {
+        /// Signal paths, scope paths or globs, and @TIME like @1.5us. Decoder outputs go by
+        /// their row's path, like @uart.rx.
+        #[arg(value_name = "SIGNAL|@TIME")]
+        args: Vec<String>,
+        /// Print the values in this radix instead of as their rows show them: bin, hex, oct,
+        /// dec, sdec, ascii, float, time or pop.
+        #[arg(long, value_parser = parse_value_radix)]
+        radix: Option<Radix>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the rows of the view, groups as NAME/ with their rows indented below.
+    Rows {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove signal rows by path or glob.
     Remove {
@@ -186,8 +232,9 @@ pub enum Verb {
 
 /// What `main` does next.
 pub enum Plan {
-    /// Start Weft in this process and open `file`.
-    App { file: Option<PathBuf> },
+    /// Start Weft in this process and open `file`. With `focus` it comes
+    /// to the front.
+    App { file: Option<PathBuf>, focus: bool },
     /// The work was done by another Weft process.
     Exit(i32),
 }
@@ -208,11 +255,12 @@ fn run(args: Args) -> Result<Plan, String> {
         return run_verb(verb, selector.as_ref());
     }
     let commands = launch_commands(&args)?;
+    let focus = !args.no_focus;
     let Some(file) = args.file.map(|f| std::path::absolute(&f).unwrap_or(f)) else {
-        return start(None, commands, args.foreground);
+        return start(None, commands, args.foreground, focus);
     };
     if args.new {
-        return start(Some(file), commands, args.foreground);
+        return start(Some(file), commands, args.foreground, focus);
     }
     let mut found = running();
     // An older or newer Weft would misread the commands.
@@ -220,17 +268,36 @@ fn run(args: Args) -> Result<Plan, String> {
         let ok = f.instance.protocol == PROTOCOL;
         if !ok && selector.is_none() {
             eprintln!(
-                "weft: leaving Weft {} (process {}) alone, it needs a restart to take commands",
-                f.instance.version, f.instance.pid
+                "weft: leaving {} alone, {}",
+                described(&f.instance),
+                mismatch(&f.instance)
             );
         }
         ok
     });
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
     match pick(&instances, selector.as_ref(), Some(&normalize(&file))) {
-        Err(PickError::NoneRunning) if selector.is_none() => start(Some(file), commands, args.foreground),
+        Err(PickError::NoneRunning) if selector.is_none() => start(Some(file), commands, args.foreground, focus),
         Err(e) => Err(e.to_string()),
-        Ok(i) => Ok(Plan::Exit(open(&mut found[i].connection, file, commands))),
+        Ok(i) => Ok(Plan::Exit(open(&mut found[i].connection, file, commands, focus))),
+    }
+}
+
+/// A window as messages name it.
+fn described(instance: &Instance) -> String {
+    format!("Weft {} (process {})", instance.version, instance.pid)
+}
+
+/// Why a window of another protocol version takes no commands from here,
+/// and what to do about it.
+fn mismatch(instance: &Instance) -> String {
+    if instance.protocol < PROTOCOL {
+        "it needs a restart to take commands from this version".into()
+    } else {
+        format!(
+            "it is newer than this weft command ({}), use the weft command of its version",
+            env!("CARGO_PKG_VERSION")
+        )
     }
 }
 
@@ -239,22 +306,22 @@ fn run(args: Args) -> Result<Plan, String> {
 /// back. Commands need that as well, so the caller gets their outcome while
 /// the window stays open. Otherwise, as when the Dock or a desktop launcher
 /// starts Weft, or with `--foreground`, it runs in this process.
-fn start(file: Option<PathBuf>, commands: Vec<Command>, foreground: bool) -> Result<Plan, String> {
+fn start(file: Option<PathBuf>, commands: Vec<Command>, foreground: bool, focus: bool) -> Result<Plan, String> {
     if commands.is_empty() && (foreground || !from_terminal()) {
-        return Ok(Plan::App { file });
+        return Ok(Plan::App { file, focus });
     }
     let dir = instance_dir().ok_or("Weft has nowhere to register its window")?;
     let exe = std::env::current_exe().map_err(|e| format!("could not find the weft program: {e}"))?;
     #[cfg(windows)]
     keep_std_handles();
-    let mut child = background(&exe, file.as_deref())
+    let mut child = background(&exe, file.as_deref(), focus)
         .spawn()
         .map_err(|e| format!("could not start Weft: {e}"))?;
     // Waiting reports a start that fails, and a second `weft FILE` right
     // after this one finds the new window instead of starting another.
     let mut connection = wait_until_ready(&dir, &mut child)?;
     match file {
-        Some(file) if !commands.is_empty() => Ok(Plan::Exit(open(&mut connection, file, commands))),
+        Some(file) if !commands.is_empty() => Ok(Plan::Exit(open(&mut connection, file, commands, focus))),
         _ => Ok(Plan::Exit(0)),
     }
 }
@@ -267,16 +334,22 @@ fn from_terminal() -> bool {
     cfg!(unix) && (std::io::stdin().is_terminal() || std::io::stdout().is_terminal() || std::io::stderr().is_terminal())
 }
 
-fn open(connection: &mut Connection, file: PathBuf, commands: Vec<Command>) -> i32 {
-    let all = std::iter::once(Command::Open { path: file }).chain(commands).collect();
-    send_all(connection, all)
+fn open(connection: &mut Connection, file: PathBuf, commands: Vec<Command>, focus: bool) -> i32 {
+    let open = Command::Open {
+        path: file,
+        background: !focus,
+    };
+    send_all(connection, std::iter::once(open).chain(commands).collect())
 }
 
 /// Weft in a process of its own: nothing to write to, and out of the
 /// shell's job control so Ctrl-C there leaves it alone.
-fn background(exe: &Path, file: Option<&Path>) -> std::process::Command {
+fn background(exe: &Path, file: Option<&Path>, focus: bool) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
     command.arg("--foreground");
+    if !focus {
+        command.arg("--no-focus");
+    }
     // With `--new` it opens the file itself and looks for no other window.
     if let Some(file) = file {
         command.arg("--new").arg(file);
@@ -338,7 +411,8 @@ fn wait_until_ready(dir: &Path, child: &mut Child) -> Result<Connection, String>
 }
 
 fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
-    let commands = match verb {
+    let mut show = Show::Nothing;
+    let command = match verb {
         Verb::List { json } => return list(json).map(|()| Plan::Exit(0)),
         Verb::Add {
             paths,
@@ -346,26 +420,60 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
             all,
             map,
             filter,
-        } => vec![Command::Add {
-            paths,
+            quiet,
+        } => {
+            if !quiet {
+                show = Show::Added;
+            }
+            Command::Add {
+                paths,
+                recursive,
+                all,
+                map: map.map(absolute),
+                filter: filter.map(|p| filter_command(&[p])).transpose()?,
+            }
+        }
+        Verb::Signals {
+            patterns,
             recursive,
-            all,
-            map: map.map(absolute),
-            filter: filter.map(|p| filter_command(&[p])).transpose()?,
-        }],
-        Verb::Remove { paths } => vec![Command::Remove { paths }],
-        Verb::Goto { time } => vec![Command::Goto { time: time.into() }],
-        Verb::Zoom { range } => vec![zoom(&range)?],
-        Verb::Marker { time, name } => vec![Command::Marker {
+            json,
+        } => {
+            show = Show::Signals { json };
+            Command::Signals { patterns, recursive }
+        }
+        Verb::Cursor { json } => {
+            show = Show::Cursor { json };
+            Command::Cursor
+        }
+        Verb::Get { args, radix, json } => {
+            let (paths, time) = split_get_args(args)?;
+            // One signal named by its path prints its value alone, so
+            // `$(weft get top.state)` is the value.
+            let alone = matches!(&paths[..], [one] if !one.contains(['*', '?']));
+            show = Show::Values { json, alone };
+            Command::Get {
+                paths,
+                time: time.map(Into::into),
+                radix,
+            }
+        }
+        Verb::Rows { json } => {
+            show = Show::Rows { json };
+            Command::Rows
+        }
+        Verb::Remove { paths } => Command::Remove { paths },
+        Verb::Goto { time } => Command::Goto { time: time.into() },
+        Verb::Zoom { range } => zoom(&range)?,
+        Verb::Marker { time, name } => Command::Marker {
             time: time.into(),
             name,
-        }],
-        Verb::Reload => vec![Command::Reload],
-        Verb::View { file } => vec![Command::View { path: absolute(file) }],
-        Verb::Map { file, rows } => vec![Command::Map {
+        },
+        Verb::Reload => Command::Reload,
+        Verb::View { file } => Command::View { path: absolute(file) },
+        Verb::Map { file, rows } => Command::Map {
             path: absolute(file),
             rows,
-        }],
+        },
         Verb::Filter {
             program,
             rows,
@@ -382,7 +490,7 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            vec![Command::Filter { filter, rows }]
+            Command::Filter { filter, rows }
         }
         Verb::Decode { list: true, .. } => {
             print!("{}", decoder_list());
@@ -396,7 +504,7 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
             run,
             args,
             ..
-        } => vec![decode_command(kind, name, inputs, params, run, args)?],
+        } => decode_command(kind, name, inputs, params, run, args)?,
     };
     let mut found = running();
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
@@ -404,11 +512,12 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
     let instance = &instances[i];
     if instance.protocol != PROTOCOL {
         return Err(format!(
-            "Weft {} (process {}) needs a restart to take commands from this version",
-            instance.version, instance.pid
+            "{} takes no commands from here, {}",
+            described(instance),
+            mismatch(instance)
         ));
     }
-    Ok(Plan::Exit(send_all(&mut found[i].connection, commands)))
+    Ok(Plan::Exit(send_one(&mut found[i].connection, command, show)))
 }
 
 fn running() -> Vec<Found> {
@@ -588,6 +697,147 @@ fn report(reply: &Reply) -> bool {
     reply.ok
 }
 
+/// What a command prints from its reply on stdout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Show {
+    Nothing,
+    Added,
+    Signals {
+        json: bool,
+    },
+    Cursor {
+        json: bool,
+    },
+    /// With `alone`, a single value prints without its path.
+    Values {
+        json: bool,
+        alone: bool,
+    },
+    Rows {
+        json: bool,
+    },
+}
+
+/// Sends one command and prints its answer. The exit code is 1 when it
+/// failed or warned.
+fn send_one(connection: &mut Connection, command: Command, show: Show) -> i32 {
+    let reply = match connection.send(command) {
+        Ok(reply) => reply,
+        Err(e) => {
+            eprintln!("weft: {e}");
+            return 1;
+        }
+    };
+    if reply.ok {
+        print!("{}", output(&reply, show));
+    }
+    if report(&reply) && reply.warnings.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+/// The text `show` takes from a reply that succeeded.
+fn output(reply: &Reply, show: Show) -> String {
+    match show {
+        Show::Nothing => String::new(),
+        Show::Added => match reply.count.unwrap_or(0) {
+            0 => "added no signals, they are shown already\n".into(),
+            1 => "added 1 signal\n".into(),
+            n => format!("added {n} signals\n"),
+        },
+        Show::Signals { json: true } => json(&reply.signals),
+        Show::Signals { json: false } => lines(reply.signals.iter().flatten().map(|s| s.path.clone())),
+        Show::Cursor { json: true } => json(&reply.time),
+        Show::Cursor { json: false } => lines(reply.time.iter().map(time_text)),
+        Show::Values { json: true, .. } => json(&serde_json::json!({
+            "time": reply.time,
+            "values": reply.values,
+        })),
+        Show::Values { json: false, alone } => {
+            let values = reply.values.as_deref().unwrap_or_default();
+            let text = |v: &SignalValue| v.value.clone().unwrap_or_else(|| "-".into());
+            if let ([one], true) = (values, alone) {
+                return lines([text(one)]);
+            }
+            let width = values.iter().map(|v| v.path.chars().count()).max().unwrap_or(0);
+            lines(values.iter().map(|v| format!("{:<width$}  {}", v.path, text(v))))
+        }
+        Show::Rows { json: true } => json(&reply.rows),
+        Show::Rows { json: false } => lines(reply.rows.iter().flatten().map(row_line)),
+    }
+}
+
+/// A part of a reply as pretty JSON.
+fn json<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_default() + "\n"
+}
+
+fn lines(items: impl IntoIterator<Item = String>) -> String {
+    items.into_iter().map(|line| line + "\n").collect()
+}
+
+/// A time as `weft goto` reads it back, without the space before its unit
+/// so the shell keeps it in one word.
+fn time_text(time: &TimeValue) -> String {
+    time.text.replace(' ', "")
+}
+
+/// A row indented by its depth: a signal by its path, a group as `NAME/`.
+fn row_line(row: &RowInfo) -> String {
+    let indent = "  ".repeat(row.depth as usize);
+    match (&row.kind, &row.path) {
+        (RowKind::Signal, Some(path)) if row.missing => format!("{indent}{path} (missing)"),
+        (RowKind::Signal, Some(path)) => format!("{indent}{path}"),
+        _ => format!("{indent}{}/", row.name),
+    }
+}
+
+/// Splits what `get` was given into paths and the time after an `@`. A
+/// time starts with a number, which tells it from a decoder output such as
+/// `@uart.rx`.
+fn split_get_args(args: Vec<String>) -> Result<(Vec<String>, Option<String>), String> {
+    let mut paths = Vec::new();
+    let mut time = None;
+    for arg in args {
+        match arg.strip_prefix('@') {
+            Some("") => return Err("@ needs a time after it, like @1.5us".into()),
+            Some(t) if t.starts_with(|c: char| c.is_ascii_digit() || c == '.') => {
+                if time.replace(t.to_string()).is_some() {
+                    return Err("get reads at one time, give @TIME once".into());
+                }
+            }
+            _ => paths.push(arg),
+        }
+    }
+    Ok((paths, time))
+}
+
+fn parse_value_radix(s: &str) -> Result<Radix, String> {
+    const RADIXES: [Radix; 9] = [
+        Radix::Bin,
+        Radix::Hex,
+        Radix::Oct,
+        Radix::Unsigned,
+        Radix::Signed,
+        Radix::Ascii,
+        Radix::Float,
+        Radix::Time,
+        Radix::Popcount,
+    ];
+    let s = s.trim().to_ascii_lowercase();
+    let long = |r: Radix| {
+        serde_json::to_value(r)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+    };
+    RADIXES
+        .into_iter()
+        .find(|&r| r.short() == s || long(r).as_deref() == Some(&s))
+        .ok_or_else(|| format!("\"{s}\" is not bin, hex, oct, dec, sdec, ascii, float, time or pop"))
+}
+
 fn list(json: bool) -> Result<(), String> {
     let mut instances: Vec<Instance> = running().into_iter().map(|f| f.instance).collect();
     instances.sort_by_key(|i| Reverse(i.last_active));
@@ -634,7 +884,7 @@ fn ago(ms: u64) -> String {
 mod tests {
     use std::path::Path;
 
-    use weft_core::control::TimeArg;
+    use weft_core::control::{SignalInfo, TimeArg};
 
     use super::*;
 
@@ -884,6 +1134,206 @@ mod tests {
         assert_eq!(zoom(&["1us..2us".into()]), Ok(two.clone()));
         assert_eq!(zoom(&["1us".into(), "2us".into()]), Ok(two));
         assert!(zoom(&["1us".into()]).is_err());
+    }
+
+    #[test]
+    fn read_commands_parse() {
+        let Some(Verb::Get { args, radix, json }) = parse(&["get", "top.pc", "@1.5us", "--radix", "dec"]).command
+        else {
+            panic!("not a get command");
+        };
+        assert_eq!((radix, json), (Some(Radix::Unsigned), false));
+        assert_eq!(
+            split_get_args(args),
+            Ok((vec!["top.pc".to_string()], Some("1.5us".to_string())))
+        );
+        assert_eq!(split_get_args(vec![]), Ok((vec![], None)));
+        assert!(split_get_args(vec!["@1us".into(), "@2us".into()]).is_err());
+        assert!(split_get_args(vec!["@".into()]).is_err());
+        // A decoder output is a path, not a time.
+        assert_eq!(
+            split_get_args(vec!["@uart.rx".into(), "@.5us".into()]),
+            Ok((vec!["@uart.rx".to_string()], Some(".5us".to_string())))
+        );
+        assert!(matches!(
+            parse(&["signals", "top.cpu", "-r", "--json"]).command,
+            Some(Verb::Signals { ref patterns, recursive: true, json: true }) if patterns == &["top.cpu"]
+        ));
+        assert!(matches!(
+            parse(&["cursor", "-w", "12"]).command,
+            Some(Verb::Cursor { json: false })
+        ));
+        assert!(matches!(
+            parse(&["rows", "--json"]).command,
+            Some(Verb::Rows { json: true })
+        ));
+        assert!(matches!(
+            parse(&["add", "top.a", "-q"]).command,
+            Some(Verb::Add { quiet: true, .. })
+        ));
+        assert!(parse(&["sim.fst", "--no-focus", "--goto", "1us"]).no_focus);
+        assert!(parse(&["--foreground", "--no-focus"]).no_focus);
+    }
+
+    #[test]
+    fn radixes_go_by_short_or_long_name() {
+        assert_eq!(parse_value_radix("hex"), Ok(Radix::Hex));
+        assert_eq!(parse_value_radix("sdec"), Ok(Radix::Signed));
+        assert_eq!(parse_value_radix("Signed"), Ok(Radix::Signed));
+        assert_eq!(parse_value_radix("pop"), Ok(Radix::Popcount));
+        assert_eq!(parse_value_radix("popcount"), Ok(Radix::Popcount));
+        assert!(parse_value_radix("b64").is_err());
+    }
+
+    fn values(paths: &[(&str, Option<&str>)]) -> Reply {
+        Reply {
+            time: Some(TimeValue {
+                ticks: 1500,
+                text: "1.5 ns".into(),
+            }),
+            values: Some(
+                paths
+                    .iter()
+                    .map(|(p, v)| SignalValue {
+                        path: p.to_string(),
+                        value: v.map(str::to_string),
+                    })
+                    .collect(),
+            ),
+            ..Reply::ok()
+        }
+    }
+
+    #[test]
+    fn values_print_alone_or_by_path() {
+        let one = values(&[("top.state[1:0]", Some("IDLE"))]);
+        assert_eq!(
+            output(
+                &one,
+                Show::Values {
+                    json: false,
+                    alone: true
+                }
+            ),
+            "IDLE\n"
+        );
+        assert_eq!(
+            output(
+                &one,
+                Show::Values {
+                    json: false,
+                    alone: false
+                }
+            ),
+            "top.state[1:0]  IDLE\n"
+        );
+        let two = values(&[("top.clk", Some("1")), ("top.cpu.pc[31:0]", None)]);
+        // A scope named alone still prints its signals' paths.
+        assert_eq!(
+            output(
+                &two,
+                Show::Values {
+                    json: false,
+                    alone: true
+                }
+            ),
+            "top.clk           1\ntop.cpu.pc[31:0]  -\n"
+        );
+        let text = output(
+            &two,
+            Show::Values {
+                json: true,
+                alone: false,
+            },
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["time"]["ticks"], 1500);
+        assert_eq!(parsed["values"][0]["value"], "1");
+        assert!(parsed["values"][1]["value"].is_null());
+    }
+
+    #[test]
+    fn read_replies_print_one_item_per_line() {
+        let time = Reply {
+            time: Some(TimeValue {
+                ticks: 1_500_000,
+                text: "1.5 us".into(),
+            }),
+            ..Reply::ok()
+        };
+        // Without the space, `weft goto $(weft cursor)` reads it back.
+        assert_eq!(output(&time, Show::Cursor { json: false }), "1.5us\n");
+        assert_eq!(
+            output(&time, Show::Cursor { json: true }),
+            "{\n  \"ticks\": 1500000,\n  \"text\": \"1.5 us\"\n}\n"
+        );
+        let signals = Reply {
+            signals: Some(vec![
+                SignalInfo {
+                    path: "top.clk".into(),
+                    width: Some(1),
+                },
+                SignalInfo {
+                    path: "top.temp".into(),
+                    width: None,
+                },
+            ]),
+            ..Reply::ok()
+        };
+        assert_eq!(output(&signals, Show::Signals { json: false }), "top.clk\ntop.temp\n");
+        assert!(output(&signals, Show::Signals { json: true }).contains("\"width\": 1"));
+        let row = |kind, depth, name: &str, path: Option<&str>, missing| RowInfo {
+            kind,
+            depth,
+            name: name.into(),
+            path: path.map(Into::into),
+            format: None,
+            missing,
+        };
+        let rows = Reply {
+            rows: Some(vec![
+                row(RowKind::Signal, 0, "clk", Some("top.clk"), false),
+                row(RowKind::Group, 0, "alu", None, false),
+                row(RowKind::Signal, 1, "out[7:0]", Some("top.alu.out[7:0]"), false),
+                row(RowKind::Signal, 1, "gone", Some("top.alu.gone"), true),
+            ]),
+            ..Reply::ok()
+        };
+        assert_eq!(
+            output(&rows, Show::Rows { json: false }),
+            "top.clk\nalu/\n  top.alu.out[7:0]\n  top.alu.gone (missing)\n"
+        );
+    }
+
+    #[test]
+    fn adds_say_how_many() {
+        let added = |n| {
+            output(
+                &Reply {
+                    count: Some(n),
+                    ..Reply::ok()
+                },
+                Show::Added,
+            )
+        };
+        assert_eq!(added(5), "added 5 signals\n");
+        assert_eq!(added(1), "added 1 signal\n");
+        assert_eq!(added(0), "added no signals, they are shown already\n");
+        assert_eq!(output(&Reply::ok(), Show::Nothing), "");
+    }
+
+    #[test]
+    fn protocol_mismatches_say_which_side_to_update() {
+        let window = |protocol| Instance {
+            pid: 1,
+            version: "0.1.0".into(),
+            protocol,
+            file: None,
+            loading: false,
+            last_active: 0,
+        };
+        assert!(mismatch(&window(PROTOCOL - 1)).contains("needs a restart"));
+        assert!(mismatch(&window(PROTOCOL + 1)).contains("is newer than this weft command"));
     }
 
     #[test]

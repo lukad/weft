@@ -289,7 +289,30 @@ weft decode console                                   # a decoder of weft.toml, 
 weft decode console --name slow -s baud=500000        # a copy with other settings
 weft decode --run ./packets.py -i clk=top.clk -i data=top.bus.data
 weft list
+weft sim.fst --no-focus          # opens or reloads behind the window you work in
 ```
+
+Other commands read from the window and print one item per line, or JSON with `--json`, for scripts
+and coding agents:
+
+```sh
+weft signals                     # every signal path of the open file
+weft signals 'top.cpu.*'         # those that paths, scopes or globs name
+weft cursor                      # the cursor time, like 1.5us
+weft get top.fsm.state           # its value at the cursor, as its row shows it
+weft get top.cpu.pc @2us --radix dec  # at another time, in another radix
+weft get 'top.alu.*' --json      # several, with their paths
+weft get                         # every signal row at the cursor
+weft get @uart.rx                # a decoder output, by its row's path
+weft rows                        # the rows of the view, a group as NAME/ above its rows
+```
+
+`get` of one signal by its path prints the value alone, so `state=$(weft get top.fsm.state)` works.
+Several signals, a scope or a glob print a path and a value per line, which `while read path value`
+splits. Values come as their rows show them, value names included, and signals without a row in the
+default radix. `--radix` prints plain numbers instead: `bin`, `hex`, `oct`, `dec`, `sdec`, `ascii`,
+`float`, `time` or `pop`. Before a signal's first change its value is `-`, and `null` in JSON. `add`
+says how many signals it added, `--quiet` leaves that out.
 
 With flags after the file, `weft FILE` returns once they apply, even when it had to start Weft, so a
 script gets an exit code and goes on while the window stays open. With no window running, `weft FILE`
@@ -297,7 +320,9 @@ and plain `weft` start Weft in the background and give the shell its prompt back
 `--foreground` runs Weft in the terminal instead, with its log output, until the window closes. `--new`
 always starts another window.
 
-Opening a file that is already shown reloads it if it changed and keeps the view. A script can repeat
+Opening a file brings its window to the front, and one that is already shown is reloaded if it
+changed, keeping the view. With `--no-focus` the focus stays where it is, also when Weft has to start,
+so a Makefile that reopens the waveform after every simulation leaves you in your editor. A script can repeat
 its commands after every run: `add` skips signals that are already on screen, a named marker moves
 to its new time instead of adding a second one, `map` reads a map that is loaded already again, and
 `filter` starts a running filter over. With several windows
@@ -317,9 +342,12 @@ named pipes. Each request and each reply is one line of JSON, so any language ca
 {"id":1,"ok":true,"count":1}
 ```
 
-The commands are `open {path}`, `add {paths, recursive, all, map, filter}`, `remove {paths}`,
-`goto {time}`, `zoom {start, end}`, `zoom_fit`, `marker {time, name}`, `reload`, `view {path}`,
-`map {path, rows}`, `filter {filter, rows}` and `hello`, which describes the window. Times are tick
+The commands are `open {path, background}`, `add {paths, recursive, all, map, filter}`,
+`remove {paths}`, `goto {time}`, `zoom {start, end}`, `zoom_fit`, `marker {time, name}`, `reload`,
+`view {path}`, `map {path, rows}`, `filter {filter, rows}`, `decode {decoder}` and `hello`, which
+describes the window. The reading commands are `signals {patterns, recursive}`, answered in `signals`
+as `[{path, width}]`, `cursor`, answered in `time` as `{ticks, text}`, `get {paths, time, radix}`,
+answered in `time` and in `values` as `[{path, value}]`, and `rows`, answered in `rows`. Times are tick
 counts or strings like `"1.5us"`. A filter is `{program, args, radix, name, signals}`, where only
 `program`, an absolute path, is required.
 

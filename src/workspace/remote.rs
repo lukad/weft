@@ -8,17 +8,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::*;
-use weft_core::control::{self, Command, Match, Reply};
+use weft_core::control::{self, Command, Match, Reply, RowInfo, RowKind, SignalInfo, SignalValue, TimeArg, TimeValue};
 use weft_core::derive::DecoderSpec;
+use weft_core::format::format_value;
 use weft_core::mapping::Warning;
+use weft_core::model::EnumMap;
 use weft_core::model::Hierarchy;
 use weft_core::view_file::{self, ViewFile};
-use weft_core::{FilterSpec, Time, VarId, Waveform};
+use weft_core::{FilterSpec, Format, FormatContext, Radix, SignalId, Time, Value, VarId, Waveform};
 
 use super::{Workspace, group_thousands};
 use crate::control::ControlRequest;
 use crate::control::server::lock;
-use crate::document::{Document, NamesChoice, OutlineItem, Row, Untrusted, map_name};
+use crate::document::{Document, NamesChoice, OutlineItem, Row, RowId, SignalRow, Source, Untrusted, map_name};
 use crate::ui::hierarchy::{LARGE_IMPORT, scope_outline};
 use crate::ui::trust_dialog::home_relative;
 
@@ -32,24 +34,34 @@ impl Workspace {
                 reply.instance = Some(lock(&self.instance).clone());
                 request.answer(reply);
             }
-            Command::Open { path } => {
-                let path = path.clone();
-                self.control_open(path, request, window, cx);
+            Command::Open { path, background } => {
+                let (path, background) = (path.clone(), *background);
+                self.control_open(path, background, request, window, cx);
             }
             _ if self.loading.is_some() => self.queued.push(request),
             _ => self.control_file(request, window, cx),
         }
     }
 
-    fn control_open(&mut self, path: PathBuf, request: ControlRequest, window: &mut Window, cx: &mut Context<Self>) {
+    fn control_open(
+        &mut self,
+        path: PathBuf,
+        background: bool,
+        request: ControlRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let path = std::path::absolute(&path).unwrap_or(path);
         if !path.is_file() {
             request.answer(Reply::error(format!("{} is not a file", path.display())));
             return;
         }
-        // Whoever opened the file wants to look at it.
-        cx.activate(true);
-        window.activate_window();
+        // Whoever opened the file wants to look at it, unless they said that
+        // they keep working elsewhere, as a build that reopens it might.
+        if !background {
+            cx.activate(true);
+            window.activate_window();
+        }
         let is_view = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case(view_file::EXTENSION));
@@ -116,6 +128,14 @@ impl Workspace {
             Command::View { path } => {
                 let path = path.clone();
                 apply_view(doc, path, request, cx);
+            }
+            Command::Signals { patterns, recursive } => {
+                let (patterns, recursive) = (patterns.clone(), *recursive);
+                list_signals(doc, patterns, recursive, request, cx);
+            }
+            Command::Get { paths, time, radix } => {
+                let (paths, time, radix) = (paths.clone(), time.clone(), *radix);
+                get(doc, paths, time, radix, request, cx);
             }
             command => {
                 let reply = doc.update(cx, |d, cx| {
@@ -204,6 +224,19 @@ fn apply(d: &mut Document, command: &Command) -> Result<Reply, String> {
             d.place_marker(t, name.clone().map(Into::into));
         }
         Command::Remove { paths } => return Ok(remove(d, paths)),
+        Command::Cursor => {
+            let t = d.cursor.ok_or("the cursor is not placed, place it with goto")?;
+            return Ok(Reply {
+                time: Some(TimeValue::new(t, &d.time_format())),
+                ..Reply::ok()
+            });
+        }
+        Command::Rows => {
+            return Ok(Reply {
+                rows: Some(d.rows.iter().map(row_info).collect()),
+                ..Reply::ok()
+            });
+        }
         Command::Hello
         | Command::Open { .. }
         | Command::Add { .. }
@@ -211,6 +244,8 @@ fn apply(d: &mut Document, command: &Command) -> Result<Reply, String> {
         | Command::Filter { .. }
         | Command::Decode { .. }
         | Command::View { .. }
+        | Command::Signals { .. }
+        | Command::Get { .. }
         | Command::Reload => {
             return Err("this command is handled elsewhere".into());
         }
@@ -258,6 +293,215 @@ fn remove(d: &mut Document, paths: &[String]) -> Reply {
     d.remove_rows(&ids);
     Reply {
         count: Some(ids.len()),
+        warnings,
+        ..Reply::ok()
+    }
+}
+
+fn row_info(row: &Row) -> RowInfo {
+    let name = row.alias.as_ref().unwrap_or(&row.name).to_string();
+    match row.as_signal() {
+        Some(s) => RowInfo {
+            kind: RowKind::Signal,
+            depth: row.depth,
+            name,
+            path: Some(s.path.clone()),
+            format: s.width().and_then(|w| s.format.badge(w)),
+            missing: s.source.is_none(),
+        },
+        None => RowInfo {
+            kind: RowKind::Group,
+            depth: row.depth,
+            name,
+            path: None,
+            format: None,
+            missing: false,
+        },
+    }
+}
+
+/// Lists the signals of the file off the UI thread, as a large design has
+/// many.
+fn list_signals(doc: Entity<Document>, patterns: Vec<String>, recursive: bool, request: ControlRequest, cx: &mut App) {
+    let wave = doc.read(cx).wave.clone();
+    cx.background_spawn(async move {
+        let h = &wave.hierarchy;
+        let listed = control::signals_of(h, &patterns, recursive);
+        let signals = listed
+            .vars
+            .iter()
+            .map(|&v| SignalInfo {
+                path: h.var_path(v),
+                width: h.var(v).width(),
+            })
+            .collect();
+        request.answer(Reply {
+            signals: Some(signals),
+            warnings: listed.warnings(),
+            ..Reply::ok()
+        });
+    })
+    .detach();
+}
+
+/// What `get` reads: a signal of the file, or a signal row, which may show
+/// a decoder output.
+enum Target {
+    Var(VarId),
+    Row(RowId),
+}
+
+/// Reads values at a time. The signals are matched and loaded off the UI
+/// thread, then formatted as their rows show them.
+fn get(
+    doc: Entity<Document>,
+    paths: Vec<String>,
+    time: Option<TimeArg>,
+    radix: Option<Radix>,
+    request: ControlRequest,
+    cx: &mut App,
+) {
+    let d = doc.read(cx);
+    let mut warnings = Vec::new();
+    let t = match (&time, d.cursor) {
+        (Some(time), _) => match time.resolve(&d.time_format()) {
+            Ok(t) => clamp(d, t, &mut warnings),
+            Err(e) => return request.answer(Reply::error(e)),
+        },
+        (None, Some(t)) => t,
+        (None, None) => return request.answer(Reply::error("the cursor is not placed, ask for a time like @1us")),
+    };
+    // Without paths every signal row is read. Rows of decoder outputs
+    // match here, as the file does not have them.
+    let rows: Vec<(RowId, &SignalRow)> = d
+        .rows
+        .iter()
+        .filter_map(|r| Some((r.id, r.as_signal()?)))
+        .filter(|(_, s)| {
+            paths.is_empty()
+                || matches!(s.source, Some(Source::Derived(_)))
+                    && paths.iter().any(|p| control::path_matches(p, &s.path))
+        })
+        .collect();
+    let row_signals: Vec<SignalId> = rows
+        .iter()
+        .filter_map(|(_, s)| match s.source {
+            Some(Source::File(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
+    let row_paths: Vec<String> = rows.iter().map(|(_, s)| s.path.clone()).collect();
+    let rows: Vec<RowId> = rows.into_iter().map(|(id, _)| id).collect();
+    let wave = d.wave.clone();
+    let doc = doc.downgrade();
+    cx.spawn(async move |cx| {
+        let listed = {
+            let wave = wave.clone();
+            let paths = paths.clone();
+            cx.background_spawn(async move {
+                let listed = (!paths.is_empty()).then(|| control::signals_of(&wave.hierarchy, &paths, false));
+                let h = &wave.hierarchy;
+                let mut ids = row_signals;
+                ids.extend(listed.iter().flat_map(|l| l.vars.iter().map(|&v| h.var(v).signal)));
+                wave.ensure_loaded(&ids);
+                listed
+            })
+            .await
+        };
+        let mut targets = Vec::new();
+        if let Some(mut listed) = listed {
+            // A pattern that names a decoder output did match.
+            listed
+                .unmatched
+                .retain(|p| !row_paths.iter().any(|path| control::path_matches(p, path)));
+            warnings.extend(listed.warnings());
+            targets.extend(listed.vars.into_iter().map(Target::Var));
+        }
+        targets.extend(rows.into_iter().map(Target::Row));
+        let reply = doc
+            .read_with(cx, |d, _| read_values(d, &wave, t, &targets, radix, warnings))
+            .unwrap_or_else(|_| Reply::error("the file was closed"));
+        request.answer(reply);
+    })
+    .detach();
+}
+
+/// The values of `targets` at `t`, for `get`.
+fn read_values(
+    d: &Document,
+    wave: &Arc<Waveform>,
+    t: Time,
+    targets: &[Target],
+    radix: Option<Radix>,
+    mut warnings: Vec<String>,
+) -> Reply {
+    if !Arc::ptr_eq(&d.wave, wave) {
+        return Reply::error("the file was reloaded while its signals were read, run the command again");
+    }
+    if targets.is_empty() {
+        let error = if warnings.is_empty() {
+            "no signal rows are shown, name the signals to read"
+        } else {
+            "nothing to read"
+        };
+        return Reply {
+            warnings,
+            ..Reply::error(error)
+        };
+    }
+    let h = &d.wave.hierarchy;
+    let tf = d.time_format();
+    let text = |value: Value, row: Option<&SignalRow>, enum_map: Option<&EnumMap>| {
+        if value.is_gap() {
+            return None;
+        }
+        let plain = FormatContext {
+            time: Some(tf),
+            ..FormatContext::default()
+        };
+        Some(match (radix, row) {
+            (Some(radix), _) => format_value(&value, &Format::new(radix), &plain),
+            (None, Some(s)) => format_value(&value, &s.format, &d.format_context(s)),
+            (None, None) => format_value(
+                &value,
+                &Format::new(d.default_radix),
+                &FormatContext { enum_map, ..plain },
+            ),
+        })
+    };
+    let mut values = Vec::new();
+    for target in targets {
+        let (path, row, data, enum_map) = match *target {
+            Target::Var(v) => {
+                let var = h.var(v);
+                // The first row that shows the signal says how.
+                let row = d.rows.iter().filter_map(Row::as_signal).find(|s| s.var == Some(v));
+                (h.var_path(v), row, d.wave.signal(var.signal), var.enum_map.as_deref())
+            }
+            Target::Row(id) => {
+                let Some(row) = d.index_of(id).map(|ix| &d.rows[ix]) else {
+                    continue;
+                };
+                let Some(s) = row.as_signal() else {
+                    continue;
+                };
+                (s.path.clone(), Some(s), d.signal(row), s.enum_map.as_deref())
+            }
+        };
+        let Some(data) = data else {
+            warnings.push(match row {
+                Some(s) if s.source.is_none() => format!("{path} is not in the file"),
+                _ => format!("{path} has no data yet"),
+            });
+            values.push(SignalValue { path, value: None });
+            continue;
+        };
+        let value = data.value_at(t).and_then(|v| text(v, row, enum_map));
+        values.push(SignalValue { path, value });
+    }
+    Reply {
+        time: Some(TimeValue::new(t, &tf)),
+        values: Some(values),
         warnings,
         ..Reply::ok()
     }
@@ -647,5 +891,175 @@ mod tests {
             without_shown(vec![(0, var(5)), (0, Group("g".into())), (1, var(5))], shown(&[])),
             [(0, var(5))]
         );
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use weft_core::control::{Command, Reply, RowKind, TimeArg};
+    use weft_core::{OpenOptions, Progress, Radix, Waveform};
+
+    use super::{apply, get, list_signals};
+    use crate::control::ControlRequest;
+    use crate::document::{Document, OutlineItem};
+
+    /// basic.vcd in ns: top { clk, count[7:0], bus[3:0], temp, tick,
+    /// cpu { pc[31:0], clk, wide[159:0] } }
+    fn open(cx: &mut TestAppContext) -> Entity<Document> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/weft-core/tests/data/basic.vcd");
+        let wave = Arc::new(Waveform::open(&path, &OpenOptions::default(), &Progress::new()).unwrap());
+        cx.new(|cx| Document::new("basic.vcd".into(), wave, Radix::Hex, cx))
+    }
+
+    /// Shows `paths`, in a group when `group` is given.
+    fn show(cx: &mut TestAppContext, doc: &Entity<Document>, group: Option<&str>, paths: &[&str]) {
+        doc.update(cx, |d, cx| {
+            let h = &d.wave.hierarchy;
+            let depth = u8::from(group.is_some());
+            let mut items: Vec<(u8, OutlineItem)> =
+                group.map(|g| (0, OutlineItem::Group(g.into()))).into_iter().collect();
+            items.extend(
+                paths
+                    .iter()
+                    .map(|p| (depth, OutlineItem::Var(h.resolve_path(p).unwrap()))),
+            );
+            d.add_outline(&items, None, cx);
+        });
+    }
+
+    fn ask(cx: &mut TestAppContext, doc: &Entity<Document>, command: Command) -> Reply {
+        let (request, mut rx) = ControlRequest::new(command.clone());
+        cx.update(|cx| match command {
+            Command::Get { paths, time, radix } => get(doc.clone(), paths, time, radix, request, cx),
+            Command::Signals { patterns, recursive } => list_signals(doc.clone(), patterns, recursive, request, cx),
+            command => {
+                let reply = doc.update(cx, |d, _| apply(d, &command));
+                request.answer(reply.unwrap_or_else(Reply::error));
+            }
+        });
+        cx.run_until_parked();
+        rx.try_recv().unwrap().expect("the command was not answered")
+    }
+
+    fn get_at(paths: &[&str], time: Option<&str>, radix: Option<Radix>) -> Command {
+        Command::Get {
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            time: time.map(TimeArg::from),
+            radix,
+        }
+    }
+
+    fn values(reply: &Reply) -> Vec<(String, Option<String>)> {
+        let values = reply.values.as_ref().expect("no values in the reply");
+        values.iter().map(|v| (v.path.clone(), v.value.clone())).collect()
+    }
+
+    fn pair(path: &str, value: Option<&str>) -> (String, Option<String>) {
+        (path.to_string(), value.map(str::to_string))
+    }
+
+    #[gpui_kit::test]
+    fn get_reads_in_the_rows_format(cx: &mut TestAppContext) {
+        let doc = open(cx);
+        show(cx, &doc, None, &["top.count[7:0]"]);
+        doc.update(cx, |d, _| {
+            let s = d.rows[0].as_signal_mut().unwrap();
+            s.format.radix = Radix::Unsigned;
+        });
+        // At 12 ns count is 0xa5. Its row shows decimal, pc has no row and
+        // shows in the default radix.
+        let reply = ask(cx, &doc, get_at(&["top.count", "top.cpu.pc"], Some("12ns"), None));
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(reply.time.as_ref().unwrap().ticks, 12);
+        assert_eq!(
+            values(&reply),
+            [
+                pair("top.count[7:0]", Some("165")),
+                pair("top.cpu.pc[31:0]", Some("00000000"))
+            ]
+        );
+        let reply = ask(cx, &doc, get_at(&["top.count"], Some("12"), Some(Radix::Bin)));
+        assert_eq!(values(&reply), [pair("top.count[7:0]", Some("10100101"))]);
+        let reply = ask(cx, &doc, get_at(&["top.temp"], Some("12ns"), None));
+        assert_eq!(values(&reply), [pair("top.temp", Some("-2.25"))]);
+    }
+
+    #[gpui_kit::test]
+    fn get_reads_globs_rows_and_the_cursor(cx: &mut TestAppContext) {
+        let doc = open(cx);
+        let reply = ask(cx, &doc, get_at(&["top.clk"], None, None));
+        assert!(!reply.ok);
+        assert!(reply.error.unwrap().contains("cursor is not placed"));
+
+        doc.update(cx, |d, _| d.set_cursor(20));
+        let reply = ask(cx, &doc, get_at(&["top.cpu.*", "top.nope"], None, None));
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(reply.time.as_ref().unwrap().text, "20 ns");
+        let read = values(&reply);
+        assert_eq!(read.len(), 3);
+        assert_eq!(read[0], pair("top.cpu.pc[31:0]", Some("deadbeef")));
+        assert_eq!(read[1], pair("top.cpu.clk", Some("0")));
+        assert_eq!(reply.warnings, ["nothing matches \"top.nope\""]);
+
+        // Without paths, every signal row in order.
+        let reply = ask(cx, &doc, get_at(&[], None, None));
+        assert!(!reply.ok);
+        show(cx, &doc, Some("g"), &["top.bus[3:0]", "top.clk"]);
+        let reply = ask(cx, &doc, get_at(&[], None, None));
+        assert_eq!(
+            values(&reply),
+            [pair("top.bus[3:0]", Some("x")), pair("top.clk", Some("0"))]
+        );
+        // Past the end the last values hold, with a warning.
+        let reply = ask(cx, &doc, get_at(&["top.clk"], Some("1ms"), None));
+        assert!(reply.ok);
+        assert_eq!(reply.warnings.len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn signals_rows_and_the_cursor_answer(cx: &mut TestAppContext) {
+        let doc = open(cx);
+        let all = ask(
+            cx,
+            &doc,
+            Command::Signals {
+                patterns: vec![],
+                recursive: false,
+            },
+        );
+        assert_eq!(all.signals.unwrap().len(), 8);
+        let cpu = ask(
+            cx,
+            &doc,
+            Command::Signals {
+                patterns: vec!["top.cpu".into()],
+                recursive: false,
+            },
+        );
+        let cpu = cpu.signals.unwrap();
+        assert_eq!(
+            cpu.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+            ["top.cpu.pc[31:0]", "top.cpu.clk", "top.cpu.wide[159:0]"]
+        );
+        assert_eq!(cpu[2].width, Some(160));
+
+        assert!(!ask(cx, &doc, Command::Cursor).ok);
+        doc.update(cx, |d, _| d.set_cursor(1500));
+        assert_eq!(ask(cx, &doc, Command::Cursor).time.unwrap().text, "1.5 us");
+
+        show(cx, &doc, Some("cpu"), &["top.cpu.pc[31:0]", "top.cpu.clk"]);
+        let rows = ask(cx, &doc, Command::Rows).rows.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            (rows[0].kind, rows[0].depth, rows[0].name.as_str()),
+            (RowKind::Group, 0, "cpu")
+        );
+        assert_eq!(rows[1].path.as_deref(), Some("top.cpu.pc[31:0]"));
+        assert_eq!((rows[1].depth, rows[1].format.as_deref()), (1, Some("hex")));
+        assert_eq!(rows[2].format, None);
     }
 }
