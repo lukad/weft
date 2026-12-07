@@ -19,6 +19,8 @@ dunce = "1"
 [package]
 name = "weft"
 description = "A fast, friendly waveform viewer"
+homepage = "https://weft.fnord.tech"
+repository = "https://github.com/lukad/weft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

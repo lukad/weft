@@ -6,6 +6,7 @@
 // The `Action` derive refers to `gpui::...` paths.
 extern crate gpui_kit as gpui;
 
+mod about;
 mod actions;
 #[cfg(target_os = "linux")]
 mod appimage;
@@ -107,6 +108,7 @@ fn main() {
             })
             .detach();
         }
+        cx.on_action(|_: &actions::About, cx| about::open(cx));
         cx.on_action(|_: &actions::OpenPreferences, cx| preferences::open(cx));
         // The workspace observes the store and applies the new theme.
         cx.on_action(|_: &actions::ToggleTheme, cx| {

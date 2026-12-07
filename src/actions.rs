@@ -8,6 +8,7 @@ actions!(
     weft,
     [
         Quit,
+        About,
         Open,
         Reload,
         SaveView,
@@ -85,6 +86,7 @@ pub const WORKSPACE_CONTEXT: &str = "Workspace";
 pub const WAVES_CONTEXT: &str = "WaveView";
 pub const HIERARCHY_CONTEXT: &str = "Hierarchy";
 pub const PREFERENCES_CONTEXT: &str = "Preferences";
+pub const ABOUT_CONTEXT: &str = "About";
 
 pub fn bind_keys(cx: &mut App) {
     let waves = Some(WAVES_CONTEXT);
@@ -98,6 +100,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("shift-s"), SaveViewAs, None),
         KeyBinding::new(primary!("w"), CloseFile, None),
         KeyBinding::new(primary!("w"), CloseWindow, Some(PREFERENCES_CONTEXT)),
+        KeyBinding::new(primary!("w"), CloseWindow, Some(ABOUT_CONTEXT)),
+        KeyBinding::new("escape", CloseWindow, Some(ABOUT_CONTEXT)),
         KeyBinding::new(primary!(","), OpenPreferences, None),
         // Bound in the main window's context, not globally: a binding with
         // no context counts as the deepest one and would win over a text

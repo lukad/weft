@@ -80,6 +80,8 @@ fn menus(cx: &App) -> Vec<Menu> {
         ]);
     } else {
         menus.push(Menu::new("Weft").items([
+            MenuItem::action("About Weft", About),
+            MenuItem::separator(),
             MenuItem::action("Settings...", OpenPreferences),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -134,7 +136,9 @@ fn menus(cx: &App) -> Vec<Menu> {
             MenuItem::action("Remove Selected Rows", RemoveSelected),
         ]),
     ]);
-    if !IN_WINDOW {
+    if IN_WINDOW {
+        menus.push(Menu::new("Help").items([MenuItem::action("About Weft", About)]));
+    } else {
         menus.push(Menu::new("Window").items([]));
     }
     menus
