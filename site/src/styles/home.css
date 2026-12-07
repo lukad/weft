@@ -81,6 +81,25 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 }
 @media (max-width: 639px) { .bento .panel { --p-h: 180px; } }
 
+/* a phone: a picture cut down to a phone's width shows the names and the first moments of the run,
+   so each one has a copy of its own (.p-phone, index.astro) zoomed in on what its card is about, and
+   each panel is as tall as its picture needs (--p-h-sm) */
+.stage > .p-phone { display: none; }
+@media (max-width: 639px) {
+  .stage > .p-phone { display: block; }
+  .stage > .p-desk { display: none; }
+  :is(#tools, #names) .bento .panel { --p-h: var(--p-h-sm, 180px); max-height: none; }
+  /* the whole run shows the band for the screen's width (index.astro) */
+  .stage > .p-band { display: none; }
+  /* the search window keeps its desktop width, so its browser shows, and its own rounded box cuts it
+     at the same inset as every other picture */
+  .stage > .p-search {
+    width: auto; overflow: hidden; border-radius: 12px;
+    box-shadow: 0 0 0 1px var(--wv-border), 0 18px 40px -24px rgb(0 0 0 / .35);
+  }
+  .stage > .p-search > .wf { width: 960px; max-width: none; height: 100%; }
+}
+
 /* a tall desktop screen: each card is a row of its own, the words beside a wide panel, two rows a
    screen, so a panel stays wider than tall where two cards side by side would stand on end */
 @media (min-width: 1024px) and (min-height: 960px) {
@@ -123,6 +142,7 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
    sits in its own top-right corner */
 .views-frame { --ax: 40px; --ay: 40px; }
 .views-frame .stage > .p-win { right: 40px; }
+@media (max-width: 639px) { .views-frame .stage > .p-win { right: 16px; } }
 .views-list { display: grid; gap: var(--s-3); margin: var(--s-2) 0 0; padding: 0; list-style: none; }
 .views-list > li { padding-top: var(--s-3); border-top: 1px solid var(--line); }
 
@@ -186,17 +206,30 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 .decode-frame { --ax: 40px; --ay: 40px; background: color-mix(in oklab, var(--ink) 6%, var(--bg)); }
 .decode-frame .stage > .p-win { right: 40px; bottom: 40px; }
 .decode-frame .stage > .p-win > .wf { height: 100%; }
-@media (max-width: 639px) { .decode-frame .stage > .p-win { right: 16px; bottom: 16px; } }
+/* a phone keeps both decoders whole: the window's bar, ruler and status and the twelve rows from tx down to
+   the flash decoder's error row, under a 24px inset and over a 16px one */
+@media (max-width: 639px) {
+  .decode-frame { min-height: calc(24px + 34px + 28px + 12 * 24px + 26px + 16px); }
+  .decode-frame .stage > .p-win { right: 16px; bottom: 16px; }
+}
 
 /* value names: a file or a filter over the lanes it names, the project file alone, the trust dialog
    over the rows it leaves as they were */
 .p-file { --bx: 24px; --by: 24px; }
 .p-toml { --ax: 28px; }
-/* the dialog centred on its panel, as narrow as the panel needs; a phone's short panel shows its top */
+/* the project file fills its panel from side to side, as an editor pane would, with the same inset
+   on both sides */
+@media (min-width: 640px) { .stage > .p-toml { right: var(--ax); } }
+.p-toml > .cf { width: auto; }
+/* the dialog centred on its panel, as narrow as the panel needs. On a phone the dialog stands in the
+   panel's flow, so the panel grows to hold all of it down to its buttons. */
 .stage > .p-dialog { inset: 0; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 24px; }
 .p-dialog > .td { width: min(470px, 100%); }
 @media (max-width: 1279px) { .stage > .p-dialog { place-items: start center; padding: 24px 24px 0; } }
-@media (max-width: 639px) { .stage > .p-dialog { padding: 16px 16px 0; } }
+@media (max-width: 639px) {
+  .panel > .stage:has(> .p-dialog), .stage > .p-dialog { position: relative; }
+  .stage > .p-dialog { padding: 16px; }
+}
 /* a file or a filter sits over the lanes, which only the wide cards leave beside the names */
 @media (max-width: 1279px) { .p-file { display: none; } }
 @media (max-width: 639px) { .cf__text { font-size: 11.5px; padding-inline: 12px; } }

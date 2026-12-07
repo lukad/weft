@@ -38,6 +38,7 @@ export interface View {
   t0: number;
   t1: number;
   width: number; // px of the wave area
+  seen?: number; // px of it that every screen shows: chips, and labels that start in it, stay inside it
   rowH: number;
   cursor?: number;
   baseline?: number;
@@ -249,6 +250,14 @@ export function namesWidth(rows: Row[], opts: { tags?: boolean; min?: number } =
   return w;
 }
 
+/** A crop's names column (WaveCrop): its header with the view's count, and wide enough for that and for
+ *  every name, with its format tag unless tags is off. */
+export function cropNames(rows: Row[], opts: { count?: number; tags?: boolean; min?: number } = {}) {
+  const head = `Signals (${opts.count ?? rows.filter((r) => !r.group).length})`;
+  const min = Math.max(opts.min ?? 0, Math.ceil(16 + head.length * 7.6));
+  return { head, width: namesWidth(rows, { tags: opts.tags ?? true, min }) };
+}
+
 export function formatValue(s: Signal, v: Val, radix: Radix = 'hex', frac = 0, names?: Names): string {
   if (v === null) return '';
   if (names && typeof v === 'number' && names.values[v]) return names.values[v].name;
@@ -373,6 +382,8 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
   const top0 = ruler ? RULER_H : 0;
   const H = top0 + rowsHeight(rows, v.rowH);
   const W = v.width;
+  // what a reader sees for sure, as Weft lays out its chips and labels in what its window shows
+  const S = Math.min(W, v.seen ?? W);
   const x = (t: number) => ((t - v.t0) / (v.t1 - v.t0)) * W;
   const inView = (px: number) => px >= -1 && px <= W + 1;
   const out: string[] = [];
@@ -519,7 +530,7 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
         else if (g.val === 'z') zp += p;
         else if (tint) tinted.set(tint, (tinted.get(tint) ?? '') + p);
         else norm += p;
-        const vx0 = Math.max(x0 + sl, 0) + 3, vx1 = Math.min(x1 - sl, W) - 3;
+        const vx0 = Math.max(x0 + sl, 0) + 3, vx1 = Math.min(x1 - sl, x0 < S ? S : W) - 3;
         if (vx1 - vx0 < CHAR_W) continue;
         const f = fit(formatValue(s, g.val, row.radix, row.frac, row.names), vx0, vx1);
         // a value takes the text colour from weft-window.css, an x or a z its own
@@ -542,10 +553,10 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
   // the baseline's delta in the free part of its span (paint.rs ruler_chips)
   const taken: Chip[] = [];
   let pill: { chip: Chip; text: string } | null = null;
-  if (ruler && v.cursor !== undefined && inView(x(v.cursor))) {
+  if (ruler && v.cursor !== undefined && inView(x(v.cursor)) && x(v.cursor) <= S + 1) {
     const text = timeLabel(v.cursor);
     const w = chipW(text);
-    pill = { chip: { x: Math.max(1, Math.min(W - 1 - w, x(v.cursor) - w / 2)), w, hang: 'free' }, text };
+    pill = { chip: { x: Math.max(1, Math.min(S - 1 - w, x(v.cursor) - w / 2)), w, hang: 'free' }, text };
     taken.push(pill.chip);
   }
   const flags = (v.markers ?? [])
@@ -553,14 +564,14 @@ export function waveSvg(rows: Row[], v: View, opts: { ruler?: boolean } = {}): s
     .filter((f) => inView(f.line))
     .sort((a, b) => a.line - b.line)
     .map(({ line, m }) => {
-      const chip = ruler ? placeFlag(line, chipW(m.name), taken, W) : null;
+      const chip = ruler ? placeFlag(line, chipW(m.name), taken, S) : null;
       if (chip) taken.push(chip);
       return { line, chip, text: m.name };
     });
   let delta: { chip: Chip; text: string } | null = null;
   if (ruler && v.baseline !== undefined && v.cursor !== undefined) {
     const xa = x(v.baseline), xb = x(v.cursor);
-    let a = Math.max(0, Math.min(xa, xb)), b = Math.min(W, Math.max(xa, xb));
+    let a = Math.max(0, Math.min(xa, xb)), b = Math.min(S, Math.max(xa, xb));
     if (pill) {
       if (xb > xa) b = Math.min(b, pill.chip.x);
       else a = Math.max(a, pill.chip.x + pill.chip.w);

@@ -62,6 +62,17 @@ markers each picture shows. Each picture holds more rows than a laptop screen sh
 gets signals all the way down instead of an empty window; the frames stop under the last row on a
 screen taller still.
 
+A phone gets a copy of each wave picture of its own (`.p-phone`, shown under 640px wide in place of
+the `.p-desk` one): the same view zoomed in so what its card is about lands in the first 170px of
+lanes, without the format tags, and with only the top rows the phone panel shows. `phone()` and
+`top()` in `index.astro` build them. Every phone picture fills its box, 16px in from both sides of its
+panel: the lanes are drawn 460px wide, enough for a 639px screen, but the cursor pill, the marker
+flags, the baseline's delta and the value labels that start there are laid out in the lanes a 360px
+screen shows (`box`, the `seen` width in `wave.ts`), as Weft lays them out in a narrow window, so no
+phone cuts a chip. The zoomed-out run can't run past its end, so it comes in bands of screen widths,
+each fit to its widest screen (`wholeBands`). The search window keeps its desktop width and its own
+rounded box cuts it. Check a new picture from 360 to 639px wide.
+
 Every colour is a CSS variable from `themeCss()` in `wave.ts`, filled from Weft's light and dark
 themes (`src/theme.rs`), so the pictures follow the page's light or dark mode with no second copy.
 

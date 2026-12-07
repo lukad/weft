@@ -15,6 +15,7 @@ interface TreeItem {
   kind: 'scope' | 'bit' | 'vec' | 'real';
   open?: boolean;
   count?: number;
+  box?: number; // the narrowest the window is shown, under 560px: chips stay in the lanes it leaves
   width?: string;
   shown?: boolean;
 }
@@ -43,6 +44,7 @@ interface Props {
   sideW?: number; // the browser's width, 280 in the app until it is dragged; the pictures use less
   toast?: string; // a notice in the window's top-right corner, as Weft shows after a reload
   decoders?: Decoder[]; // the project file's decoders, listed under the tree as hierarchy.rs does
+  count?: number; // the rows of the whole view, for the header, when rows is only its top
 }
 
 interface Decoder {
@@ -76,9 +78,14 @@ const {
   sideW = 172,
   toast,
   decoders,
+  count,
+  box,
 } = Astro.props;
 
-const svg = waveSvg(rows, { t0, t1, width: waveWidth, rowH, cursor, baseline, markers });
+// the names column of a window under 560px, which leaves the rest to the lanes
+const namesSm = namesWidth(rows, { tags: false, min: 100 });
+const seen = box === undefined ? undefined : box - namesSm;
+const svg = waveSvg(rows, { t0, t1, width: waveWidth, seen, rowH, cursor, baseline, markers });
 const values = cursor !== undefined ? valuesAt(rows, cursor) : rows.map(() => ({ text: '', unknown: false }));
 // the browser's tree as the app flattens it (hierarchy.rs flatten_tree): a scope, then its signals,
 // then its scopes, each in name order, with the count of its own signals beside it
@@ -108,13 +115,13 @@ const hits = search ? find(search) : [];
 const marked = (text: string, from: number, idx: number[]) =>
   [...text].map((ch, i) => ({ ch, on: idx.includes(from + i) }));
 const footer = search ? `${hits.length} matches` : `${all.length} signals in ${scopes.size} scopes`;
-const shownCount = rows.filter((r) => !r.group).length;
+const shownCount = count ?? rows.filter((r) => !r.group).length;
 const bodyH = RULER_H + rows.reduce((h, r) => h + (r.units ?? 1) * rowH, 0);
 const vars = {
   '--wf-row': `${rowH}px`,
   '--wf-ruler-h': `${RULER_H}px`,
   '--wf-names': `${namesWidth(rows, { min: namesW })}px`,
-  '--wf-names-sm': `${namesWidth(rows, { tags: false, min: 100 })}px`,
+  '--wf-names-sm': `${namesSm}px`,
   '--wf-values': showValues ? `${valuesW}px` : '0px',
   '--wf-side': `${sideW}px`,
   '--wf-body-h': `${bodyH}px`,

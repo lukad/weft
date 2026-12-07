@@ -1,7 +1,7 @@
 ---
 // A piece of Weft's wave area without the window around it: the names column and the lanes, for
 // the small panels. Drawn by the same code as the full window.
-import { waveSvg, rowName, badge, namesWidth, rowVars, type Row, type Marker } from '../lib/wave';
+import { waveSvg, rowName, badge, cropNames, rowVars, type Row, type Marker } from '../lib/wave';
 import SigName from './SigName.astro';
 import '../styles/weft-window.css';
 
@@ -16,6 +16,9 @@ interface Props {
   markers?: Marker[];
   ruler?: boolean;
   namesW?: number; // the least width, the column grows to fit the longest name
+  tags?: boolean; // the format tags beside the names, which Weft leaves out of a narrow window
+  count?: number; // the rows of the whole view, for the header, when rows is only its top
+  box?: number; // the narrowest the picture is shown: chips stay in the lanes it leaves beside the names
   label?: string;
   class?: string;
 }
@@ -31,14 +34,17 @@ const {
   markers,
   ruler = true,
   namesW = 0,
+  tags = true,
+  count,
+  box,
   label,
   class: cls = '',
 } = Astro.props;
 
 // the header the app puts over the names, level with the ruler (wave_view.rs header_cell)
-const head = `Signals (${rows.filter((r) => !r.group).length})`;
-const names = namesWidth(rows, { min: Math.max(namesW, Math.ceil(16 + head.length * 7.6)) });
-const svg = waveSvg(rows, { t0, t1, width, rowH, cursor, baseline, markers }, { ruler });
+const { head, width: names } = cropNames(rows, { count, tags, min: namesW });
+const seen = box === undefined ? undefined : box - names;
+const svg = waveSvg(rows, { t0, t1, width, seen, rowH, cursor, baseline, markers }, { ruler });
 const vars = {
   '--wf-row': `${rowH}px`,
   '--wf-ruler-h': ruler ? '28px' : '0px',
@@ -58,7 +64,7 @@ const vars = {
     {rows.map((row) => (
       <div class:list={['wf__name', { 'wf__name--group': row.group }]} style={rowVars(row, true)}>
         {row.group ? <span class="wf__gchev">{'⌄'}</span> : <i></i>}<span><SigName text={rowName(row)} /></span>
-        {(row.count ?? badge(row)) && <em>{row.count ?? badge(row)}</em>}
+        {tags && (row.count ?? badge(row)) && <em>{row.count ?? badge(row)}</em>}
       </div>
     ))}
   </div>
