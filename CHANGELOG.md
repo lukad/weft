@@ -6,6 +6,52 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.2.0](https://github.com/lukad/weft/compare/v0.1.3...v0.2.0) (2026-12-07)
+
+### Features
+
+* set, move and clear the baseline
+* name bus values with value map files
+* name bus values with value filter programs
+* read value maps and filters from a weft.toml project file
+* decode uart, spi, i2c and valid/ready buses, and run decoder programs
+* read negative keys in value maps
+
+### Bug Fixes
+
+* cli: warn when a time is outside the file
+* check a remote view's programs against the view's folder
+* keep a remembered view's programs behind its view file's trust
+* look for weft.toml only in folders above the waveform
+* trust no folder whose real path cannot be found
+* stop filters and decoder programs that write endless lines
+* run decoder programs on threads of their own
+* make enter keep restricted mode and offer no wide parent folder
+* stop what filters and decoder programs leave running
+* decode: only count clock edges from a known level
+* decode: read i2c lines that change at the same time in order
+* decode: show a uart frame the end of the file cuts short
+* decode: read a released uart line as idle
+* decode: offer 1.5 stop bits for uart
+* decode: keep the derived value index small for wide values
+* keep scope brackets when matching exact signal paths
+* keep project decoders following weft.toml through undo
+* save view programs so other machines find them
+* undo no longer brings back removed rows of a decoder program
+* drop a decoder's envelope builds when it runs again
+* show value map and filter names on rows in binary
+* start weft in the background when run from a terminal
+
+### Performance Improvements
+
+* load fst and ghw in place and keep the vcd snapshot to the load
+
+### Improvements
+
+* cli: describe arguments in help and reword window errors
+* reword menu, settings and status bar labels
+* drop the app name from the title bar beside the menus
+
 ## [v0.1.3](https://github.com/lukad/weft/compare/v0.1.2...v0.1.3) (2026-12-03)
 
 ### Bug Fixes
