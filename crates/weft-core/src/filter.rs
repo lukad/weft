@@ -786,6 +786,27 @@ impl Filter {
         }
         None
     }
+
+    /// Like [`Filter::label`], but tells a value whose answer is still to
+    /// come (`None`) from one without a name (`Some(None)`). A filter that
+    /// stopped names nothing more, so it never leaves a value waiting.
+    pub fn lookup(&self, bits: &Bits) -> Option<Option<Label>> {
+        let Some(key) = self.spec.radix.text(bits) else {
+            return Some(None);
+        };
+        if let Some(answer) = read(&self.shared.answers).get(key.as_str()) {
+            return Some(answer.clone());
+        }
+        if self.requests.is_none() || self.shared.error.get().is_some() {
+            return Some(None);
+        }
+        // Asks for it. Stopping in between leaves it unanswered for good.
+        self.label(bits);
+        if self.shared.error.get().is_some() {
+            return Some(None);
+        }
+        None
+    }
 }
 
 impl Drop for Filter {

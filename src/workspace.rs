@@ -25,9 +25,10 @@ use weft_core::{FilterSpec, OpenOptions, Progress, Project, Waveform};
 use crate::actions::*;
 use crate::control::server::{SharedInstance, lock};
 use crate::control::{ControlRequest, now_ms};
-use crate::document::{Document, DocumentEvent, NamesChoice, project_problem};
+use crate::document::{Document, DocumentEvent, Edge, NamesChoice, project_problem};
 use crate::settings::{Settings, Store, ThemePreference};
 use crate::ui::hierarchy::HierarchyPanel;
+use crate::ui::jump_dialog;
 use crate::ui::markers::markers_button;
 use crate::ui::trust_dialog;
 use crate::ui::wave_view::{WaveView, add_decoder_dialog, load_filter_dialog, load_map_dialog};
@@ -206,6 +207,26 @@ impl Workspace {
                 f(d);
                 cx.notify();
             });
+        }
+    }
+
+    /// Moves the cursor to the next or previous rising or falling edge, and
+    /// says so when there is none.
+    fn jump_level(&mut self, edge: Edge, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(doc) = &self.doc {
+            let task = doc.update(cx, |d, cx| d.jump_level(edge, forward, cx));
+            jump_dialog::report(task, window, cx);
+        }
+    }
+
+    /// Looks for the last value searched for again, or asks for one.
+    fn find_value_again(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        match doc.update(cx, |d, cx| d.find_value_again(forward, cx)) {
+            Some(task) => jump_dialog::report(task, window, cx),
+            None => jump_dialog::find_value(doc, window, cx),
         }
     }
 
@@ -1021,6 +1042,13 @@ impl Workspace {
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(FolderTrust), cx)),
                 );
             }
+            if doc.is_seeking_slowly() {
+                right = right.child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child("Searching... Escape stops it"),
+                );
+            }
             if doc.is_loading_signals() {
                 right = right.child(div().text_color(theme.muted_foreground).child("Loading signals..."));
             } else if doc.is_decoding() {
@@ -1187,6 +1215,30 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PrevEdge, _, cx| this.with_doc(cx, |d| d.jump_edge(false))))
             .on_action(cx.listener(|this, _: &NextEdge, _, cx| this.with_doc(cx, |d| d.jump_edge(true))))
             .on_action(
+                cx.listener(|this, _: &PrevRisingEdge, window, cx| this.jump_level(Edge::Rising, false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NextRisingEdge, window, cx| this.jump_level(Edge::Rising, true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PrevFallingEdge, window, cx| this.jump_level(Edge::Falling, false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NextFallingEdge, window, cx| this.jump_level(Edge::Falling, true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &GoToTime, window, cx| {
+                if let Some(doc) = this.doc.clone() {
+                    jump_dialog::go_to_time(doc, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindValue, window, cx| {
+                if let Some(doc) = this.doc.clone() {
+                    jump_dialog::find_value(doc, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindNextValue, window, cx| this.find_value_again(true, window, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevValue, window, cx| this.find_value_again(false, window, cx)))
+            .on_action(
                 cx.listener(|this, _: &CursorStart, _, cx| this.with_doc(cx, |d| d.move_cursor_to(d.span().start))),
             )
             .on_action(cx.listener(|this, _: &CursorEnd, _, cx| this.with_doc(cx, |d| d.move_cursor_to(d.span().end))))
@@ -1198,7 +1250,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SetBaseline, _, cx| {
                 this.with_doc(cx, |d| d.set_baseline(Some(d.cursor_or_center())))
             }))
-            .on_action(cx.listener(|this, _: &ClearBaseline, _, cx| this.with_doc(cx, |d| d.set_baseline(None))))
+            // Escape stops a search first, as the baseline is easy to set again.
+            .on_action(cx.listener(|this, _: &ClearBaseline, _, cx| {
+                this.with_doc(cx, |d| {
+                    if !d.cancel_seek() {
+                        d.set_baseline(None)
+                    }
+                })
+            }))
             .on_action(cx.listener(|this, _: &PrevMarker, _, cx| this.with_doc(cx, |d| d.jump_marker(false))))
             .on_action(cx.listener(|this, _: &NextMarker, _, cx| this.with_doc(cx, |d| d.jump_marker(true))))
             .on_action(cx.listener(|this, _: &ShowMarkers, _, cx| {

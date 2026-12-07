@@ -56,6 +56,15 @@ impl ValueNames {
             ValueNames::Filter(f) => f.label(bits),
         }
     }
+
+    /// The name for `bits`, or `None` while a filter's answer is still to
+    /// come. See [`Filter::lookup`].
+    pub fn lookup(&self, bits: &Bits) -> Option<Option<Label>> {
+        match self {
+            ValueNames::Map(m) => Some(m.label(bits).cloned()),
+            ValueNames::Filter(f) => f.lookup(bits),
+        }
+    }
 }
 
 /// How one row shows its values.

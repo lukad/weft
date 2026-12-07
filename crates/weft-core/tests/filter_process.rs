@@ -4,12 +4,15 @@
 //! so this file runs without the test harness.
 
 use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use weft_core::filter::{Filter, FilterEvent, FilterSpec, StartOptions};
+use weft_core::find::{Seek, ValueQuery, find};
 use weft_core::value::Bits;
-use weft_core::{Label, MapColor};
+use weft_core::{Format, Label, MapColor, Radix, SignalData, Time, Value, ValueNames};
 
 const CHILD_FLAG: &str = "--weft-test-filter";
 
@@ -17,7 +20,7 @@ fn main() {
     if std::env::args().any(|a| a == CHILD_FLAG) {
         return child();
     }
-    let tests: [(&str, fn()); 12] = [
+    let tests: [(&str, fn()); 13] = [
         ("answers_arrive_in_order", answers_arrive_in_order),
         ("a_crash_is_reported_with_stderr", a_crash_is_reported_with_stderr),
         ("a_silent_filter_times_out", a_silent_filter_times_out),
@@ -42,6 +45,7 @@ fn main() {
             filters_run_in_their_folder_and_know_the_waveform,
         ),
         ("quitting_stops_every_filter", quitting_stops_every_filter),
+        ("value_search_waits_for_names", value_search_waits_for_names),
     ];
     for (name, test) in tests {
         print!("test {name} ... ");
@@ -370,4 +374,48 @@ fn dropping_stops_quietly() {
         !matches!(rx.recv_timeout(Duration::from_millis(500)), Ok(FilterEvent::Stopped)),
         "closing is not reported as a failure"
     );
+}
+
+/// Words 16 bits wide, changing at the given times.
+struct Words(Vec<(Time, u128)>);
+
+impl SignalData for Words {
+    fn change_count(&self) -> usize {
+        self.0.len()
+    }
+    fn time_at(&self, k: usize) -> Time {
+        self.0[k].0
+    }
+    fn value(&self, k: usize) -> Value<'_> {
+        Value::Bits(word(self.0[k].1))
+    }
+}
+
+/// A value search on a filtered row waits for the names it needs, and asks
+/// for many of them at once.
+fn value_search_waits_for_names() {
+    let (filter, _rx) = start(Duration::from_secs(10));
+    let names = Some(ValueNames::Filter(Arc::new(filter)));
+    let seek = |text: &str| {
+        let q = ValueQuery::new(text, Format::new(Radix::Hex), None, names.clone(), None).unwrap();
+        Seek::Value(Box::new(q))
+    };
+    let cancel = AtomicBool::new(false);
+    let go = |signal: &Words, text: &str, from: Time, forward: bool| {
+        find(signal, &seek(text), from, forward, &cancel).unwrap()
+    };
+    let s = Words(vec![(0, 0x11), (10, 0x12), (20, 0x13), (30, 0x12), (40, 0)]);
+    assert_eq!(go(&s, "L0012", 0, true), Some(10));
+    assert_eq!(go(&s, "l0012", 10, true), Some(30));
+    assert_eq!(go(&s, "L0012", 30, false), Some(10));
+    assert_eq!(go(&s, "L0099", 0, true), None);
+    // The filter names nothing for 0, so it goes by its number.
+    assert_eq!(go(&s, "0", 0, true), Some(40));
+
+    // Thousands of values the filter has not seen, the match at the end.
+    let s = Words((0..5000).map(|v| (v as Time * 10, 0x1000 + v)).collect());
+    let started = Instant::now();
+    assert_eq!(go(&s, "L2387", 0, true), Some(49_990));
+    assert_eq!(go(&s, "L1000", 49_990, false), Some(0));
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }

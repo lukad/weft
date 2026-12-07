@@ -6,6 +6,7 @@ pub mod analog;
 pub mod control;
 pub mod derive;
 pub mod filter;
+pub mod find;
 pub mod format;
 pub mod formats;
 pub mod mapping;

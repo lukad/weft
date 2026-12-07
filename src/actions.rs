@@ -25,6 +25,14 @@ actions!(
         ZoomFit,
         PrevEdge,
         NextEdge,
+        PrevRisingEdge,
+        NextRisingEdge,
+        PrevFallingEdge,
+        NextFallingEdge,
+        GoToTime,
+        FindValue,
+        FindNextValue,
+        FindPrevValue,
         CursorStart,
         CursorEnd,
         AddMarker,
@@ -109,6 +117,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("z"), Undo, workspace),
         KeyBinding::new(primary!("shift-z"), Redo, workspace),
         KeyBinding::new(primary!("f"), FocusSearch, None),
+        KeyBinding::new(primary!("shift-f"), FindValue, None),
         KeyBinding::new(primary!("b"), ToggleSidebar, None),
         KeyBinding::new(primary!("="), ZoomIn, None),
         KeyBinding::new(primary!("-"), ZoomOut, None),
@@ -119,6 +128,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f", ZoomFit, waves),
         KeyBinding::new("left", PrevEdge, waves),
         KeyBinding::new("right", NextEdge, waves),
+        KeyBinding::new("shift-left", PrevRisingEdge, waves),
+        KeyBinding::new("shift-right", NextRisingEdge, waves),
+        KeyBinding::new("alt-left", PrevFallingEdge, waves),
+        KeyBinding::new("alt-right", NextFallingEdge, waves),
+        KeyBinding::new("n", FindNextValue, waves),
+        KeyBinding::new("shift-n", FindPrevValue, waves),
         KeyBinding::new("home", CursorStart, waves),
         KeyBinding::new("end", CursorEnd, waves),
         KeyBinding::new("m", AddMarker, waves),
@@ -136,8 +151,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-down", ExtendNextRow, waves),
         KeyBinding::new("alt-up", MoveRowsUp, waves),
         KeyBinding::new("alt-down", MoveRowsDown, waves),
-        KeyBinding::new(primary!("g"), GroupSelected, waves),
-        KeyBinding::new(primary!("shift-g"), Ungroup, waves),
+        // Plain G, as Cmd-G is Find Next on macOS and Ctrl-G Go to Time elsewhere.
+        KeyBinding::new("g", GroupSelected, waves),
+        KeyBinding::new("shift-g", Ungroup, waves),
         KeyBinding::new("/", FocusSearch, waves),
         KeyBinding::new("enter", AddSelectedSignals, tree),
         KeyBinding::new("shift-enter", AddSelectedRecursive, tree),
@@ -147,8 +163,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", TreeCollapse, tree),
         KeyBinding::new("escape", FocusWaves, tree),
     ]);
-    if cfg!(not(target_os = "macos")) {
-        // The usual second redo key on Windows and Linux.
-        cx.bind_keys([KeyBinding::new("ctrl-y", Redo, workspace)]);
+    if cfg!(target_os = "macos") {
+        // As in Mac apps: Cmd-G finds the next match, Cmd-L goes to a line.
+        cx.bind_keys([
+            KeyBinding::new("cmd-g", FindNextValue, None),
+            KeyBinding::new("cmd-shift-g", FindPrevValue, None),
+            KeyBinding::new("cmd-l", GoToTime, None),
+        ]);
+    } else {
+        // As in Windows and Linux editors: F3 finds the next match.
+        cx.bind_keys([
+            KeyBinding::new("ctrl-g", GoToTime, None),
+            KeyBinding::new("f3", FindNextValue, None),
+            KeyBinding::new("shift-f3", FindPrevValue, None),
+            // The usual second redo key on Windows and Linux.
+            KeyBinding::new("ctrl-y", Redo, workspace),
+        ]);
     }
 }

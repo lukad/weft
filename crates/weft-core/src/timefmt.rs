@@ -93,13 +93,14 @@ impl TimeFormat {
     /// Parses `12.5ns`, `12.5 ns` or a bare tick count.
     pub fn parse(&self, s: &str) -> Option<Time> {
         let s = s.trim();
-        let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+        let split = s.find(char::is_alphabetic).unwrap_or(s.len());
         let (num, unit) = s.split_at(split);
         let num: f64 = num.trim().parse().ok()?;
         if num < 0.0 {
             return None;
         }
-        let unit = unit.trim().to_ascii_lowercase();
+        // The micro sign and the Greek mu both stand for u.
+        let unit = unit.trim().replace(['\u{b5}', '\u{3bc}'], "u").to_ascii_lowercase();
         if unit.is_empty() {
             return Some(num.round() as Time);
         }
@@ -172,6 +173,8 @@ mod tests {
         let f = ps();
         assert_eq!(f.parse("12.5ns"), Some(12_500));
         assert_eq!(f.parse("3 us"), Some(3_000_000));
+        assert_eq!(f.parse("3\u{b5}s"), Some(3_000_000));
+        assert_eq!(f.parse("3 \u{3bc}s"), Some(3_000_000));
         assert_eq!(f.parse("42"), Some(42));
         assert_eq!(f.parse("abc"), None);
         assert_eq!(f.parse("1 parsec"), None);

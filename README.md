@@ -42,6 +42,53 @@ On Arch Linux, install `weft` (built from source) or `weft-bin` (the prebuilt re
 paru -S weft-bin
 ```
 
+## Moving the cursor
+
+The Navigate menu moves the cursor through the waveform. Cmd on macOS is Ctrl on Windows and Linux, and
+Alt is Option on macOS.
+
+| Key | Moves to |
+| --- | --- |
+| Left, Right | the previous or next change of the selected rows (all rows when none is selected) |
+| Shift+Left, Shift+Right | the previous or next rising edge of the selected one bit rows |
+| Alt+Left, Alt+Right | the previous or next falling edge of the selected one bit rows |
+| Cmd+Shift+F | Find Value: the next time the selected row takes a value |
+| N, Shift+N | the next or previous time of the value searched for last |
+| Cmd+G, Cmd+Shift+G (macOS), F3, Shift+F3 | the same as N and Shift+N, from anywhere in the window |
+| Cmd+L (macOS), Ctrl+G | Go to Time |
+| [, ] | the previous or next marker |
+| Home, End | the start or end of the file |
+
+An edge is where a row's level goes to 1 (rising) or to 0 (falling), from any other level, `x` and `z`
+included. An inverted row searches the level it draws. With no one bit row selected, the edge keys look
+at every one bit row.
+
+Find Value searches the row you clicked last, and starts with the value it has at the cursor. It reads
+the value in the row's format:
+
+- A number in the row's radix: `1f`, `0x1f`, `8'h1f` and `001F` are one value on a hex row. A number
+  finds its value even where a name shows instead, on buses of any width.
+- Digits with `?` for any digit on hex, binary and octal rows, so `12??` finds `1200` to `12ff`.
+- A float as the row shows it, in the bus's own precision, so `0.1` finds the single precision 0.1.
+  `NaN` and `inf` work too. Fixed point compares the exact decimal, and a value the row cuts short
+  with an ellipsis matches any number that starts with the digits shown.
+- A value name from the row's map or filter, an enum name, or text on ASCII and string rows. Names and
+  text take `*` for any run of characters and `?` for any one, like `READ_*`. Case does not matter,
+  except on ASCII rows.
+- `x` for any unknown value and `z` for a high impedance one.
+
+A match is where the row starts to show a value that matches, so a value held for many changes is one
+match. A glitch that comes and goes within one time step never shows and is not found. Each event of an
+event row is a match of its own. The search runs in the background, the status bar says when one takes
+a while, and Escape stops it. On a row with a value filter it waits for the names it needs.
+
+Go to Time takes a time with a unit, like `1.5us` or `1.5µs`, or a tick count, as `weft goto` does. It
+also takes `+10ns` and `-10ns` to move from the cursor, and the name of a marker.
+
+Group Selected Rows is G and Ungroup Shift+G in the waveform area. They used to be Cmd+G and
+Cmd+Shift+G, which now find the next and previous value on macOS, while Ctrl+G opens Go to Time on
+Windows and Linux.
+
 ## Value names
 
 A value map file gives the values of a bus names, such as the states of a state machine, and

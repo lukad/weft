@@ -1,6 +1,7 @@
 pub mod decoder_dialog;
 pub mod filter_dialog;
 pub mod hierarchy;
+pub mod jump_dialog;
 pub mod markers;
 pub mod paint;
 pub mod scroll_gesture;

@@ -4,14 +4,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 use weft_core::analog::{Analog, Envelope};
-use weft_core::control::path_matches;
+use weft_core::control::{TimeArg, clamp_time, path_matches};
 use weft_core::derive::{self, DecoderSpec, DerivedOutput};
 use weft_core::filter::{Filter, FilterEvent, FilterSpec, StartOptions};
+use weft_core::find::{Cancelled, Seek, ValueQuery, find};
 use weft_core::mapping::{ValueMap, Warning};
 use weft_core::model::{Encoding, EnumMap, Time, VarId};
 use weft_core::project::Project;
@@ -187,6 +189,63 @@ pub enum FilterState {
     Blocked { asked: bool },
     /// The program could not be started.
     Failed(String),
+}
+
+/// Stops a cursor search when dropped.
+pub struct SeekStop(Arc<AtomicBool>);
+
+impl Drop for SeekStop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How long a cursor search runs before the status bar says so.
+const SLOW_SEEK: Duration = Duration::from_millis(250);
+
+/// A cursor search running off the UI thread.
+struct Seeking {
+    /// The search's flag, set to stop it.
+    stop: Arc<AtomicBool>,
+    /// Gives up the search when it goes, as when another takes its place.
+    _stop: SeekStop,
+    /// Whether it has run long enough to say so.
+    slow: bool,
+}
+
+/// How a cursor search ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sought {
+    /// The cursor moved to this time.
+    Moved(Time),
+    /// Nothing matched, or the search could not run. The message is a
+    /// sentence for the user.
+    Missing(String),
+    /// A newer search or a reload took its place.
+    Superseded,
+}
+
+/// A message of the control protocol as a sentence.
+fn sentence(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}.", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// The edges of a one bit signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Rising,
+    Falling,
+}
+
+/// A value to look for in one row, as typed in the row's format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueSearch {
+    pub row: RowId,
+    pub text: String,
 }
 
 /// A value filter `sync_filters` has taken in.
@@ -481,6 +540,11 @@ pub struct Document {
     envelopes: HashMap<EnvelopeKey, Arc<Envelope>>,
     envelope_tasks: HashMap<EnvelopeKey, Task<()>>,
     _search_task: Option<Task<()>>,
+    /// The cursor search running, if any.
+    seeking: Option<Seeking>,
+    /// The last value searched for, which Find Next and Find Previous
+    /// look for again. Searching is navigation, so it is not part of undo.
+    pub value_search: Option<ValueSearch>,
 }
 
 impl EventEmitter<DocumentEvent> for Document {}
@@ -535,6 +599,8 @@ impl Document {
             envelopes: HashMap::new(),
             envelope_tasks: HashMap::new(),
             _search_task: None,
+            seeking: None,
+            value_search: None,
         };
         doc.build_search(cx);
         doc
@@ -1451,6 +1517,248 @@ impl Document {
         }
     }
 
+    /// Moves the cursor to the next or previous rising or falling edge of
+    /// the selected one bit rows. With none of them selected, of every one
+    /// bit row. The search runs off the UI thread.
+    pub fn jump_level(&mut self, edge: Edge, forward: bool, cx: &mut Context<Self>) -> Task<Sought> {
+        // A new search takes the place of the last, even one that cannot start.
+        self.seeking = None;
+        fn one_bit<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Vec<&'a SignalRow> {
+            rows.into_iter()
+                .filter_map(Row::as_signal)
+                .filter(|s| s.width() == Some(1))
+                .collect()
+        }
+        let mut rows = one_bit(self.selected_signals());
+        let all = rows.is_empty();
+        if all {
+            rows = one_bit(&self.rows);
+        }
+        if rows.is_empty() {
+            let message = "Rising and falling edges are for one bit signals, and none is shown.";
+            return Task::ready(Sought::Missing(message.into()));
+        }
+        let targets: Vec<_> = rows
+            .iter()
+            .filter_map(|s| {
+                let invert = s.format.invert;
+                let seek = match edge {
+                    Edge::Rising => Seek::Rising { invert },
+                    Edge::Falling => Seek::Falling { invert },
+                };
+                Some((self.source_data(s.source.as_ref()?)?, seek))
+            })
+            .collect();
+        if targets.is_empty() {
+            return Task::ready(Sought::Missing("The signals are still loading.".into()));
+        }
+        let what = match edge {
+            Edge::Rising => "rising",
+            Edge::Falling => "falling",
+        };
+        let when = if forward { "later" } else { "earlier" };
+        let of = match rows.len() {
+            _ if all => "on any one bit signal",
+            1 => "on this signal",
+            _ => "on these signals",
+        };
+        self.seek(targets, forward, format!("No {when} {what} edge {of}."), cx)
+    }
+
+    /// The row value search looks in: the signal row last clicked, if it
+    /// is selected, or else the first selected signal row.
+    pub fn value_search_row(&self) -> Option<&Row> {
+        if !self.rows.iter().any(|r| r.selected) {
+            return None;
+        }
+        let anchor = self.anchor.and_then(|a| self.rows.iter().find(|r| r.id == a));
+        anchor
+            .filter(|r| r.selected && !r.is_group())
+            .or_else(|| self.selected_signals().into_iter().next())
+    }
+
+    /// Whether a cursor search has run long enough that the status bar
+    /// should say so.
+    pub fn is_seeking_slowly(&self) -> bool {
+        self.seeking.as_ref().is_some_and(|s| s.slow)
+    }
+
+    /// Stops the running cursor search. False when there was none.
+    pub fn cancel_seek(&mut self) -> bool {
+        self.seeking.take().is_some()
+    }
+
+    /// Stops the running cursor search when dropped, for a dialog to hold
+    /// while it waits for the result.
+    pub fn seek_stop(&self) -> Option<SeekStop> {
+        self.seeking.as_ref().map(|s| SeekStop(s.stop.clone()))
+    }
+
+    /// The text `row` shows at the cursor, names included.
+    pub fn text_at_cursor(&self, row: &Row) -> Option<String> {
+        let s = row.as_signal()?;
+        let signal = self.signal(row)?;
+        let value = signal.value_at(self.cursor?)?;
+        (!value.is_gap()).then(|| weft_core::format::format_value(&value, &s.format, &self.format_context(s)))
+    }
+
+    /// Reads a time typed for Go to Time: a marker's name, a time as
+    /// `weft goto` reads it, or `+` or `-` and a time, from the cursor or
+    /// else from the start. The error is a sentence for the user.
+    pub fn time_from_text(&self, text: &str) -> Result<Time, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("Type a time, like 1.5us.".into());
+        }
+        if let Some(m) = self.markers.iter().find(|m| m.name.eq_ignore_ascii_case(text)) {
+            return Ok(m.time);
+        }
+        let tf = self.time_format();
+        let read = |s: &str| {
+            TimeArg::Text(s.trim().to_string())
+                .resolve(&tf)
+                .map_err(|e| sentence(&e))
+        };
+        let from = self.cursor.unwrap_or(self.span().start);
+        let t = if let Some(rest) = text.strip_prefix('+') {
+            from.saturating_add(read(rest)?)
+        } else if let Some(rest) = text.strip_prefix('-') {
+            let back = read(rest)?;
+            from.checked_sub(back)
+                .ok_or_else(|| format!("{} back from {} is before time 0.", tf.format(back), tf.format(from)))?
+        } else {
+            read(text)?
+        };
+        match clamp_time(t, self.span(), &tf) {
+            (_, Some(outside)) => Err(sentence(&outside)),
+            (t, None) => Ok(t),
+        }
+    }
+
+    /// Moves the cursor to the next or previous time the search's row
+    /// starts to show its value. The search runs off the UI thread and is
+    /// kept for [`Document::find_value_again`].
+    pub fn find_value(&mut self, search: ValueSearch, forward: bool, cx: &mut Context<Self>) -> Task<Sought> {
+        self.seeking = None;
+        let Some(row) = self.rows.iter().find(|r| r.id == search.row) else {
+            return Task::ready(Sought::Missing("The row searched in is gone.".into()));
+        };
+        let Some(s) = row.as_signal() else {
+            return Task::ready(Sought::Missing("Groups have no values. Select a signal.".into()));
+        };
+        let query = match ValueQuery::new(
+            &search.text,
+            s.format,
+            s.enum_map.clone(),
+            s.names.0.clone(),
+            Some(self.time_format()),
+        ) {
+            Ok(q) => q,
+            Err(e) => return Task::ready(Sought::Missing(e)),
+        };
+        let label = row.label();
+        let Some(data) = self.signal(row) else {
+            return Task::ready(Sought::Missing(format!("{label} has no values yet.")));
+        };
+        let when = if forward { "later" } else { "earlier" };
+        let missing = format!("No {when} time where {label} is {}.", query.text());
+        self.value_search = Some(search);
+        self.seek(vec![(data, Seek::Value(Box::new(query)))], forward, missing, cx)
+    }
+
+    /// Repeats the last value search, forward or back. `None` when there
+    /// was none, or its row is gone.
+    pub fn find_value_again(&mut self, forward: bool, cx: &mut Context<Self>) -> Option<Task<Sought>> {
+        let search = self.value_search.clone()?;
+        if !self.rows.iter().any(|r| r.id == search.row) {
+            return None;
+        }
+        Some(self.find_value(search, forward, cx))
+    }
+
+    /// Searches each signal from the cursor and moves the cursor to the
+    /// nearest match. A search started later takes the place of this one.
+    fn seek(
+        &mut self,
+        targets: Vec<(Arc<dyn SignalData>, Seek)>,
+        forward: bool,
+        missing: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Sought> {
+        let span = self.span();
+        let cursor = self.cursor;
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Replacing the last one tells it to stop.
+        self.seeking = Some(Seeking {
+            stop: cancel.clone(),
+            _stop: SeekStop(cancel.clone()),
+            slow: false,
+        });
+        let wave = self.wave.clone();
+        let flag = cancel.clone();
+        let mine = cancel.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SLOW_SEEK).await;
+            this.update(cx, |d, cx| {
+                if let Some(s) = &mut d.seeking
+                    && Arc::ptr_eq(&s.stop, &mine)
+                {
+                    s.slow = true;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move {
+                    let mut best: Option<Time> = None;
+                    for (signal, seek) in &targets {
+                        let s = signal.as_ref();
+                        let hit = match cursor {
+                            Some(t) => find(s, seek, t, forward, &flag)?,
+                            // Without a cursor, from the start or the end,
+                            // which may be a match of its own.
+                            None if forward => match find(s, seek, span.start.saturating_add(1), false, &flag)? {
+                                Some(t) if t == span.start => Some(t),
+                                _ => find(s, seek, span.start, true, &flag)?,
+                            },
+                            None => find(s, seek, span.end.saturating_add(1), false, &flag)?,
+                        };
+                        best = match (best, hit) {
+                            (Some(b), Some(h)) => Some(if forward { b.min(h) } else { b.max(h) }),
+                            (b, h) => b.or(h),
+                        };
+                    }
+                    Ok::<_, Cancelled>(best)
+                })
+                .await;
+            this.update(cx, |d, cx| {
+                let stopped = cancel.load(Ordering::Relaxed);
+                if d.seeking.as_ref().is_some_and(|s| Arc::ptr_eq(&s.stop, &cancel)) {
+                    d.seeking = None;
+                    cx.notify();
+                }
+                // Stopped, or a newer search took its place, or the file was
+                // loaded again, or the cursor moved on in the meantime.
+                if stopped || !Arc::ptr_eq(&d.wave, &wave) || d.cursor != cursor {
+                    return Sought::Superseded;
+                }
+                match found {
+                    Ok(Some(t)) => {
+                        d.move_cursor_to(t);
+                        cx.notify();
+                        Sought::Moved(t)
+                    }
+                    Ok(None) => Sought::Missing(missing),
+                    Err(Cancelled) => Sought::Superseded,
+                }
+            })
+            .unwrap_or(Sought::Superseded)
+        })
+    }
+
     // Markers ------------------------------------------------------------
 
     /// Drops a marker at `t`. A marker already there is reused, since a
@@ -1788,6 +2096,8 @@ impl Document {
         self.search = None;
         self.build_search(cx);
         self.load_signals(cx);
+        // A search of the old data has nothing to say about the new.
+        self.seeking = None;
         // A new simulation run often comes with new files for its filters,
         // such as the firmware a disassembler reads, so they start over.
         // Then rows that resolved only now may start a project filter.
@@ -3625,7 +3935,10 @@ fn span_of(wave: &Waveform) -> Span {
 #[cfg(test)]
 mod tests {
     // Not `super::*` together with a gpui glob: that would shadow `#[test]`.
-    use super::{DecodeState, Document, DocumentEvent, FilterState, NamesChoice, SelectMode, Slot, Source};
+    use super::{
+        DecodeState, Document, DocumentEvent, Edge, FilterState, NamesChoice, RowId, SelectMode, Slot, Sought, Source,
+        ValueSearch,
+    };
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use std::cell::Cell;
     use std::path::Path;
@@ -4116,6 +4429,188 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(reports.get(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Runs a cursor search to its end.
+    fn sought(
+        cx: &mut TestAppContext,
+        doc: &Entity<Document>,
+        f: impl FnOnce(&mut Document, &mut gpui_kit::Context<Document>) -> gpui_kit::Task<Sought>,
+    ) -> Sought {
+        let task = doc.update(cx, f);
+        cx.run_until_parked();
+        futures::executor::block_on(task)
+    }
+
+    fn edge(cx: &mut TestAppContext, doc: &Entity<Document>, edge: Edge, forward: bool) -> Sought {
+        sought(cx, doc, |d, cx| d.jump_level(edge, forward, cx))
+    }
+
+    fn value(cx: &mut TestAppContext, doc: &Entity<Document>, row: RowId, text: &str, forward: bool) -> Sought {
+        let search = ValueSearch { row, text: text.into() };
+        sought(cx, doc, |d, cx| d.find_value(search, forward, cx))
+    }
+
+    fn again(cx: &mut TestAppContext, doc: &Entity<Document>, forward: bool) -> Sought {
+        sought(cx, doc, |d, cx| d.find_value_again(forward, cx).unwrap())
+    }
+
+    #[gpui_kit::test]
+    fn rising_and_falling_edges_of_one_bit_rows(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        // clk, which rises at 5 and 15 and falls at 10 and 20, and count[7:0].
+        doc.update(cx, |d, cx| d.add_vars(&vars[..2], None, cx));
+        cx.run_until_parked();
+        // The added rows are selected, and of them the one bit ones count.
+        // Without a cursor, the search starts at the start.
+        assert_eq!(edge(cx, &doc, Edge::Rising, true), Sought::Moved(5));
+        assert_eq!(edge(cx, &doc, Edge::Rising, true), Sought::Moved(15));
+        assert_eq!(
+            edge(cx, &doc, Edge::Rising, true),
+            Sought::Missing("No later rising edge on this signal.".into())
+        );
+        assert_eq!(doc.read_with(cx, |d, _| d.cursor), Some(15), "it stays");
+        assert_eq!(edge(cx, &doc, Edge::Falling, false), Sought::Moved(10));
+        assert_eq!(edge(cx, &doc, Edge::Falling, true), Sought::Moved(20));
+        // A selected bus has no edges, so every one bit row counts.
+        doc.update(cx, |d, _| d.select_row(1, SelectMode::Replace));
+        assert_eq!(edge(cx, &doc, Edge::Rising, false), Sought::Moved(15));
+        assert_eq!(edge(cx, &doc, Edge::Rising, false), Sought::Moved(5));
+        assert_eq!(
+            edge(cx, &doc, Edge::Rising, false),
+            Sought::Missing("No earlier rising edge on any one bit signal.".into())
+        );
+        // An inverted clock rises where the signal falls.
+        let clk = doc.read_with(cx, |d, _| d.rows[0].id);
+        doc.update(cx, |d, _| {
+            d.edit_signals(clk, |s| s.format.invert = true);
+            d.select_row(0, SelectMode::Replace);
+            d.move_cursor_to(20);
+        });
+        assert_eq!(edge(cx, &doc, Edge::Rising, false), Sought::Moved(10));
+    }
+
+    #[gpui_kit::test]
+    fn value_search_follows_the_rows_format(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        // count[7:0]: 0 from 0, a5 from 10 after a 1 in the same step, ff from 20.
+        doc.update(cx, |d, cx| d.add_vars(&vars[1..2], None, cx));
+        cx.run_until_parked();
+        let row = doc.update(cx, |d, _| {
+            d.select_row(0, SelectMode::Replace);
+            d.value_search_row().unwrap().id
+        });
+        assert_eq!(value(cx, &doc, row, "A5", true), Sought::Moved(10));
+        // The 1 never shows: the a5 at the same time replaces it.
+        assert_eq!(
+            value(cx, &doc, row, "1", true),
+            Sought::Missing("No later time where count[7:0] is 1.".into())
+        );
+        assert_eq!(value(cx, &doc, row, "ff", true), Sought::Moved(20));
+        assert_eq!(value(cx, &doc, row, "0", false), Sought::Moved(0));
+        // Find Next looks for the last value again, in the row's new format.
+        doc.update(cx, |d, _| d.edit_signals(row, |s| s.format.radix = Radix::Unsigned));
+        assert_eq!(value(cx, &doc, row, "255", true), Sought::Moved(20));
+        assert_eq!(value(cx, &doc, row, "165", false), Sought::Moved(10));
+        assert_eq!(
+            again(cx, &doc, false),
+            Sought::Missing("No earlier time where count[7:0] is 165.".into())
+        );
+        assert_eq!(
+            value(cx, &doc, row, " ", true),
+            Sought::Missing("Type a value to look for.".into())
+        );
+        // With its row gone there is nothing to repeat.
+        doc.update(cx, |d, cx| {
+            d.remove_selected();
+            assert!(d.find_value_again(true, cx).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn value_search_takes_the_row_last_clicked(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| d.add_vars(&vars[..3], None, cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            // The added rows are all selected, the first is the anchor.
+            assert_eq!(d.value_search_row().unwrap().id, d.rows[0].id);
+            d.select_row(2, SelectMode::Replace);
+            d.select_row(1, SelectMode::Toggle);
+            assert_eq!(d.value_search_row().unwrap().id, d.rows[1].id);
+            // Clicked away again, so the first selected one.
+            d.select_row(1, SelectMode::Toggle);
+            assert_eq!(d.value_search_row().unwrap().id, d.rows[2].id);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_search_the_cursor_outran_moves_nothing(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| d.add_vars(&vars[..1], None, cx));
+        cx.run_until_parked();
+        // The user moves the cursor before the search ends.
+        let task = doc.update(cx, |d, cx| {
+            let task = d.jump_level(Edge::Rising, true, cx);
+            d.move_cursor_to(12);
+            task
+        });
+        cx.run_until_parked();
+        assert_eq!(futures::executor::block_on(task), Sought::Superseded);
+        assert_eq!(doc.read_with(cx, |d, _| d.cursor), Some(12));
+        // Stopped, as Escape and closing Find Value do.
+        let task = doc.update(cx, |d, cx| {
+            let task = d.jump_level(Edge::Rising, true, cx);
+            assert!(d.cancel_seek());
+            assert!(!d.cancel_seek(), "it stopped already");
+            task
+        });
+        cx.run_until_parked();
+        assert_eq!(futures::executor::block_on(task), Sought::Superseded);
+        assert_eq!(doc.read_with(cx, |d, _| d.cursor), Some(12));
+        // A stop handle stops it when dropped.
+        let task = doc.update(cx, |d, cx| {
+            let task = d.jump_level(Edge::Rising, true, cx);
+            drop(d.seek_stop().unwrap());
+            task
+        });
+        cx.run_until_parked();
+        assert_eq!(futures::executor::block_on(task), Sought::Superseded);
+        doc.read_with(cx, |d, _| {
+            assert!(d.seeking.is_none(), "a stopped search clears itself")
+        });
+        assert_eq!(edge(cx, &doc, Edge::Rising, true), Sought::Moved(15));
+    }
+
+    #[gpui_kit::test]
+    fn go_to_time_reads_times_offsets_and_markers(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| d.add_vars(&vars[1..2], None, cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            let ns = |t: &str| d.time_from_text(t);
+            // basic.vcd ticks in ns and ends at 20 ns.
+            assert_eq!(ns("12"), Ok(12));
+            assert_eq!(ns("12ns"), Ok(12));
+            assert_eq!(ns(" 0.012 \u{b5}s "), Ok(12));
+            // Offsets count from the start without a cursor.
+            assert_eq!(ns("+3ns"), Ok(3));
+            d.move_cursor_to(10);
+            let ns = |t: &str| d.time_from_text(t);
+            assert_eq!(ns("+3ns"), Ok(13));
+            assert_eq!(ns("-3"), Ok(7));
+            assert_eq!(ns("-11ns"), Err("11 ns back from 10 ns is before time 0.".into()));
+            assert_eq!(ns("+11ns"), Err("21 ns is past the end at 20 ns.".into()));
+            assert_eq!(ns(""), Err("Type a time, like 1.5us.".into()));
+            assert!(ns("soon").unwrap_err().starts_with("Cannot read \"soon\""));
+            // The value at the cursor, as the row shows it.
+            assert_eq!(d.text_at_cursor(&d.rows[0]).as_deref(), Some("a5"));
+        });
+        doc.update(cx, |d, _| {
+            let id = d.place_marker(17, Some("irq".into()));
+            assert_eq!(d.markers.iter().find(|m| m.id == id).unwrap().time, 17);
+            assert_eq!(d.time_from_text("IRQ"), Ok(17));
+        });
     }
 
     /// The name a row's value map gives `value`, if it has a map.
