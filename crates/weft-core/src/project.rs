@@ -399,7 +399,13 @@ mod tests {
             panic!("{:?}", project.filters);
         };
         assert_eq!(disasm.program, python);
-        let path = |p: &str| root.join(p).to_string_lossy().into_owned();
+        // Join one component at a time so the expected text uses native separators.
+        let path = |p: &str| {
+            p.split('/')
+                .fold(root.clone(), |dir, part| dir.join(part))
+                .to_string_lossy()
+                .into_owned()
+        };
         assert_eq!(
             disasm.args,
             [
