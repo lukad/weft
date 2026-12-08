@@ -286,6 +286,10 @@ pub struct RowInfo {
     /// reads, like `hex`, `~f32` or `rev sq8.8`. `None` for one bit rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// A signal row's time shift, as the tag next to its name reads, like
+    /// `+10 ns`. `None` for rows without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift: Option<String>,
     /// A signal row whose signal is not in the file, as after a reload.
     #[serde(default, skip_serializing_if = "is_false")]
     pub missing: bool,
@@ -817,6 +821,7 @@ mod tests {
                     name: "alu".into(),
                     path: None,
                     format: None,
+                    shift: None,
                     missing: false,
                 },
                 RowInfo {
@@ -825,6 +830,7 @@ mod tests {
                     name: "out[7:0]".into(),
                     path: Some("top.alu.out[7:0]".into()),
                     format: Some("hex".into()),
+                    shift: Some("+10 ns".into()),
                     missing: false,
                 },
             ]),

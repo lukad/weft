@@ -16,6 +16,7 @@ use weft_core::gtkw;
 use weft_core::mapping::Warning;
 use weft_core::model::EnumMap;
 use weft_core::model::{Encoding, Hierarchy};
+use weft_core::source::shifted;
 use weft_core::view_file::{self, ViewFile};
 use weft_core::{FilterSpec, Format, FormatContext, Radix, SignalId, Time, Value, VarId, Waveform};
 
@@ -238,7 +239,7 @@ fn apply(d: &mut Document, command: &Command) -> Result<Reply, String> {
         }
         Command::Rows => {
             return Ok(Reply {
-                rows: Some(d.rows.iter().map(row_info).collect()),
+                rows: Some(d.rows.iter().map(|r| row_info(d, r)).collect()),
                 ..Reply::ok()
             });
         }
@@ -303,7 +304,7 @@ fn remove(d: &mut Document, paths: &[String]) -> Reply {
     }
 }
 
-fn row_info(row: &Row) -> RowInfo {
+fn row_info(d: &Document, row: &Row) -> RowInfo {
     let name = row.alias.as_ref().unwrap_or(&row.name).to_string();
     match row.as_signal() {
         Some(s) => RowInfo {
@@ -312,6 +313,7 @@ fn row_info(row: &Row) -> RowInfo {
             name,
             path: Some(s.path.clone()),
             format: s.width().and_then(|w| s.format.badge(w)),
+            shift: (s.shift != 0).then(|| d.shift_text(s.shift)),
             missing: s.source.is_none(),
         },
         None => RowInfo {
@@ -320,6 +322,7 @@ fn row_info(row: &Row) -> RowInfo {
             name,
             path: None,
             format: None,
+            shift: None,
             missing: false,
         },
     }
@@ -481,13 +484,17 @@ fn read_values(
         let (path, row, data, enum_map) = match *target {
             Target::Var(v) => {
                 let var = h.var(v);
-                // The first row that shows the signal says how.
+                // The first row that shows the signal says how, and when.
                 let row = d
                     .rows
                     .iter()
                     .filter_map(Row::as_signal)
                     .find(|s| s.var == Some(v) && matches!(s.source, Some(Source::File(_))));
-                (h.var_path(v), row, d.wave.signal(var.signal), var.enum_map.as_deref())
+                let data = d
+                    .wave
+                    .signal(var.signal)
+                    .map(|data| shifted(data, row.map_or(0, |s| s.shift)));
+                (h.var_path(v), row, data, var.enum_map.as_deref())
             }
             Target::Row(id) => {
                 let Some(row) = d.index_of(id).map(|ix| &d.rows[ix]) else {
@@ -597,7 +604,7 @@ fn add(
             }
             Names::Filter(spec) => {
                 let task = doc.update(cx, |d, cx| {
-                    let choice = NamesChoice::Filter(spec.clone());
+                    let choice = NamesChoice::Filter(Box::new(spec.clone()));
                     let task = d.load_filter(spec.clone(), move |d, cx| then(d, choice, cx), cx);
                     (task, untrusted_filter(d, &spec))
                 });
@@ -686,7 +693,7 @@ fn apply_view(doc: Entity<Document>, path: PathBuf, request: ControlRequest, win
 fn load_filter(doc: Entity<Document>, spec: FilterSpec, rows: Vec<String>, request: ControlRequest, cx: &mut App) {
     let reply = Rc::new(RefCell::new(Reply::ok()));
     let out = reply.clone();
-    let choice = NamesChoice::Filter(spec.clone());
+    let choice = NamesChoice::Filter(Box::new(spec.clone()));
     let then = move |d: &mut Document, _: &mut Context<Document>| {
         *out.borrow_mut() = point_rows(d, &rows, choice);
         true
@@ -1130,6 +1137,12 @@ mod read_tests {
         assert_eq!(values(&reply), [pair("top.count[7:0]", Some("10100101"))]);
         let reply = ask(cx, &doc, get_at(&["top.temp"], Some("12ns"), None));
         assert_eq!(values(&reply), [pair("top.temp", Some("-2.25"))]);
+        // And at the row's time: 3 ns later, count is still 0 at 12 ns.
+        doc.update(cx, |d, _| d.rows[0].as_signal_mut().unwrap().shift = 3);
+        let reply = ask(cx, &doc, get_at(&["top.count"], Some("12ns"), None));
+        assert_eq!(values(&reply), [pair("top.count[7:0]", Some("0"))]);
+        let reply = ask(cx, &doc, get_at(&[], Some("13ns"), None));
+        assert_eq!(values(&reply), [pair("top.count[7:0]", Some("165"))]);
     }
 
     #[gpui_kit::test]

@@ -12,10 +12,11 @@
 //!
 //! A single bit of a vector, `(3)top.bus[7:0]`, keeps that path, which is
 //! also how Weft knows a bit row, and so does a vector combined from single
-//! bits, `#{name} bit bit ...`, see [`crate::bit`]. What Weft cannot show
-//! is left out or shown without it, with a warning: bits a wildcard picks,
-//! time shifts and transaction filters. Blank rows are left out, and a
-//! comment becomes a group header without rows.
+//! bits, `#{name} bit bit ...`, see [`crate::bit`]. A row's time shift, from
+//! the last `>` line, becomes the entry's. What Weft cannot show is left out
+//! or shown without it, with a warning: bits a wildcard picks, bits of one
+//! vector shifted by different times, and transaction filters. Blank rows
+//! are left out, and a comment becomes a group header without rows.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -127,6 +128,9 @@ pub fn fit_timescale(view: &mut ViewFile, timescale: Timescale) {
     }
     for m in &mut view.markers {
         m.time /= factor;
+    }
+    for e in &mut view.signals {
+        e.shift /= factor as i64;
     }
 }
 
@@ -276,7 +280,7 @@ impl Loss {
         let list = name_list(names);
         match self {
             Loss::Combined => format!("Left out {list}: Weft combines bits named one by one, not by a wildcard."),
-            Loss::Shift => format!("Showed {list} without GTKWave's time shift."),
+            Loss::Shift => format!("Showed {list} without the time shifts of single bits."),
             Loss::Transaction => format!("Showed {list} without GTKWave's transaction filter."),
             Loss::FirstOne => format!("Showed {list} as plain values, not as the first set bit."),
             Loss::RealBits => format!("Showed {list} as real values, not as bits."),
@@ -318,8 +322,8 @@ struct Parser {
     savefile: Option<String>,
     /// The flags of the rows to come, from the last `@` line.
     flags: u64,
-    /// The time shift of the rows to come is not zero.
-    shifted: bool,
+    /// The time shift of the rows to come, from the last `>` line.
+    shift: i64,
     /// The color of the next row only.
     color: Option<u8>,
     fpshift: u8,
@@ -362,7 +366,7 @@ impl Parser {
                     }
                 }
             }
-            '>' => self.shifted = rest.trim().parse::<i64>().unwrap_or(0) != 0,
+            '>' => self.shift = rest.trim().parse().unwrap_or(0),
             '^' => self.filter(rest),
             '-' => self.blank(rest),
             '!' => self.searching = !rest.starts_with('!'),
@@ -510,7 +514,8 @@ impl Parser {
         self.stretching = None;
         let f = self.flags;
         let mut shown = alias.filter(|a| !a.is_empty()).unwrap_or(path).to_string();
-        let mut shifted = self.shifted;
+        let mut shift = self.shift;
+        let mut bit_shifts = false;
         let combined = match path.strip_prefix(['#', ':']) {
             Some(vector) => {
                 let annotated = path.starts_with(':');
@@ -528,7 +533,13 @@ impl Parser {
                 if alias.is_none_or(str::is_empty) && !name.is_empty() {
                     shown = name.to_string();
                 }
-                shifted |= shifts.iter().any(|s| s.parse::<i64>().unwrap_or(0) != 0);
+                // Weft shifts whole rows, so bits shifted alike shift the row.
+                let shifts: Vec<i64> = shifts.iter().map(|s| s.parse().unwrap_or(0)).collect();
+                match shifts.first() {
+                    Some(&first) if shifts.iter().all(|&s| s == first) => shift = shift.saturating_add(first),
+                    Some(_) => bit_shifts = true,
+                    None => {}
+                }
                 if name.is_empty() || bits.is_empty() || bits.iter().any(|b| b.contains('*')) {
                     self.lose(Loss::Combined, shown);
                     // GTKWave reads a group start on a vector it cannot make
@@ -550,6 +561,7 @@ impl Parser {
             radix: radix(f),
             invert: f & flag::INVERT != 0,
             reverse: f & flag::REVERSE != 0,
+            shift,
             ..Default::default()
         };
         e.gray = if f & flag::GRAYBIN != 0 {
@@ -596,7 +608,7 @@ impl Parser {
             }
             e.filter = Some(spec);
         }
-        if shifted {
+        if bit_shifts {
             self.lose(Loss::Shift, shown.clone());
         }
         if f & flag::TTRANSLATED != 0 && self.transaction {
@@ -1030,6 +1042,7 @@ top.cpu.offset[11:0]
 +{nibble} #{top.a[1:0]} top.a[1] (7)top.x[7:0]
 :{top.b[1:0]} top.b[1] 0 0 top.b[0] 0 0
 :{top.c[1:0]} top.c[1] -2 0 top.c[0] 0 0
+:{top.d[1:0]} top.d[1] 3 0 top.d[0] 3 0
 #{top.w[1:0]} top.w*
 @28
 (0)top.data[7:0]
@@ -1061,6 +1074,7 @@ top.r2b
                 "#{top.a[1:0]} top.a[1] (7)top.x[7:0]",
                 "#{top.b[1:0]} top.b[1] top.b[0]",
                 "#{top.c[1:0]} top.c[1] top.c[0]",
+                "#{top.d[1:0]} top.d[1] top.d[0]",
                 "(0)top.data[7:0]",
                 "(7)top.data[7:0]",
                 "top.late[3:0]",
@@ -1072,10 +1086,12 @@ top.r2b
             ]
         );
         assert_eq!(import.view.signals[1].alias.as_deref(), Some("nibble"));
+        let shifts: Vec<_> = import.view.signals.iter().map(|e| e.shift).collect();
+        assert_eq!(shifts, [0, 0, 0, 0, 3, 0, 0, -5, -5, 0, 0, 0, 0]);
         assert_eq!(
             import.warnings,
             [
-                "Showed top.c[1:0], top.late[3:0] and top.later[3:0] without GTKWave's time shift.",
+                "Showed top.c[1:0] without the time shifts of single bits.",
                 "Left out top.w[1:0]: Weft combines bits named one by one, not by a wildcard.",
                 "Showed top.axi[63:0] without GTKWave's transaction filter.",
                 "Showed top.ffo[7:0] as plain values, not as the first set bit.",
@@ -1179,7 +1195,7 @@ top.data[7:0]
 
     #[test]
     fn fits_times_to_the_timescale() {
-        let mut view = parse(&format!("{HEADER}*-1.0 150 120 -1 300\n")).view;
+        let mut view = parse(&format!("{HEADER}*-1.0 150 120 -1 300\n>-40\ntop.a\n")).view;
         view.baseline = Some(40);
         fit_timescale(
             &mut view,
@@ -1195,6 +1211,7 @@ top.data[7:0]
         assert_eq!(view.baseline, Some(4));
         let times: Vec<_> = view.markers.iter().map(|m| m.time).collect();
         assert_eq!(times, [12, 30]);
+        assert_eq!(view.signals[0].shift, -4);
     }
 
     #[test]

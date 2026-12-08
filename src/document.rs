@@ -19,6 +19,7 @@ use weft_core::model::{Encoding, EnumMap, Time, VarId};
 use weft_core::project::Project;
 use weft_core::query::{next_edge, prev_edge};
 use weft_core::search::SearchIndex;
+use weft_core::source::shifted;
 use weft_core::timefmt::TimeFormat;
 use weft_core::view_file::{MarkerEntry, SignalEntry, ViewFile};
 use weft_core::{Format, FormatContext, Radix, SignalData, SignalId, Span, ValueNames, Viewport, Waveform};
@@ -79,6 +80,9 @@ pub struct SignalRow {
     pub height: u8,
     /// Drawn as a trace of its values, when set.
     pub analog: Option<Analog>,
+    /// How many ticks later the row shows its values, earlier when
+    /// negative, see [`weft_core::source::shifted`].
+    pub shift: i64,
 }
 
 /// Where a row's values come from.
@@ -161,8 +165,8 @@ pub enum NamesChoice {
     Off,
     /// This map file, by its canonical path.
     File(PathBuf),
-    /// This value filter.
-    Filter(FilterSpec),
+    /// This value filter, boxed as few rows have one.
+    Filter(Box<FilterSpec>),
     /// The project file's filter of this name. By name, so the row follows
     /// edits of the project file.
     ProjectFilter(String),
@@ -321,7 +325,7 @@ impl SignalRow {
     /// What its envelope is cached under, when it is drawn analog.
     fn envelope_key(&self) -> Option<EnvelopeKey> {
         self.analog_in_effect()?;
-        Some((self.source.clone()?, self.format))
+        Some((self.source.clone()?, self.format, self.shift))
     }
 
     /// The decoder this row shows an output of.
@@ -345,8 +349,9 @@ impl Drop for BitTask {
     }
 }
 
-/// Envelopes depend on the signal and on how its values read.
-type EnvelopeKey = (Source, Format);
+/// Envelopes depend on the signal, on how its values read and on the
+/// row's time shift.
+type EnvelopeKey = (Source, Format, i64);
 
 impl Row {
     pub fn label(&self) -> SharedString {
@@ -688,8 +693,13 @@ impl Document {
             .into()
     }
 
+    /// The values the row shows, moved by its time shift.
     pub fn signal(&self, row: &Row) -> Option<Arc<dyn SignalData>> {
-        self.source_data(row.as_signal()?.source.as_ref()?)
+        self.row_data(row.as_signal()?)
+    }
+
+    fn row_data(&self, s: &SignalRow) -> Option<Arc<dyn SignalData>> {
+        Some(shifted(self.source_data(s.source.as_ref()?)?, s.shift))
     }
 
     fn source_data(&self, source: &Source) -> Option<Arc<dyn SignalData>> {
@@ -923,6 +933,7 @@ impl Document {
                 format,
                 height: 1,
                 analog: None,
+                shift: 0,
             }),
         }
     }
@@ -1021,6 +1032,7 @@ impl Document {
             let Some(data) = self.source_data(&key.0) else {
                 continue;
             };
+            let data = shifted(data, key.2);
             let task_key = key.clone();
             let task = cx.spawn(async move |this, cx| {
                 let format = task_key.1;
@@ -1437,6 +1449,57 @@ impl Document {
         hit
     }
 
+    /// The signal rows a time shift reaches: those an edit of `row` reaches,
+    /// or the selected ones without a row.
+    pub fn shift_targets(&self, row: Option<RowId>) -> Vec<RowId> {
+        let hit = match row {
+            Some(row) => self.targets(row, false),
+            None => self.rows.iter().map(|r| r.selected).collect(),
+        };
+        self.rows
+            .iter()
+            .zip(hit)
+            .filter(|(r, hit)| *hit && r.as_signal().is_some())
+            .map(|(r, _)| r.id)
+            .collect()
+    }
+
+    /// Sets the time shift of the signal rows `rows`, as one undo step.
+    pub fn set_shift(&mut self, rows: &[RowId], shift: i64) {
+        self.undoable(|d| {
+            for r in d.rows.iter_mut().filter(|r| rows.contains(&r.id)) {
+                if let Some(s) = r.as_signal_mut() {
+                    s.shift = shift;
+                }
+            }
+        });
+    }
+
+    /// A time shift as the name column shows it: `+10 ns` or `-2.5 us`.
+    pub fn shift_text(&self, shift: i64) -> String {
+        let sign = if shift < 0 { '-' } else { '+' };
+        format!("{sign}{}", self.time_format().format(shift.unsigned_abs()))
+    }
+
+    /// Reads a time shift typed as `10ns`, `+10ns` or `-10ns`, or a tick
+    /// count. `0` takes the shift away.
+    pub fn shift_from_text(&self, text: &str) -> Result<i64, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("Type a time, like 10ns or -10ns.".into());
+        }
+        let (negative, rest) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        let tf = self.time_format();
+        let ticks = TimeArg::Text(rest.trim().to_string())
+            .resolve(&tf)
+            .map_err(|e| sentence(&e))?;
+        let ticks = i64::try_from(ticks).map_err(|_| format!("{} is too long a shift.", tf.format(ticks)))?;
+        Ok(if negative { -ticks } else { ticks })
+    }
+
     /// Applies `f` to the selected rows, or to `row` when it is not selected.
     pub fn edit_rows(&mut self, row: RowId, mut f: impl FnMut(&mut Row)) {
         self.undoable(|d| {
@@ -1531,6 +1594,9 @@ impl Document {
                 .map(|i| {
                     let mut row = self.make_bit_row(var, i, s.format, vector.color, None);
                     row.depth = vector.depth;
+                    if let Some(bit) = row.as_signal_mut() {
+                        bit.shift = s.shift;
+                    }
                     row
                 })
                 .collect();
@@ -1865,7 +1931,7 @@ impl Document {
                     Edge::Rising => Seek::Rising { invert },
                     Edge::Falling => Seek::Falling { invert },
                 };
-                Some((self.source_data(s.source.as_ref()?)?, seek))
+                Some((self.row_data(s)?, seek))
             })
             .collect();
         if targets.is_empty() {
@@ -2187,12 +2253,13 @@ impl Document {
                         entry.path = s.path.clone();
                         entry.height = (s.height > 1).then_some(s.height);
                         entry.analog = s.analog;
+                        entry.shift = s.shift;
                         entry.set_format(&s.format);
                         match &s.names_choice {
                             NamesChoice::Auto => {}
                             NamesChoice::Off => entry.map_off = true,
                             NamesChoice::File(p) => entry.map = Some(p.clone()),
-                            NamesChoice::Filter(f) => entry.filter = Some(f.clone()),
+                            NamesChoice::Filter(f) => entry.filter = Some((**f).clone()),
                             NamesChoice::ProjectFilter(name) => entry.project_filter = Some(name.clone()),
                         }
                     }
@@ -2304,9 +2371,10 @@ impl Document {
                 if let Some(s) = row.as_signal_mut() {
                     s.height = entry.height.unwrap_or(1).clamp(1, MAX_UNITS);
                     s.analog = entry.analog;
+                    s.shift = entry.shift;
                     s.names_choice = match (&entry.map, &entry.filter, &entry.project_filter) {
                         _ if entry.map_off => NamesChoice::Off,
-                        (_, Some(f), _) => NamesChoice::Filter(f.clone()),
+                        (_, Some(f), _) => NamesChoice::Filter(Box::new(f.clone())),
                         (_, None, Some(name)) => NamesChoice::ProjectFilter(name.clone()),
                         (Some(p), None, None) => NamesChoice::File(p.clone()),
                         (None, None, None) => NamesChoice::Auto,
@@ -2386,6 +2454,7 @@ impl Document {
                 format,
                 height: 1,
                 analog: None,
+                shift: 0,
             }),
         }
     }
@@ -2916,7 +2985,7 @@ impl Document {
             d.filters.retain(|f| f != spec);
             for row in &mut d.rows {
                 if let Some(s) = row.as_signal_mut()
-                    && matches!(&s.names_choice, NamesChoice::Filter(f) if f == spec)
+                    && matches!(&s.names_choice, NamesChoice::Filter(f) if **f == *spec)
                 {
                     s.names_choice = NamesChoice::Auto;
                 }
@@ -2946,9 +3015,9 @@ impl Document {
             }
             for row in &mut d.rows {
                 if let Some(s) = row.as_signal_mut()
-                    && matches!(&s.names_choice, NamesChoice::Filter(f) if f == old)
+                    && matches!(&s.names_choice, NamesChoice::Filter(f) if **f == *old)
                 {
-                    s.names_choice = NamesChoice::Filter(new.clone());
+                    s.names_choice = NamesChoice::Filter(Box::new(new.clone()));
                 }
             }
         });
@@ -3011,7 +3080,7 @@ impl Document {
                 let name = spec.name();
                 let asks = || {
                     signals().any(|s| match &s.names_choice {
-                        NamesChoice::Filter(f) => f == spec,
+                        NamesChoice::Filter(f) => **f == *spec,
                         NamesChoice::ProjectFilter(n) => *n == name,
                         _ => false,
                     })
@@ -3026,7 +3095,7 @@ impl Document {
             if let NamesChoice::Filter(spec) = &s.names_choice
                 && !out.contains(spec)
             {
-                out.push(spec.clone());
+                out.push((**spec).clone());
             }
         }
         out
@@ -4041,7 +4110,7 @@ impl Document {
     /// they come from a run that is over. A build still under way would put
     /// the old run's trace back after the new run is in.
     fn drop_envelopes(&mut self, decoder: &str) {
-        let stale = |(source, _): &EnvelopeKey| matches!(source, Source::Derived(o) if o.decoder == decoder);
+        let stale = |(source, _, _): &EnvelopeKey| matches!(source, Source::Derived(o) if o.decoder == decoder);
         self.envelopes.retain(|k, _| !stale(k));
         self.envelope_tasks.retain(|k, _| !stale(k));
     }
@@ -4349,6 +4418,7 @@ impl Document {
         if let Some(new) = row.as_signal_mut() {
             new.height = s.height;
             new.analog = s.analog;
+            new.shift = s.shift;
             new.names_choice = s.names_choice.clone();
         }
         row.id = r.id;
@@ -5157,6 +5227,57 @@ top.bus[1]
         });
     }
 
+    #[gpui_kit::test]
+    fn a_time_shift_moves_what_a_row_shows(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| d.add_vars(&vars[1..2], None, cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            let shift = |t: &str| d.shift_from_text(t);
+            assert_eq!(shift("3ns"), Ok(3));
+            assert_eq!(shift("+3 ns"), Ok(3));
+            assert_eq!(shift("-0.005us"), Ok(-5));
+            assert_eq!(shift("0"), Ok(0));
+            assert_eq!(shift(" "), Err("Type a time, like 10ns or -10ns.".into()));
+            assert!(shift("soon").unwrap_err().starts_with("Cannot read \"soon\""));
+            assert_eq!((d.shift_text(3), d.shift_text(-5)), ("+3 ns".into(), "-5 ns".into()));
+
+            // count[7:0] turns a5 at 10 ns.
+            let at = |d: &mut Document, t| {
+                d.move_cursor_to(t);
+                d.text_at_cursor(&d.rows[0])
+            };
+            assert_eq!(at(d, 10).as_deref(), Some("a5"));
+            let rows = d.shift_targets(Some(d.rows[0].id));
+            d.set_shift(&rows, 3);
+            assert_eq!(at(d, 12).as_deref(), Some("00"), "later");
+            assert_eq!(at(d, 13).as_deref(), Some("a5"));
+            d.set_shift(&rows, -5);
+            assert_eq!(at(d, 5).as_deref(), Some("a5"), "earlier");
+            assert_eq!(at(d, 4).as_deref(), Some("00"));
+            assert_eq!(
+                d.signal(&d.rows[0]).unwrap().time_at(0),
+                0,
+                "moved before 0, it starts at 0"
+            );
+
+            // Saved with the view, and one undo step each.
+            assert_eq!(d.to_view_file().signals[0].shift, -5);
+            assert!(d.undo(cx));
+            assert_eq!(d.rows[0].as_signal().unwrap().shift, 3);
+            assert!(d.undo(cx));
+            assert_eq!(d.rows[0].as_signal().unwrap().shift, 0);
+        });
+        let mut view = doc.read_with(cx, |d, _| d.to_view_file());
+        view.signals[0].shift = 7;
+        doc.update(cx, |d, cx| d.apply_view(&view, cx));
+        cx.run_until_parked();
+        doc.read_with(cx, |d, _| {
+            assert_eq!(d.rows[0].as_signal().unwrap().shift, 7, "read from the view");
+            assert_eq!(d.signal(&d.rows[0]).unwrap().time_at(1), 17);
+        });
+    }
+
     /// The name a row's value map gives `value`, if it has a map.
     fn mapped(d: &Document, ix: usize, value: u128) -> Option<String> {
         let Some(weft_core::ValueNames::Map(map)) = d.rows[ix].as_signal()?.names.0.clone() else {
@@ -5524,7 +5645,7 @@ top.bus[1]
             d.load_filter(
                 spec.clone(),
                 move |d, _| {
-                    d.set_names_choice(row, NamesChoice::Filter(given));
+                    d.set_names_choice(row, NamesChoice::Filter(Box::new(given)));
                     true
                 },
                 cx,
@@ -5642,7 +5763,7 @@ top.bus[1]
             // A choice reaches the whole selection, so only the first row.
             d.select_row(0, SelectMode::Replace);
         });
-        let choice = NamesChoice::Filter(spec.clone());
+        let choice = NamesChoice::Filter(Box::new(spec.clone()));
         let task = doc.update(cx, |d, cx| {
             let id = d.rows[0].id;
             d.load_filter(
@@ -5749,7 +5870,7 @@ top.bus[1]
 
             // A row's own choice comes before both.
             let count = d.rows[1].id;
-            d.choose_names(count, NamesChoice::Filter(spec.clone()), cx);
+            d.choose_names(count, NamesChoice::Filter(Box::new(spec.clone())), cx);
             assert_eq!(filtered(d, 1).as_deref(), Some("rv"));
             assert!(d.undo(cx));
             assert_eq!(mapped(d, 1, 1).as_deref(), Some("ONE"));
@@ -6553,7 +6674,7 @@ top.bus[1]
             let derived = |d: &Document| {
                 d.envelope_tasks
                     .keys()
-                    .filter(|(source, _)| matches!(source, Source::Derived(_)))
+                    .filter(|(source, _, _)| matches!(source, Source::Derived(_)))
                     .count()
             };
             assert_eq!(derived(d), 1, "a build for the old run");

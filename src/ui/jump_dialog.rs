@@ -1,4 +1,5 @@
-//! The dialogs that move the cursor: Go to Time and Find Value.
+//! The dialogs that ask for a time or a value: Go to Time, Find Value and
+//! Time Shift.
 
 use std::rc::Rc;
 
@@ -11,7 +12,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use weft_core::Radix;
 
-use crate::document::{Document, SeekStop, SignalRow, Sought, ValueSearch};
+use crate::document::{Document, RowId, SeekStop, SignalRow, Sought, ValueSearch};
 use crate::ui::wave_view::focus_field;
 
 /// Marks the toast of a search that found nothing, so a new one replaces
@@ -75,6 +76,79 @@ fn go(doc: &Entity<Document>, field: &Entity<Field>, cx: &mut App) -> bool {
         Ok::<_, String>(())
     });
     match moved {
+        Ok(()) => true,
+        Err(e) => {
+            field.update(cx, |f, cx| {
+                f.error = Some(e.into());
+                cx.notify();
+            });
+            false
+        }
+    }
+}
+
+/// Asks how far to shift the signal rows an edit of `row` reaches, or the
+/// selected ones without a row, see [`Document::shift_targets`].
+pub fn time_shift(doc: Entity<Document>, row: Option<RowId>, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| show_time_shift(doc, row, window, cx));
+}
+
+fn show_time_shift(doc: Entity<Document>, row: Option<RowId>, window: &mut Window, cx: &mut App) {
+    let d = doc.read(cx);
+    let ids = d.shift_targets(row);
+    let rows: Vec<_> = ids
+        .iter()
+        .filter_map(|&id| d.index_of(id))
+        .map(|ix| &d.rows[ix])
+        .collect();
+    let Some(first) = rows.first() else {
+        let toast = Notification::info("Select the signals to shift first.")
+            .id::<SeekToast>()
+            .autohide(true);
+        window.push_notification(toast, cx);
+        return;
+    };
+    let shifts: Vec<i64> = rows.iter().filter_map(|r| Some(r.as_signal()?.shift)).collect();
+    let same = shifts.iter().all(|&s| s == shifts[0]);
+    let current = match shifts[0] {
+        s if same && s != 0 => d.shift_text(s).replace(' ', ""),
+        _ => String::new(),
+    };
+    let (title, they): (SharedString, _) = match rows.len() {
+        1 => (
+            format!("Time Shift of {}", first.label()).into(),
+            "the row shows its values",
+        ),
+        n => (format!("Time Shift of {n} Rows").into(), "the rows show their values"),
+    };
+    let hint = format!("How much later {they}, like 10ns, or earlier, like -10ns. 0 takes the shift away.");
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder("10ns").default_value(current));
+    let field = cx.new(|cx| Field::new(input.clone(), hint, cx));
+    let ids: Rc<[RowId]> = ids.into();
+    window.open_dialog(cx, move |dialog, _, _| {
+        let (doc, field, ids) = (doc.clone(), field.clone(), ids.clone());
+        dialog
+            .title(title.clone())
+            .width(px(400.))
+            .child(field.clone())
+            .on_ok(move |_, _, cx| shift(&doc, &field, &ids, cx))
+    });
+    focus_field(&input, window, cx);
+}
+
+/// Shifts the rows by the typed time. False, with the field saying why,
+/// when the text is no time.
+fn shift(doc: &Entity<Document>, field: &Entity<Field>, ids: &[RowId], cx: &mut App) -> bool {
+    let text = field.read(cx).input.read(cx).value().to_string();
+    // An empty field takes the shift away, as 0 does.
+    let text = if text.trim().is_empty() { "0" } else { text.as_str() };
+    let shifted = doc.update(cx, |d, cx| {
+        let shift = d.shift_from_text(text)?;
+        d.set_shift(ids, shift);
+        cx.notify();
+        Ok::<_, String>(())
+    });
+    match shifted {
         Ok(()) => true,
         Err(e) => {
             field.update(cx, |f, cx| {

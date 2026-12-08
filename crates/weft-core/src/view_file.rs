@@ -17,7 +17,8 @@ use crate::viewport::Viewport;
 
 pub const EXTENSION: &str = "weft";
 /// 2 added groups, row heights and analog rows. 3 added value maps. 4 added
-/// value filters. 5 added decoders. 6 added signed values for filters.
+/// value filters. 5 added decoders. 6 added signed values for filters and
+/// time shifts of rows.
 pub const VERSION: u32 = 6;
 
 /// Whether `path` names a view file, Weft's own or a GTKWave save file.
@@ -118,6 +119,9 @@ pub struct SignalEntry {
     /// The row shows no value names, even when a map would apply.
     #[serde(default, skip_serializing_if = "is_default")]
     pub map_off: bool,
+    /// How many ticks later the row shows its values, earlier when negative.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub shift: i64,
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {

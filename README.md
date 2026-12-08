@@ -85,6 +85,11 @@ a while, and Escape stops it. On a row with a value filter it waits for the name
 Go to Time takes a time with a unit, like `1.5us` or `1.5µs`, or a tick count, as `weft goto` does. It
 also takes `+10ns` and `-10ns` to move from the cursor, and the name of a marker.
 
+Time Shift... in the Signal menu or a row's menu shows the selected rows' values later, like `10ns`, or
+earlier, like `-10ns`, to line up a pipeline stage or a delayed copy with its source. The name column
+shows the shift next to the name. The edge keys, Find Value, the values at the cursor and `weft get` all
+go by the shifted times, and a `.weft` view keeps the shift.
+
 Group Selected Rows is G and Ungroup Shift+G in the waveform area. They used to be Cmd+G and
 Cmd+Shift+G, which now find the next and previous value on macOS, while Ctrl+G opens Go to Time on
 Windows and Linux.
@@ -114,13 +119,15 @@ Weft takes over:
   buses. A bit the dump lacks shows as `x` and the warning names it. When the dump has none of the
   bits but has the vector they came from, as a dump of the RTL might, Weft shows that vector, as
   GTKWave does.
+- Time shifts of rows, as [Time Shift](#moving-the-cursor) sets them.
 - Analog rows, step or interpolated, with their height.
 - Translate filter files as [value maps](#value-names), and translate filter processes as
   [value filters](#value-filters). The processes need the save file's folder to be
   [trusted](#folder-trust), like the programs of a `.weft` view.
 
-A few things have no counterpart. Rows with a time shift or a transaction filter show without it, and
-a vector combined from bits that a wildcard picks is left out. A warning names those signals and stays
+A few things have no counterpart. Rows with a transaction filter show without it, a combined vector
+whose bits are shifted by different times shows them unshifted, and a vector combined from bits that a
+wildcard picks is left out. A warning names those signals and stays
 until you close it. Blank rows are left out without one. Weft reads the
 keys of a translate filter file as hex, where GTKWave matched them to the row's text. A file used on a
 row that showed decimal, binary or octal needs a `# radix:` line, and Weft says which.

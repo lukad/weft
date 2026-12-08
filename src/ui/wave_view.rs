@@ -35,7 +35,7 @@ use crate::ui::hierarchy::{DecoderDrag, VarDrag};
 use crate::ui::paint::{self, AnalogLane, Frame, GroupLane, MAX_ACTIVITY, RULER_HEIGHT, RowPaint};
 use crate::ui::scroll_gesture::{ScrollGesture, ScrollMode};
 use crate::ui::scrollbar::{Extent, ScrollAxis, Scrollbars};
-use crate::ui::{decoder_dialog, filter_dialog};
+use crate::ui::{decoder_dialog, filter_dialog, jump_dialog};
 
 const MIN_NAMES: f32 = 90.0;
 const MIN_VALUES: f32 = 60.0;
@@ -843,6 +843,10 @@ impl WaveView {
                         _ => s.format.badge(w),
                     }
                 });
+                let shift = row
+                    .as_signal()
+                    .filter(|s| s.shift != 0)
+                    .map(|s| doc.shift_text(s.shift));
                 let names_error = row.as_signal().and_then(|s| {
                     let mark = match s.names_choice {
                         NamesChoice::Filter(_) | NamesChoice::ProjectFilter(_) => "filter?",
@@ -949,6 +953,9 @@ impl WaveView {
                         )
                         .when(missing, |r| {
                             r.child(div().flex_none().text_xs().text_color(colors.x).child("missing"))
+                        })
+                        .when_some(shift, |r, s| {
+                            r.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(s))
                         })
                         .children(decoder)
                         .when_some(names_error, |r, (mark, e)| {
@@ -1344,7 +1351,7 @@ fn row_menu(
                 menu = menu.item(names_item(map_name(path), choice == file, &map_doc, id, file));
             }
             for (spec, _) in &filters {
-                let filter = NamesChoice::Filter(spec.clone());
+                let filter = NamesChoice::Filter(Box::new(spec.clone()));
                 menu = menu.item(names_item(spec.name(), choice == filter, &map_doc, id, filter));
             }
             // The project file's come from there each time, so they can
@@ -1372,7 +1379,7 @@ fn row_menu(
                 }))
                 .item(PopupMenuItem::new("Load Filter...").on_click(move |_, window, cx| {
                     let then = move |d: &mut Document, spec: FilterSpec, _: &mut Context<Document>| {
-                        d.set_names_choice(id, NamesChoice::Filter(spec));
+                        d.set_names_choice(id, NamesChoice::Filter(Box::new(spec)));
                         true
                     };
                     load_filter_dialog(filter_load_doc.clone(), false, then, window, cx);
@@ -1576,6 +1583,12 @@ fn row_menu(
                 d.expand_bits(id);
                 cx.notify();
             });
+        }));
+    }
+    if row.as_signal().is_some() {
+        let doc = doc_entity.clone();
+        menu = menu.item(PopupMenuItem::new("Time Shift...").on_click(move |_, window, cx| {
+            jump_dialog::time_shift(doc.clone(), Some(id), window, cx);
         }));
     }
     if row.is_group() {

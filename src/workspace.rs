@@ -1352,7 +1352,7 @@ impl Render for Workspace {
                 let row = doc.read(cx).rows.iter().find(|r| r.selected).map(|r| r.id);
                 let then = move |d: &mut Document, spec: FilterSpec, _: &mut Context<Document>| {
                     if let Some(row) = row {
-                        d.set_names_choice(row, NamesChoice::Filter(spec));
+                        d.set_names_choice(row, NamesChoice::Filter(Box::new(spec)));
                     }
                     true
                 };
@@ -1416,6 +1416,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoToTime, window, cx| {
                 if let Some(doc) = this.doc.clone() {
                     jump_dialog::go_to_time(doc, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TimeShift, window, cx| {
+                if let Some(doc) = this.doc.clone() {
+                    jump_dialog::time_shift(doc, None, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FindValue, window, cx| {

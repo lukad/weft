@@ -1363,6 +1363,7 @@ mod tests {
             name: name.into(),
             path: path.map(Into::into),
             format: None,
+            shift: None,
             missing,
         };
         let rows = Reply {

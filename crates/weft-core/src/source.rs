@@ -59,6 +59,61 @@ pub trait SignalData: Send + Sync {
     }
 }
 
+/// `data` moved `shift` ticks later in time, or earlier when negative, as
+/// a row with a time shift shows it. At time `t` it has the value `data`
+/// has at `t - shift`. Changes moved before time 0 all land on 0, where the
+/// last of them wins.
+pub fn shifted(data: Arc<dyn SignalData>, shift: i64) -> Arc<dyn SignalData> {
+    if shift == 0 {
+        return data;
+    }
+    Arc::new(Shifted { data, shift })
+}
+
+struct Shifted {
+    data: Arc<dyn SignalData>,
+    shift: i64,
+}
+
+impl Shifted {
+    /// The time in `data` that shows at `t`, `None` before `data` starts.
+    fn source_time(&self, t: Time) -> Option<Time> {
+        match self.shift {
+            s if s > 0 => t.checked_sub(s.unsigned_abs()),
+            s => Some(t.saturating_add(s.unsigned_abs())),
+        }
+    }
+}
+
+impl SignalData for Shifted {
+    fn change_count(&self) -> usize {
+        self.data.change_count()
+    }
+
+    fn time_at(&self, k: usize) -> Time {
+        let t = self.data.time_at(k);
+        match self.shift {
+            s if s > 0 => t.saturating_add(s.unsigned_abs()),
+            s => t.saturating_sub(s.unsigned_abs()),
+        }
+    }
+
+    fn value(&self, k: usize) -> Value<'_> {
+        self.data.value(k)
+    }
+
+    fn change_at(&self, t: Time) -> Option<usize> {
+        self.data.change_at(self.source_time(t)?)
+    }
+
+    fn change_after(&self, t: Time) -> Option<usize> {
+        match self.source_time(t) {
+            Some(t) => self.data.change_after(t),
+            None => (self.change_count() > 0).then_some(0),
+        }
+    }
+}
+
 /// Loads signal data from an opened file.
 pub trait SignalBackend: Send {
     fn load(&mut self, signals: &[SignalId]) -> Vec<(SignalId, Arc<dyn SignalData>)>;
@@ -519,6 +574,49 @@ pub fn close_snapshots(dir: &Path) {
 mod tests {
     use super::*;
     use crate::model::HierarchyBuilder;
+
+    /// Changes at the given times.
+    struct Times(Vec<Time>);
+
+    impl SignalData for Times {
+        fn change_count(&self) -> usize {
+            self.0.len()
+        }
+
+        fn time_at(&self, k: usize) -> Time {
+            self.0[k]
+        }
+
+        fn value(&self, _k: usize) -> Value<'_> {
+            Value::Event
+        }
+    }
+
+    #[test]
+    fn a_shifted_signal_changes_later_or_earlier() {
+        let data: Arc<dyn SignalData> = Arc::new(Times(vec![0, 10, 20]));
+        let later = shifted(data.clone(), 5);
+        let times: Vec<Time> = (0..3).map(|k| later.time_at(k)).collect();
+        assert_eq!(times, [5, 15, 25]);
+        assert_eq!(later.change_at(4), None, "no value before the first change");
+        assert_eq!(later.change_at(5), Some(0));
+        assert_eq!(later.change_at(24), Some(1));
+        assert_eq!(later.change_after(0), Some(0));
+        assert_eq!(later.change_after(15), Some(2));
+        assert_eq!(later.change_after(25), None);
+
+        // Earlier: the changes before time 0 land on 0, the last one wins.
+        let earlier = shifted(data.clone(), -12);
+        let times: Vec<Time> = (0..3).map(|k| earlier.time_at(k)).collect();
+        assert_eq!(times, [0, 0, 8]);
+        assert_eq!(earlier.change_at(0), Some(1));
+        assert_eq!(earlier.change_at(7), Some(1));
+        assert_eq!(earlier.change_at(8), Some(2));
+        assert_eq!(earlier.change_after(0), Some(2));
+        assert_eq!(earlier.change_after(8), None);
+
+        assert!(Arc::ptr_eq(&shifted(data.clone(), 0), &data), "no shift, no wrapper");
+    }
 
     struct NoSignals;
 
