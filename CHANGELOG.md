@@ -6,6 +6,20 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.3.0](https://github.com/lukad/weft/compare/v0.2.0...v0.3.0) (2026-12-08)
+
+### Features
+
+* add an about window
+* cli: read signals, values, rows and the cursor from a window
+* find values, jump to rising and falling edges, and go to a time
+* add a signed radix for value filters
+* expand a vector into rows for its bits
+* import GTKWave save files
+* import vectors combined from single bits
+* remember a located dump file and add single bits from the command line
+* shift rows in time
+
 ## [v0.2.0](https://github.com/lukad/weft/compare/v0.1.3...v0.2.0) (2026-12-07)
 
 ### Features
