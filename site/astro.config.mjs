@@ -31,7 +31,7 @@ export default defineConfig({
       head: [
         { tag: 'link', attrs: { rel: 'icon', href: '/favicon.ico', sizes: '48x48' } },
         { tag: 'link', attrs: { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' } },
-        { tag: 'script', attrs: { defer: true, src: UMAMI.src, 'data-website-id': UMAMI.id } },
+        { tag: 'script', attrs: { async: true, src: UMAMI.src, 'data-website-id': UMAMI.id } },
       ],
       social: [{ icon: 'github', label: 'GitHub', href: REPO }],
       editLink: { baseUrl: `${REPO}/edit/main/site/` },

@@ -52,7 +52,7 @@ const shareUrl = share && new URL(share.src, Astro.site ?? Astro.url).href;
 <link rel="preload" href={geistMono} as="font" type="font/woff2" crossorigin>
 <Fragment set:html={`<style>${themeCss()}</style>`} />
 <script is:inline>document.documentElement.classList.add('m-enter')</script>
-<script is:inline defer src={UMAMI.src} data-website-id={UMAMI.id}></script>
+<script is:inline async src={UMAMI.src} data-website-id={UMAMI.id}></script>
 <slot name="head" />
 </head>
 <body>
