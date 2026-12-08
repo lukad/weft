@@ -52,9 +52,9 @@ impl Request {
 pub enum Command {
     /// Who is there. Answered right away, even while the window is busy.
     Hello,
-    /// Opens a waveform or a `.weft` view. A file that is already open is
-    /// reloaded if it changed, keeping the view. The window comes to the
-    /// front unless `background` is set.
+    /// Opens a waveform, a `.weft` view or a GTKWave `.gtkw` save file. A
+    /// file that is already open is reloaded if it changed, keeping the
+    /// view. The window comes to the front unless `background` is set.
     Open {
         path: PathBuf,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -97,7 +97,7 @@ pub enum Command {
         name: Option<String>,
     },
     Reload,
-    /// Applies a saved `.weft` view to the open waveform.
+    /// Applies a saved `.weft` view or a GTKWave `.gtkw` save file to the open waveform.
     View {
         path: PathBuf,
     },

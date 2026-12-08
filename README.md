@@ -2,7 +2,7 @@
 
 A fast, friendly waveform viewer. Weft opens VCD, FST and GHW files, scrolls through thousands of
 signals smoothly and remembers your view (signals, formats, markers) for every file. A view can also
-be saved as a `.weft` file to keep or share.
+be saved as a `.weft` file to keep or share, and GTKWave's `.gtkw` save files open too.
 
 ## Install
 
@@ -89,6 +89,39 @@ Group Selected Rows is G and Ungroup Shift+G in the waveform area. They used to 
 Cmd+Shift+G, which now find the next and previous value on macOS, while Ctrl+G opens Go to Time on
 Windows and Linux.
 
+## Coming from GTKWave
+
+Open a `.gtkw` save file like a `.weft` view: with File > Open, by dropping it on the window, or with
+`weft view.gtkw`. Weft opens the dump file it names and shows its view. The save file names that file
+by the path it had when it was saved. When the save file has moved along with it, as in a copied
+project, Weft finds it relative to the save file, as GTKWave does, or else next to it. The same goes for
+translate filter files and processes. When it is not there either, the error has a Locate Dump File...
+button to pick it. To show another dump with the save file, say a new run converted to FST, give both:
+`weft sim.fst view.gtkw`, or drop both on the window. `weft view other.gtkw` applies a save file to the
+open waveform. Signals of the save file that the dump lacks show as missing, and a warning names them.
+
+Weft takes over:
+
+- The signals, their aliases and colors, and the zoom, the marker and the named markers.
+- Formats: hex, decimal, signed, binary, octal, ASCII, real, time and popcount, with invert, reverse,
+  Gray code and fixed point.
+- Groups, nested and folded as they were. A comment row becomes a group header with no rows in it.
+- Single bits of a vector, as rows after the vector. Expand Bits in the Signal menu or a vector's menu
+  does the same in Weft, and Collapse Bits takes them away again. A `.weft` view keeps them.
+- Analog rows, step or interpolated, with their height.
+- Translate filter files as [value maps](#value-names), and translate filter processes as
+  [value filters](#value-filters). The processes need the save file's folder to be
+  [trusted](#folder-trust), like the programs of a `.weft` view.
+
+A few things have no counterpart. Vectors combined from single bits (`#{...}` lines) are left out,
+and rows with a time shift or a transaction filter show without it. A warning
+names those signals and stays until you close it. Blank rows are left out without one. Weft reads the
+keys of a translate filter file as hex, where GTKWave matched them to the row's text. A file used on a
+row that showed decimal, binary or octal needs a `# radix:` line, and Weft says which.
+
+Weft never writes `.gtkw` files. Save View saves the view as a new `.weft` file, next to the save file
+and by its name unless you pick another.
+
 ## Value names
 
 A value map file gives the values of a bus names, such as the states of a state machine, and
@@ -143,7 +176,8 @@ for line in sys.stdin:
 
 - Values go out in hex unless the filter was started with another radix (`bin`, `oct`, `dec`
   or `signed`, where 8-bit `FD` goes out as `-3`), with GTKWave's digits: uppercase, and one digit for
-  each four bits, leading zeros included. The row's own format does not change what the filter reads.
+  each four bits, leading zeros included. The row's own format does not change what the filter reads. A
+  process filter from a `.gtkw` file gets the values as its row showed them in GTKWave.
   Values with `x` or `z` bits are not sent.
 - Names show once the answers are in, and Weft keeps them, so each value is asked for once. A filter
   has to answer each line right away, so it must flush its output after each answer. Weft sets
@@ -294,9 +328,10 @@ file reloads or the decoder changes.
 ### Folder trust
 
 Views and project files can name filters and decoder programs, and these can do anything you can. So
-Weft runs them only once you trust the folder they came from: the project file's folder, or the view's.
-Until then the window is in restricted mode. Weft shows what it did not run and asks when the file
-opens, and the rows they fill stay empty, with a Restricted button in the status bar to ask again.
+Weft runs them only once you trust the folder they came from: the project file's folder, or the view's,
+which for a GTKWave save file is the save file's. Until then the window is in restricted mode. Weft shows
+what it did not run and asks when the file opens, and the rows they fill stay empty, with a Restricted
+button in the status bar to ask again.
 
 - Trust covers the folders below, and Weft remembers it. "Trust all folders in" trusts a parent folder,
   like the one you keep your checkouts in, so nothing in it asks again.
@@ -313,6 +348,7 @@ Scripts, Makefiles, editors and test runners can drive a running Weft from the c
 ```sh
 weft sim.fst                     # opens in the running window, or starts Weft
 weft sim.fst --add top.cpu.pc --range 1us..2us --goto 1.5us --marker 1.2us:fail
+weft sim.fst old.gtkw            # shows it with a saved view, .weft or .gtkw
 weft add top.cpu.pc 'top.alu.*'  # exact paths, scopes and globs
 weft add 'top.**.valid'          # ** crosses scopes
 weft add top.cpu --recursive     # a scope as a group, with its nested scopes
@@ -322,6 +358,7 @@ weft zoom 1us 2us                # or: weft zoom fit
 weft marker 3.4us fail
 weft reload
 weft view layout.weft            # applies a saved view to the open file
+weft view old.gtkw               # or a GTKWave save file
 weft map fsm.txt                 # loads a value map, see Value names
 weft map opcodes.txt top.cpu.op  # and shows these rows with it
 weft add top.cpu.state --map fsm.txt

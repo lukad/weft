@@ -20,6 +20,11 @@ pub const EXTENSION: &str = "weft";
 /// value filters. 5 added decoders. 6 added signed values for filters.
 pub const VERSION: u32 = 6;
 
+/// Whether `path` names a view file, Weft's own or a GTKWave save file.
+pub fn is_view(path: &Path) -> bool {
+    crate::gtkw::is_gtkw(path) || path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewFile {
     pub version: u32,

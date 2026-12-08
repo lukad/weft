@@ -10,6 +10,7 @@ pub mod filter;
 pub mod find;
 pub mod format;
 pub mod formats;
+pub mod gtkw;
 pub mod mapping;
 pub mod model;
 pub mod project;

@@ -493,6 +493,9 @@ pub struct Document {
     /// For a view Weft remembered for the waveform: the folder whose trust
     /// its programs need, see [`ViewFile::programs_from`].
     programs_from: Option<PathBuf>,
+    /// The GTKWave save file the view was imported from, where Save View
+    /// suggests saving it.
+    pub imported_from: Option<PathBuf>,
     /// Value map files loaded into the view, by canonical path, in load order.
     pub maps: Vec<PathBuf>,
     /// What each map file held when last read. It is not part of undo, so
@@ -586,6 +589,7 @@ impl Document {
             default_radix,
             view_path: None,
             programs_from: None,
+            imported_from: None,
             maps: Vec::new(),
             map_store: HashMap::new(),
             map_watchers: HashMap::new(),
@@ -2124,14 +2128,43 @@ impl Document {
     /// [`Self::view_to_remember`].
     pub fn apply_remembered_view(&mut self, view: &ViewFile, cx: &mut Context<Self>) {
         self.programs_from = view.programs_from.clone();
+        self.imported_from = None;
         self.apply_view(view, cx);
     }
 
     /// Applies the view saved at `path`. The path is set first, as the
     /// programs the view names may run only when its folder is trusted.
     pub fn open_view(&mut self, view: &ViewFile, path: PathBuf, cx: &mut Context<Self>) {
+        self.imported_from = None;
         self.view_path = Some(path);
         self.apply_view(view, cx);
+    }
+
+    /// Applies a view imported from the GTKWave save file at `path`, see
+    /// [`weft_core::gtkw`]. Its times are in GTKWave's units until here. The
+    /// programs it names need the trust of the save file's folder. It is not
+    /// the view's file, so saving the view asks for a new one. Returns a
+    /// warning when signals of the view are not in the waveform.
+    pub fn import_view(&mut self, mut view: ViewFile, path: &Path, cx: &mut Context<Self>) -> Option<String> {
+        weft_core::gtkw::fit_timescale(&mut view, self.wave.timescale());
+        let folder = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        self.view_path = None;
+        self.programs_from = Some(std::path::absolute(&folder).unwrap_or(folder));
+        self.imported_from = Some(path.to_path_buf());
+        self.apply_view(&view, cx);
+        let (mut all, mut missing) = (Vec::new(), Vec::new());
+        for s in self.rows.iter().filter_map(Row::as_signal) {
+            if !all.contains(&s.path) {
+                all.push(s.path.clone());
+                if s.source.is_none() {
+                    missing.push(s.path.clone());
+                }
+            }
+        }
+        weft_core::gtkw::missing_warning(&self.file_name(), &missing, all.len())
     }
 
     pub fn apply_view(&mut self, view: &ViewFile, cx: &mut Context<Self>) {
@@ -5178,6 +5211,34 @@ mod tests {
             assert!(matches!(d.filter_state(&spec), Some(FilterState::Blocked { .. })));
         });
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui_kit::test]
+    fn a_gtkwave_view_needs_its_folders_trust_and_is_not_its_file(cx: &mut TestAppContext) {
+        // The waveform's folder is trusted, the save file's is not.
+        trust_here(cx);
+        let dir = std::env::temp_dir().join(format!("weft-document-{}-gtkw", std::process::id()));
+        let program = filter_spec().program.to_string_lossy().into_owned();
+        let text = format!("@4022\n^>1 {program} --xlen\n+{{PC}} top.cpu.pc[31:0]\n*-1.0 10 20\n");
+        let import = weft_core::gtkw::parse(&text);
+        let spec = import.view.filters[0].clone();
+        let (doc, _) = open(cx);
+        let remembered = doc.update(cx, |d, cx| {
+            let missing = d.import_view(import.view, &dir.join("top.gtkw"), cx);
+            assert_eq!(missing, None, "the file has top.cpu.pc");
+            assert_eq!(d.rows[0].alias.as_deref(), Some("PC"));
+            assert_eq!((d.cursor, d.markers[0].time), (Some(10), 20));
+            assert!(matches!(d.filter_state(&spec), Some(FilterState::Blocked { .. })));
+            assert_eq!(d.view_folder(), dir);
+            assert_eq!(d.untrusted()[0].root, dir);
+            // Saving asks for a new file, as the save file is GTKWave's,
+            // and suggests one beside it.
+            assert_eq!(d.view_path, None);
+            assert_eq!(d.imported_from, Some(dir.join("top.gtkw")));
+            d.view_to_remember()
+        });
+        // Weft remembers where the programs came from.
+        assert_eq!(remembered.programs_from.as_deref(), Some(dir.as_path()));
     }
 
     #[gpui_kit::test]

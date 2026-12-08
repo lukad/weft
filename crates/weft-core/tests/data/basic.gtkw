@@ -1,0 +1,52 @@
+[*]
+[*] GTKWave Analyzer v3.3.118 (w)1999-2023 BSI
+[*] Mon Dec  7 09:12:44 2026
+[*]
+[dumpfile] "/home/ana/weft/crates/weft-core/tests/data/basic.vcd"
+[dumpfile_mtime] "Wed Dec  2 18:03:10 2026"
+[dumpfile_size] 712
+[savefile] "/home/ana/weft/crates/weft-core/tests/data/basic.gtkw"
+[timestart] 0
+[size] 1440 860
+[pos] -1 -1
+*-2.000000 15 10 -1 20 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+[markername] Astart
+[treeopen] top.
+[treeopen] top.cpu.
+[sst_width] 233
+[signals_width] 190
+[sst_expanded] 1
+[sst_vpaned_height] 220
+@28
+top.clk
+@2022
+^1 /home/ana/weft/crates/weft-core/tests/data/count.map
++{state} top.count[7:0]
+@200
+-Below: the CPU
+@800200
+-CPU
+@22
+[color] 5
+top.cpu.pc[31:0]
+@c00200
+-Clocks
+@28
+top.cpu.clk
+@1401200
+-Clocks
+@1000200
+-CPU
+@8424
+top.count[7:0]
+@20200
+-
+-
+@40020
+top.temp
+@820
+#{top.bus[3:0]} top.bus[3] top.bus[2] top.bus[1] top.bus[0]
+@4000020
+top.bus[3:0]
+[pattern_trace] 1
+[pattern_trace] 0

@@ -372,7 +372,7 @@ impl Render for FilterForm {
                     .child(label("Values Sent As"))
                     .child(h_flex().child(radix))
                     .child(hint(
-                        "Each value goes to the filter on a line of its own. GTKWave filters read hex.",
+                        "Each value goes to the filter on a line of its own. A GTKWave filter reads them as its row showed them.",
                     )),
             )
             .child(

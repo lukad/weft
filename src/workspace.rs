@@ -46,17 +46,71 @@ struct Loading {
 /// Marks the reload toast, so a new one replaces the last.
 struct ReloadToast;
 
+/// Marks what an import left out, so the next import's replaces it.
+struct ImportToast;
+
 /// What to do with a waveform once it has loaded.
 enum OpenIntent {
     /// A new file, optionally with an explicit view to apply. Without one,
     /// the load reads the view Weft remembers for the file into
     /// `remembered`.
     Fresh {
-        view: Option<Box<(ViewFile, PathBuf)>>,
+        view: Option<Box<OpenView>>,
         remembered: Option<Box<ViewFile>>,
     },
     /// The open file changed on disk.
     Reload,
+}
+
+/// A view file opened along with its waveform.
+struct OpenView {
+    view: ViewFile,
+    path: PathBuf,
+    /// For a GTKWave save file: what its view leaves out. Its times wait
+    /// for the waveform's timescale, see [`Document::import_view`].
+    imported: Option<Vec<String>>,
+}
+
+/// Why a view file did not open.
+enum Unread {
+    /// The file could not be read.
+    Failed(String),
+    /// It names no waveform, or one that is not there. One can be picked
+    /// for it.
+    NoWaveform(String),
+}
+
+/// Reads the view file at `path`, and which waveform to open with it: `wave`
+/// when given, else the one the view names.
+fn read_view(path: &Path, wave: Option<PathBuf>) -> Result<(PathBuf, OpenView), Unread> {
+    let (view, imported) = if weft_core::gtkw::is_gtkw(path) {
+        let import = weft_core::gtkw::read(path).map_err(|e| Unread::Failed(format!("{e:#}")))?;
+        (import.view, Some(import.warnings))
+    } else {
+        (
+            ViewFile::read(path).map_err(|e| Unread::Failed(format!("{e:#}")))?,
+            None,
+        )
+    };
+    let name = file_name(path);
+    let given = wave.is_some();
+    let wave = match wave.or_else(|| view.waveform_path(path)) {
+        Some(wave) => wave,
+        None if imported.is_some() => return Err(Unread::NoWaveform(format!("{name} names no dump file."))),
+        None => return Err(Unread::NoWaveform(format!("{name} names no waveform."))),
+    };
+    if given && !wave.is_file() {
+        return Err(Unread::Failed(format!("{} is not a file", wave.display())));
+    }
+    // Saved on another machine, or before the simulation ran again.
+    if !wave.is_file() {
+        return Err(Unread::NoWaveform(format!(
+            "{name} names {}, which is not there.",
+            wave.display()
+        )));
+    }
+    let path = path.to_path_buf();
+    Ok((wave, OpenView { view, path, imported }))
 }
 
 /// The project file that applies to a waveform, by its path, as read.
@@ -232,36 +286,124 @@ impl Workspace {
 
     // Opening ------------------------------------------------------------
 
-    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(e) = self.try_open_path(path, window, cx) {
-            self.error(e, window, cx);
-        }
-    }
-
     /// Starts loading a waveform, or a view and its waveform.
-    fn try_open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
-        let is_view = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(view_file::EXTENSION));
-        if !is_view {
+    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if view_file::is_view(&path) {
+            self.open_view_file(path, None, window, cx);
+        } else {
             let intent = OpenIntent::Fresh {
                 view: None,
                 remembered: None,
             };
             self.start_load(path, intent, window, cx);
-            return Ok(());
         }
-        // Its programs are looked up along with the load, off the UI thread.
-        let view = ViewFile::read(&path).map_err(|e| format!("{e:#}"))?;
-        let wave_path = view
-            .waveform_path(&path)
-            .ok_or("This view file does not name a waveform.")?;
-        let intent = OpenIntent::Fresh {
-            view: Some(Box::new((view, path))),
-            remembered: None,
+    }
+
+    /// Opens files handed over together, as by a drop. A waveform and a
+    /// view open as one, the view on that waveform. Otherwise the first
+    /// file opens.
+    pub fn open_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        match paths {
+            [a, b] if view_file::is_view(a) != view_file::is_view(b) => {
+                let (view, wave) = if view_file::is_view(a) { (a, b) } else { (b, a) };
+                self.open_view_file(view.clone(), Some(wave.clone()), window, cx);
+            }
+            [first, ..] => self.open_path(first.clone(), window, cx),
+            [] => {}
+        }
+    }
+
+    /// Reads the view file at `path` off the UI thread, then loads the
+    /// waveform it names, or `wave` in its place.
+    fn open_view_file(&mut self, path: PathBuf, wave: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading.is_some() {
+            self.control_superseded(&path);
+        }
+        let task = {
+            let path = path.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let read = {
+                    let path = path.clone();
+                    cx.background_spawn(async move { read_view(&path, wave) }).await
+                };
+                this.update_in(cx, |this, window, cx| {
+                    // The waveform's load takes over, or nothing does.
+                    this.loading = None;
+                    match read {
+                        Ok((wave, view)) => {
+                            let intent = OpenIntent::Fresh {
+                                view: Some(Box::new(view)),
+                                remembered: None,
+                            };
+                            this.start_load(wave, intent, window, cx);
+                        }
+                        Err(Unread::Failed(e)) => {
+                            this.error(e.clone(), window, cx);
+                            this.control_loaded(Err(e), window, cx);
+                        }
+                        Err(Unread::NoWaveform(e)) => {
+                            this.offer_to_locate(path, e.clone(), window, cx);
+                            this.control_loaded(Err(e), window, cx);
+                        }
+                    }
+                })
+                .ok();
+            })
         };
-        self.start_load(wave_path, intent, window, cx);
-        Ok(())
+        self.loading = Some(Loading {
+            path,
+            progress: Progress::new(),
+            _task: task,
+        });
+        self.publish_instance(cx);
+        self.ensure_ticker(cx);
+        cx.notify();
+    }
+
+    /// Says that the view file at `view` has no waveform to open, with a
+    /// button to pick one for it.
+    fn offer_to_locate(&mut self, view: PathBuf, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let label = if weft_core::gtkw::is_gtkw(&view) {
+            "Locate Dump File..."
+        } else {
+            "Locate Waveform..."
+        };
+        let note = Notification::error(message).action(move |_, _, cx| {
+            let note = cx.entity().downgrade();
+            let (this, view) = (this.clone(), view.clone());
+            Button::new("locate")
+                .small()
+                .label(label)
+                .on_click(move |_, window, cx| {
+                    note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
+                    this.update(cx, |w, cx| w.locate_waveform(view.clone(), window, cx))
+                        .ok();
+                })
+        });
+        window.push_notification(note, cx);
+        cx.notify();
+    }
+
+    /// Asks for the waveform to show the view file at `view` with.
+    fn locate_waveform(&mut self, view: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(wave) = paths.into_iter().next() else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.open_view_file(view, Some(wave), window, cx))
+                .ok();
+        })
+        .detach();
     }
 
     fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -319,7 +461,7 @@ impl Workspace {
                         } = &mut intent
                         {
                             match view {
-                                Some(view) => view.0.resolve_files(&view.1),
+                                Some(open) => open.view.resolve_files(&open.path),
                                 None => *found = remembered.and_then(|p| ViewFile::load(&p).ok()).map(Box::new),
                             }
                         }
@@ -330,28 +472,31 @@ impl Workspace {
                 this.update_in(cx, |this, window, cx| {
                     this.loading = None;
                     let reloading = matches!(intent, OpenIntent::Reload);
-                    let outcome = result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
-                    match result {
-                        Ok(wave) => this.finish_load(path, Arc::new(wave), intent, project, window, cx),
+                    let outcome = match result {
+                        Ok(wave) => Ok(this.finish_load(path, Arc::new(wave), intent, project, window, cx)),
                         // A file caught halfway through a rewrite fails to
                         // parse. Keep the old data, the next write retries.
-                        Err(e) if reloading => window.push_notification(
-                            Notification::warning(format!(
-                                "Could not reload {}, showing the previous data. {e:#}",
-                                file_name(&path)
-                            ))
-                            .id::<ReloadToast>()
-                            .autohide(true),
-                            cx,
-                        ),
+                        Err(e) if reloading => {
+                            window.push_notification(
+                                Notification::warning(format!(
+                                    "Could not reload {}, showing the previous data. {e:#}",
+                                    file_name(&path)
+                                ))
+                                .id::<ReloadToast>()
+                                .autohide(true),
+                                cx,
+                            );
+                            Err(format!("{e:#}"))
+                        }
                         Err(e) => {
                             if !path.exists() {
                                 Store::forget_recent(cx, &path);
                                 menus::set(cx);
                             }
                             this.error(format!("{e:#}"), window, cx);
+                            Err(format!("{e:#}"))
                         }
-                    }
+                    };
                     if std::mem::take(&mut this.reload_pending) {
                         this.reload_if_changed(window, cx);
                     }
@@ -397,7 +542,7 @@ impl Workspace {
         project: ProjectRead,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Vec<String> {
         // A project file that cannot be read is reported, and a reload
         // keeps the project it had.
         let (project, problem) = match project {
@@ -405,6 +550,8 @@ impl Workspace {
             Some((_, Ok(project))) => (Some(Some(project)), None),
             Some((file, Err(e))) => (None, Some(project_problem(&file, &e))),
         };
+        // What a GTKWave save file opened with it leaves out.
+        let mut imported_warnings = Vec::new();
         match intent {
             OpenIntent::Reload => {
                 if let Some(doc) = &self.doc {
@@ -431,6 +578,7 @@ impl Workspace {
                 self.autosave_view(cx);
                 let radix = Store::settings(cx).default_radix;
                 let doc = cx.new(|cx| Document::new(path.clone(), wave, radix, cx));
+                let mut imported = None;
                 doc.update(cx, |d, cx| {
                     // Before the view, which may ask for the project's
                     // filters by name.
@@ -439,7 +587,26 @@ impl Workspace {
                         d.note_project_problem(problem);
                     }
                     match (view.map(|v| *v), remembered) {
-                        (Some((view, view_path)), _) => d.open_view(&view, view_path, cx),
+                        (
+                            Some(OpenView {
+                                view,
+                                path,
+                                imported: None,
+                            }),
+                            _,
+                        ) => d.open_view(&view, path, cx),
+                        (
+                            Some(OpenView {
+                                view,
+                                path,
+                                imported: Some(warnings),
+                            }),
+                            _,
+                        ) => {
+                            let mut warnings = warnings;
+                            warnings.extend(d.import_view(view, &path, cx));
+                            imported = Some((path, warnings));
+                        }
                         (None, Some(view)) => d.apply_remembered_view(&view, cx),
                         (None, None) => {}
                     }
@@ -466,9 +633,14 @@ impl Workspace {
                 if let Some(problem) = problem {
                     window.push_notification(Notification::warning(problem), cx);
                 }
+                import_warnings(imported.as_ref().map(|(p, w)| (p.as_path(), w.as_slice())), window, cx);
+                if let Some((_, warnings)) = imported {
+                    imported_warnings = warnings;
+                }
             }
         }
         window.set_window_title(&format!("{} - Weft", file_name(&path)));
+        imported_warnings
     }
 
     fn on_document_event(
@@ -701,11 +873,17 @@ impl Workspace {
             self.write_view(&doc, path, window, cx);
             return;
         }
-        let wave_path = doc.read(cx).path.clone();
-        let dir = wave_path.parent().map(Path::to_path_buf).unwrap_or_default();
+        // Beside the GTKWave save file the view came from, by its name, or
+        // else beside the waveform.
+        let beside = doc
+            .read(cx)
+            .imported_from
+            .clone()
+            .unwrap_or_else(|| doc.read(cx).path.clone());
+        let dir = beside.parent().map(Path::to_path_buf).unwrap_or_default();
         let name = format!(
             "{}.{}",
-            wave_path.file_stem().and_then(|s| s.to_str()).unwrap_or("view"),
+            beside.file_stem().and_then(|s| s.to_str()).unwrap_or("view"),
             view_file::EXTENSION
         );
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
@@ -1312,9 +1490,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ExpandBits, _, cx| this.with_doc(cx, |d| d.expand_selected_bits())))
             .on_action(cx.listener(|this, _: &CollapseBits, _, cx| this.with_doc(cx, |d| d.collapse_selected_bits())))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if let Some(path) = paths.paths().first() {
-                    this.open_path(path.clone(), window, cx);
-                }
+                this.open_paths(paths.paths(), window, cx);
             }))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(theme.drop_target))
             .child(self.render_title_bar(cx))
@@ -1336,4 +1512,21 @@ fn map_problems(name: &str, problems: &[String], window: &mut Window, cx: &mut A
         message.push_str(&format!("\nand {} more", problems.len() - SHOWN));
     }
     window.push_notification(Notification::warning(message), cx);
+}
+
+/// Tells what importing the GTKWave save file at `path` left out, if
+/// anything. It stays until closed, as it explains rows that are missing,
+/// or until another file or view takes the window, as that puts the rows
+/// it explains away. `None` only takes the last one away.
+pub(crate) fn import_warnings(imported: Option<(&Path, &[String])>, window: &mut Window, cx: &mut App) {
+    window.remove_notification::<ImportToast>(cx);
+    let Some((path, warnings)) = imported.filter(|(_, w)| !w.is_empty()) else {
+        return;
+    };
+    let mut message = format!("Imported {}:", file_name(path));
+    for w in warnings {
+        message.push('\n');
+        message.push_str(w);
+    }
+    window.push_notification(Notification::warning(message).id::<ImportToast>().autohide(false), cx);
 }

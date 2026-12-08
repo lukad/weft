@@ -11,13 +11,14 @@ use gpui_kit::*;
 use weft_core::control::{self, Command, Match, Reply, RowInfo, RowKind, SignalInfo, SignalValue, TimeArg, TimeValue};
 use weft_core::derive::DecoderSpec;
 use weft_core::format::format_value;
+use weft_core::gtkw;
 use weft_core::mapping::Warning;
 use weft_core::model::EnumMap;
 use weft_core::model::Hierarchy;
 use weft_core::view_file::{self, ViewFile};
 use weft_core::{FilterSpec, Format, FormatContext, Radix, SignalId, Time, Value, VarId, Waveform};
 
-use super::{Workspace, group_thousands};
+use super::{Workspace, group_thousands, import_warnings};
 use crate::control::ControlRequest;
 use crate::control::server::lock;
 use crate::document::{Document, NamesChoice, OutlineItem, Row, RowId, SignalRow, Source, Untrusted, map_name};
@@ -62,17 +63,11 @@ impl Workspace {
             cx.activate(true);
             window.activate_window();
         }
-        let is_view = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(view_file::EXTENSION));
+        let is_view = view_file::is_view(&path);
         let loading_it = self.loading.as_ref().is_some_and(|l| same_file(&l.path, &path));
         let showing_it = self.doc.as_ref().is_some_and(|d| same_file(&d.read(cx).path, &path));
         if is_view || !(loading_it || showing_it) {
-            if let Err(e) = self.try_open_path(path, window, cx) {
-                self.error(e.clone(), window, cx);
-                request.answer(Reply::error(e));
-                return;
-            }
+            self.open_path(path, window, cx);
         } else if showing_it {
             self.reload_if_changed(window, cx);
         }
@@ -127,7 +122,7 @@ impl Workspace {
             }
             Command::View { path } => {
                 let path = path.clone();
-                apply_view(doc, path, request, cx);
+                apply_view(doc, path, request, window, cx);
             }
             Command::Signals { patterns, recursive } => {
                 let (patterns, recursive) = (patterns.clone(), *recursive);
@@ -148,12 +143,21 @@ impl Workspace {
         }
     }
 
-    /// Called when a load ends, with its error if it failed.
-    pub(super) fn control_loaded(&mut self, outcome: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Called when a load ends, with what the GTKWave save file opened
+    /// with it left out, or its error if it failed.
+    pub(super) fn control_loaded(
+        &mut self,
+        outcome: Result<Vec<String>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.publish_instance(cx);
         for waiter in std::mem::take(&mut self.load_waiters) {
             waiter.answer(match &outcome {
-                Ok(()) => Reply::ok(),
+                Ok(warnings) => Reply {
+                    warnings: warnings.clone(),
+                    ..Reply::ok()
+                },
                 Err(e) => Reply::error(e.clone()),
             });
         }
@@ -626,25 +630,48 @@ fn load_map(doc: Entity<Document>, path: PathBuf, rows: Vec<String>, request: Co
     .detach();
 }
 
-/// Applies a view file to the open waveform. It is read off the UI thread,
-/// as its programs are looked up on the PATH, which may wait for the shell's.
-fn apply_view(doc: Entity<Document>, path: PathBuf, request: ControlRequest, cx: &mut App) {
+/// Applies a view file, Weft's or a GTKWave save file, to the open waveform.
+/// It is read off the UI thread, as its programs are looked up on the PATH,
+/// which may wait for the shell's. What an import leaves out comes back as
+/// warnings, and the window shows them too, as opening the file there does.
+fn apply_view(doc: Entity<Document>, path: PathBuf, request: ControlRequest, window: &mut Window, cx: &mut App) {
+    let window = window.window_handle();
     let read = {
         let path = path.clone();
-        cx.background_spawn(async move { ViewFile::load(&path) })
+        cx.background_spawn(async move {
+            if !gtkw::is_gtkw(&path) {
+                return ViewFile::load(&path).map(|view| (view, None));
+            }
+            let mut import = gtkw::read(&path)?;
+            import.view.resolve_files(&path);
+            Ok((import.view, Some(import.warnings)))
+        })
     };
     let doc = doc.downgrade();
     cx.spawn(async move |cx| {
         let reply = match read.await {
-            Ok(view) => doc
+            Ok((view, imported)) => doc
                 .update(cx, |d, cx| {
-                    d.open_view(&view, path, cx);
+                    let mut reply = Reply::ok();
+                    match imported {
+                        Some(mut warnings) => {
+                            warnings.extend(d.import_view(view, &path, cx));
+                            reply.warnings = warnings;
+                        }
+                        None => d.open_view(&view, path.clone(), cx),
+                    }
                     cx.notify();
-                    Reply::ok()
+                    reply
                 })
                 .unwrap_or_else(|_| Reply::error("the file was closed")),
             Err(e) => Reply::error(format!("{e:#}")),
         };
+        if reply.ok {
+            let imported = gtkw::is_gtkw(&path).then_some((path.as_path(), reply.warnings.as_slice()));
+            window
+                .update(cx, |_, window, cx| import_warnings(imported, window, cx))
+                .ok();
+        }
         request.answer(reply);
     })
     .detach();

@@ -43,9 +43,9 @@ fn main() {
     // Commands for a running window end here. So does opening a file when
     // a window is already running, and a start from a terminal, which runs
     // Weft in a process of its own.
-    let (file, focus) = match cli::plan(cli::Args::parse()) {
+    let (files, focus): (Vec<PathBuf>, bool) = match cli::plan(cli::Args::parse()) {
         Plan::Exit(code) => std::process::exit(code),
-        Plan::App { file, focus } => (file, focus),
+        Plan::App { file, view, focus } => (file.into_iter().chain(view).collect(), focus),
     };
     console::release();
     #[cfg(target_os = "linux")]
@@ -138,9 +138,7 @@ fn main() {
                 if let Some(error) = Store::global(cx).load_error.clone() {
                     window.push_notification(Notification::warning(error), cx);
                 }
-                if let Some(path) = file {
-                    workspace.update(cx, |w, cx| w.open_path(path, window, cx));
-                }
+                workspace.update(cx, |w, cx| w.open_paths(&files, window, cx));
             })
             .ok();
 
@@ -161,14 +159,13 @@ fn main() {
 
         cx.spawn(async move |cx| {
             while let Some(urls) = url_rx.next().await {
-                for path in urls.iter().filter_map(|u| file_url_to_path(u)) {
-                    let workspace = workspace.clone();
-                    window
-                        .update(cx, |_, window, cx| {
-                            workspace.update(cx, |w, cx| w.open_path(path, window, cx));
-                        })
-                        .ok();
-                }
+                // A waveform and a view handed over together open as one.
+                let paths: Vec<PathBuf> = urls.iter().filter_map(|u| file_url_to_path(u)).collect();
+                window
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |w, cx| w.open_paths(&paths, window, cx));
+                    })
+                    .ok();
             }
         })
         .detach();

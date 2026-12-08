@@ -11,6 +11,7 @@ use weft_core::control::{Command, Instance, PROTOCOL, Reply, RowInfo, RowKind, S
 use weft_core::derive::{self, DecoderSpec, ParamValue};
 use weft_core::filter::find_in_path;
 use weft_core::project::Project;
+use weft_core::view_file;
 use weft_core::{FilterRadix, FilterSpec, Radix};
 
 use super::client::{Connection, Found, PickError, Selector, discover, normalize, pick};
@@ -33,8 +34,12 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
                   commands go to the window that shows FILE, or else to the window used last."
 )]
 pub struct Args {
-    /// A waveform (.vcd, .fst, .ghw) or a saved view (.weft) to open.
+    /// A waveform (.vcd, .fst, .ghw) or a saved view (.weft, or GTKWave's .gtkw) to open.
     pub file: Option<PathBuf>,
+    /// A saved view (.weft or .gtkw) to show the waveform FILE with, in place of the
+    /// waveform the view names. FILE and VIEW may come in either order.
+    #[arg(value_name = "VIEW", requires = "file")]
+    pub view: Option<PathBuf>,
     /// Start a new window even when Weft is already running.
     #[arg(long, requires = "file")]
     pub new: bool,
@@ -158,9 +163,9 @@ pub enum Verb {
     },
     /// Read the file again, keeping the view.
     Reload,
-    /// Apply a saved .weft view to the open file.
+    /// Apply a saved .weft view or a GTKWave .gtkw save file to the open file.
     View {
-        /// The .weft file to apply.
+        /// The .weft or .gtkw file to apply.
         file: PathBuf,
     },
     /// Load a value map file, which names the values of buses, or read it again.
@@ -232,9 +237,13 @@ pub enum Verb {
 
 /// What `main` does next.
 pub enum Plan {
-    /// Start Weft in this process and open `file`. With `focus` it comes
-    /// to the front.
-    App { file: Option<PathBuf>, focus: bool },
+    /// Start Weft in this process and open `file`, shown with `view`. With
+    /// `focus` it comes to the front.
+    App {
+        file: Option<PathBuf>,
+        view: Option<PathBuf>,
+        focus: bool,
+    },
     /// The work was done by another Weft process.
     Exit(i32),
 }
@@ -249,18 +258,19 @@ pub fn plan(args: Args) -> Plan {
 fn run(args: Args) -> Result<Plan, String> {
     let selector = args.window.as_deref().map(Selector::parse);
     if let Some(verb) = args.command {
-        if args.file.is_some() {
+        if args.file.is_some() || args.view.is_some() {
             return Err("give either a file or a command, not both".into());
         }
         return run_verb(verb, selector.as_ref());
     }
     let commands = launch_commands(&args)?;
     let focus = !args.no_focus;
-    let Some(file) = args.file.map(|f| std::path::absolute(&f).unwrap_or(f)) else {
-        return start(None, commands, args.foreground, focus);
+    let (file, view) = waveform_and_view(args.file, args.view)?;
+    let Some(file) = file else {
+        return start(None, None, commands, args.foreground, focus);
     };
     if args.new {
-        return start(Some(file), commands, args.foreground, focus);
+        return start(Some(file), view, commands, args.foreground, focus);
     }
     let mut found = running();
     // An older or newer Weft would misread the commands.
@@ -277,9 +287,14 @@ fn run(args: Args) -> Result<Plan, String> {
     });
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
     match pick(&instances, selector.as_ref(), Some(&normalize(&file))) {
-        Err(PickError::NoneRunning) if selector.is_none() => start(Some(file), commands, args.foreground, focus),
+        Err(PickError::NoneRunning) if selector.is_none() => start(Some(file), view, commands, args.foreground, focus),
         Err(e) => Err(e.to_string()),
-        Ok(i) => Ok(Plan::Exit(open(&mut found[i].connection, file, commands, focus))),
+        Ok(i) => Ok(Plan::Exit(open(
+            &mut found[i].connection,
+            file,
+            with_view(view, commands),
+            focus,
+        ))),
     }
 }
 
@@ -301,27 +316,63 @@ fn mismatch(instance: &Instance) -> String {
     }
 }
 
+/// FILE and VIEW, in either order, as the waveform and the view to show it
+/// with, both absolute.
+fn waveform_and_view(
+    file: Option<PathBuf>,
+    view: Option<PathBuf>,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+    let Some(view) = view else {
+        return Ok((file.map(absolute), None));
+    };
+    let file = file.ok_or("VIEW needs a waveform FILE")?;
+    let (file, view) = match (view_file::is_view(&file), view_file::is_view(&view)) {
+        (false, true) => (file, view),
+        (true, false) => (view, file),
+        _ => return Err("give one waveform and one saved view (.weft or .gtkw) to show it with".into()),
+    };
+    Ok((Some(absolute(file)), Some(absolute(view))))
+}
+
+/// `commands` after applying `view`, if any.
+fn with_view(view: Option<PathBuf>, commands: Vec<Command>) -> Vec<Command> {
+    view.map(|path| Command::View { path })
+        .into_iter()
+        .chain(commands)
+        .collect()
+}
+
 /// Starts Weft, with `file` when given. From a terminal it runs as a
 /// process of its own, like other editors, so the shell gets its prompt
 /// back. Commands need that as well, so the caller gets their outcome while
 /// the window stays open. Otherwise, as when the Dock or a desktop launcher
 /// starts Weft, or with `--foreground`, it runs in this process.
-fn start(file: Option<PathBuf>, commands: Vec<Command>, foreground: bool, focus: bool) -> Result<Plan, String> {
+fn start(
+    file: Option<PathBuf>,
+    view: Option<PathBuf>,
+    commands: Vec<Command>,
+    foreground: bool,
+    focus: bool,
+) -> Result<Plan, String> {
     if commands.is_empty() && (foreground || !from_terminal()) {
-        return Ok(Plan::App { file, focus });
+        return Ok(Plan::App { file, view, focus });
     }
+    // What a view leaves out is reported here, as from a Weft already
+    // running, so the new one gets it through the socket.
+    let views = view.is_some() || file.as_deref().is_some_and(view_file::is_view);
+    let commands = with_view(view, commands);
     let dir = instance_dir().ok_or("Weft has nowhere to register its window")?;
     let exe = std::env::current_exe().map_err(|e| format!("could not find the weft program: {e}"))?;
     #[cfg(windows)]
     keep_std_handles();
-    let mut child = background(&exe, file.as_deref(), focus)
+    let mut child = background(&exe, file.as_deref().filter(|_| !views), focus)
         .spawn()
         .map_err(|e| format!("could not start Weft: {e}"))?;
     // Waiting reports a start that fails, and a second `weft FILE` right
     // after this one finds the new window instead of starting another.
     let mut connection = wait_until_ready(&dir, &mut child)?;
     match file {
-        Some(file) if !commands.is_empty() => Ok(Plan::Exit(open(&mut connection, file, commands, focus))),
+        Some(file) if views || !commands.is_empty() => Ok(Plan::Exit(open(&mut connection, file, commands, focus))),
         _ => Ok(Plan::Exit(0)),
     }
 }
@@ -910,6 +961,29 @@ mod tests {
             assert!(args.file.is_none());
             assert!(matches!(args.command, Some(Verb::Goto { .. })));
         }
+    }
+
+    #[test]
+    fn a_waveform_and_a_view_come_in_either_order() {
+        let wave = Some(absolute("sim.fst".into()));
+        let view = Some(absolute("old.gtkw".into()));
+        for args in [&["sim.fst", "old.gtkw"][..], &["old.gtkw", "sim.fst", "--foreground"]] {
+            let args = parse(args);
+            assert_eq!(
+                waveform_and_view(args.file, args.view).unwrap(),
+                (wave.clone(), view.clone())
+            );
+        }
+        let args = parse(&["sim.fst"]);
+        assert_eq!(waveform_and_view(args.file, args.view).unwrap(), (wave, None));
+        for pair in [["a.fst", "b.vcd"], ["a.weft", "b.gtkw"]] {
+            let args = parse(&pair);
+            assert!(waveform_and_view(args.file, args.view).is_err());
+        }
+        assert_eq!(
+            with_view(Some("v.weft".into()), vec![Command::Reload]),
+            [Command::View { path: "v.weft".into() }, Command::Reload]
+        );
     }
 
     #[test]
