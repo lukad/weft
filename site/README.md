@@ -91,7 +91,10 @@ themes (`src/theme.rs`), so the pictures follow the page's light or dark mode wi
   figures in #speed and the trimmed copy of a command.
 - `src/icons/`: one-colour platform marks (Simple Icons and SVG Logos, CC0), inlined so they take the
   text colour. `credits.json` says where each one comes from.
-- `public/favicon.svg`: a symlink to `assets/icon/weft.svg`, the app icon's
-  single source. The build copies the file itself into `dist/`. `src/pages/favicon.ico.ts`,
-  `icon-192.png.ts` and `apple-touch-icon.png.ts` render the bitmap favicons from it with sharp
-  (`src/lib/icon.ts`), for Google's favicon crawler and the clients that skip SVG.
+- `src/assets/app-icon.svg`: a symlink to `assets/icon/weft.svg`, the app icon's single source.
+  The page's logo is that file as is. `src/lib/icon.ts` makes the favicons from it: a round badge (the
+  body as a disc that fills the canvas, the weave at 90%), because Google shows a favicon on a white
+  disc, where a square tile looks cut off. `src/pages/favicon.svg.ts` serves the badge, and
+  `favicon.ico.ts` and `icon-192.png.ts` render it with sharp, for Google's favicon crawler and the
+  clients that skip SVG. `apple-touch-icon.png.ts` renders the rounded body edge to edge instead, since
+  iOS rounds the corners itself.

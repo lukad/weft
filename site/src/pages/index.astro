@@ -20,7 +20,8 @@ import { RULER_H, rowsHeight, cropNames, type Row } from '../lib/wave';
 import { signal, END_TIME } from '../data/sim';
 import '../styles/home.css';
 
-const icon = '/favicon.svg';
+// The logo is the app icon itself, margin included, not the round favicon.
+const icon = '/app-icon.svg';
 const description =
   'Weft opens VCD, FST and GHW files from Verilator, Icarus Verilog, GHDL or any simulator that writes VCD, stays fast with thousands of signals, decodes UART, SPI and I2C and remembers your view of every file. Free for macOS, Windows and Linux.';
 const share = { src: '/share.png', alt: "Weft's window with a scope tree, grouped CPU, AXI and UART signals, two named markers and the cursor" };
