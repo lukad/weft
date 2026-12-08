@@ -1,7 +1,8 @@
 # Weft homepage
 
-A fully static site built with [Astro](https://astro.build) and [Bun](https://bun.sh): one page in
-`src/pages/index.astro`, light stone and blueprint blue, or graphite when the browser asks for dark.
+A fully static site built with [Astro](https://astro.build) and [Bun](https://bun.sh): the homepage in
+`src/pages/index.astro` and the docs under `/docs/`, light stone and blueprint blue, or graphite when the
+browser asks for dark.
 
 ## Commands
 
@@ -34,18 +35,51 @@ the build as `SITE_ORIGIN`, and the canonical URL follows it.
 with the text above it hidden, captured at twice the size and scaled down. Capture it again when the
 window's look changes.
 
-`robots.txt` and `sitemap.xml` are built from `src/pages/robots.txt.ts` and `src/pages/sitemap.xml.ts`
-with the same address. The sitemap lists every `.astro` page in `src/pages` by itself, so a new page needs
-no extra step. Dynamic routes are left out.
+`@astrojs/sitemap` writes `sitemap-index.xml` and the sitemap it names, with every page, docs included,
+so a new page needs no extra step. It needs `SITE_ORIGIN` and writes nothing without it.
+`src/pages/robots.txt.ts` points at it.
+
+## Docs
+
+The docs are [Starlight](https://starlight.astro.build). Each page is a Markdown file in
+`src/content/docs/docs/`, served at `/docs/NAME/`, and the sidebar in `astro.config.mjs` lists them in
+order, so a new page needs a line there. Link between pages by their address, like `/docs/decoders/`.
+Their text began as the sections of the repository's README.
+
+Weft's own interface gets markup of its own, from `src/lib/markdown-ui.ts`:
+
+```md
+:kbd[Cmd+Shift+F], :kbd[F3]          keys, a cap for each, with alternatives separated by commas
+:menu[File > Load Value Filter...]   a menu path, its items joined by chevrons
+:ui[Locate Dump File...]             a button, a menu item, a dialog or a field
+:::pair                              two code blocks side by side, like a program's input and answer
+```
+
+Take the labels from the app's source (`src/menus.rs` and the dialogs in `src/ui/`) rather than from
+memory. A label ending in `...` shows a real ellipsis.
+
+- `src/styles/docs.css` gives Starlight the homepage's fonts and palette. Starlight's theme menu sets
+  light or dark, and Auto follows the browser as the homepage does.
+- `src/components/DocsTitle.astro` replaces Starlight's header title: the app icon and Weft, back to
+  the homepage, then a link to the start of the docs.
+- Search is Pagefind's, built into `dist/pagefind/` with the site, so it works in `bun run build` and
+  `bun run preview` but not in `bun run dev`.
+- Code blocks are Expressive Code's, highlighted at build time, with their styles inlined into the page
+  (`emitExternalStylesheet: false`). Astro keeps rendered Markdown in `node_modules/.astro`, so after a
+  change to the Markdown settings, delete it and restart `bun run dev`.
+- Starlight's 404 page is the whole site's.
+- Starlight turns on Astro's prefetching of every link, the homepage's included.
 
 ## Fonts
 
-The page loads nothing from another site. Geist and Geist Mono (SIL OFL 1.1, `src/fonts/OFL.txt`) are
-served with it from `src/fonts/`, cut down by `scripts/fonts.ts` to printable ASCII, the few other
-characters the copy uses and the weights the page sets (400 to 700, Mono 400 to 500): 15 KB and 10 KB.
-The script takes the variable fonts from a pinned google/fonts commit and needs HarfBuzz's `hb-subset`
-(`brew install harfbuzz`). `bun run build` ends with `bun scripts/fonts.ts check`, which fails when the
-page shows a character the fonts lack. Add it to `CHARS` in the script and run `bun run fonts`.
+The pages load nothing from another site except the visitor count (`src/data/umami.ts`). Geist and
+Geist Mono (SIL OFL 1.1, `src/fonts/OFL.txt`) are served with them from `src/fonts/`, cut down by
+`scripts/fonts.ts` to printable ASCII, the few other characters the copy uses and the weights the pages
+set (400 to 700, Mono 400 to 500): 15 KB and 11 KB. The docs' Markdown turns straight quotes into curly
+ones, so `CHARS` has those too. The script takes the variable fonts from a pinned google/fonts commit and
+needs HarfBuzz's `hb-subset` (`brew install harfbuzz`). `bun run build` ends with
+`bun scripts/fonts.ts check`, which fails when a page shows a character the fonts lack. Add it to `CHARS`
+in the script and run `bun run fonts`.
 
 ## How the screenshots are made
 

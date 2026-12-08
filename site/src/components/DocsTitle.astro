@@ -1,0 +1,43 @@
+---
+// The docs header's title, in place of Starlight's: the app icon and Weft, back to the homepage, then
+// a link to the start of the docs. The icon comes from the /app-icon.svg endpoint, as on the homepage,
+// since the dev server refuses to serve the symlinked file as an asset.
+---
+<span class="docs-title">
+  <a class="docs-title__home" href="/"><img src="/app-icon.svg" alt="" width="28" height="28" />Weft</a>
+  <a class="docs-title__docs" href="/docs/">Docs</a>
+</span>
+
+<style>
+  .docs-title {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    min-width: 0;
+    white-space: nowrap;
+  }
+  .docs-title__home {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: var(--sl-text-xl);
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--sl-color-white);
+    text-decoration: none;
+  }
+  .docs-title__home img {
+    width: 28px;
+    height: 28px;
+  }
+  .docs-title__docs {
+    padding-left: 0.75rem;
+    border-left: 1px solid var(--sl-color-gray-5);
+    font-size: var(--sl-text-base);
+    color: var(--sl-color-gray-3);
+    text-decoration: none;
+  }
+  .docs-title__docs:hover {
+    color: var(--sl-color-white);
+  }
+</style>

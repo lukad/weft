@@ -171,6 +171,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
       <div class="nav__item"><a class="nav__link" href="#faq">FAQ</a></div>
     </nav>
     <div class="nav__actions">
+      <a class="nav__link" href="/docs/">Docs</a>
       <a class="nav__link" href={REPO}>GitHub</a>
       <a class="btn btn--primary" href="#download">Download Weft</a>
     </div>
@@ -213,7 +214,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
       <div class="group">
         <div class="section-head">
           <h2 id="tools-h">Reading waveforms</h2>
-          <p><a class="link" href={`${REPO}#readme`}>Read the README</a></p>
+          <p><a class="link" href="/docs/">Read the docs</a></p>
         </div>
         <div class="grid bento" style={picH(crop(RADIX), win(POLL, false))}>
           <article class="card card--row card--open span-6">
@@ -303,7 +304,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           <div class="wide__side">
             <p class="t-lead">Select the signals of a bus and add a decoder. Weft shows the decoded bytes, words or frames as new rows under those signals.</p>
             <p>A valid/ready decoder marks each transfer and stall. For other protocols, write a decoder program in any language. It reads signal changes on stdin and prints the decoded values.</p>
-            <a class="link" href={`${REPO}#decoders`}>Read the decoder reference</a>
+            <a class="link" href="/docs/decoders/">Read the decoder reference</a>
           </div>
         </div>
         <div class="frame wide__pic decode-frame" role="img" aria-label="Weft with the console decoder reading the UART's tx line as the bytes w, e, f and t, and the flash decoder reading the SPI bus as the command 9f on mosi and the id ef 40 18 on miso. The sidebar lists the decoders of weft.toml: console, flash, frames and pmic, which is dimmed.">
@@ -345,7 +346,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
       <div class="group">
         <div class="section-head">
           <h2 id="names-h">Show bus values by name</h2>
-          <p><a class="link" href={`${REPO}#value-names`}>Read about maps and filters</a></p>
+          <p><a class="link" href="/docs/value-maps/">Read about maps and filters</a></p>
         </div>
         <div class="grid bento" style={picH(crop(MAPPED), crop(NAMED))}>
           <article class="card card--row card--open span-6">
@@ -412,7 +413,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           <div class="wide__side">
             <p class="t-lead">Open a file, add signals, jump to a time, set markers and reload from a script, a Makefile or your editor. The weft command, which comes with the Homebrew, AUR and tarball installs, talks to the window that is already open.</p>
             <p>Each command sets an exit code, so a script notices when a signal doesn't exist. Other programs can send the same commands as JSON over a local socket.</p>
-            <a class="link" href={`${REPO}#controlling-weft-from-other-tools`}>Read the command reference</a>
+            <a class="link" href="/docs/command-line/">Read the command reference</a>
           </div>
         </div>
         <Terminal
@@ -470,7 +471,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
     <div class="closing__cta close--word">
       <div class="section-head--split">
         <div><h2 id="close-h">Build Weft from source</h2><p class="t-lead">Weft is written in Rust and builds with Cargo on all three platforms.</p></div>
-        <a class="btn btn--secondary" href={`${REPO}#building-from-source`}>Read the build steps</a>
+        <a class="btn btn--secondary" href="/docs/building/">Read the build steps</a>
       </div>
       <p class="close__word" aria-hidden="true">Weft</p>
     </div>

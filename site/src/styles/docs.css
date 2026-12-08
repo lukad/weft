@@ -1,0 +1,117 @@
+/* Starlight in the homepage's look (palette.css): Geist, light stone and blueprint blue, graphite in the
+   dark. Starlight keeps the dark values on :root and the light ones on [data-theme='light'], and its
+   theme menu sets that attribute, following the browser on Auto. Its scale runs from --sl-color-white,
+   the text, to --sl-color-black, the page, in both themes. */
+:root {
+  --sl-font: "Geist";
+  --sl-font-mono: "Geist Mono";
+
+  --sl-color-white: #ececee;
+  --sl-color-gray-1: #dcdce0;
+  --sl-color-gray-2: #c4c4cb;
+  --sl-color-gray-3: #9a9aa3;
+  --sl-color-gray-4: #64646c;
+  --sl-color-gray-5: #34343a;
+  --sl-color-gray-6: #1b1b1e;
+  --sl-color-black: #121214;
+
+  --sl-color-accent-low: #1c2b55;
+  --sl-color-accent: #3f6ee8;
+  --sl-color-accent-high: #8aa8ff;
+  /* The blue of note asides, at the hue of the blueprint blue rather than Starlight's violet one. */
+  --sl-hue-blue: 223;
+
+  --sl-color-bg-nav: var(--sl-color-black);
+  --sl-color-bg-sidebar: var(--sl-color-black);
+}
+
+:root[data-theme='light'] {
+  --sl-color-white: #1c1c1a;
+  --sl-color-gray-1: #2a2a27;
+  --sl-color-gray-2: #353532;
+  --sl-color-gray-3: #575752;
+  --sl-color-gray-4: #85847f;
+  --sl-color-gray-5: #b9b8b3;
+  --sl-color-gray-6: #d4d3cf;
+  --sl-color-gray-7: #d9d8d5;
+  --sl-color-black: #dfdedb;
+
+  --sl-color-accent-low: #c3cdeb;
+  --sl-color-accent: #2456d6;
+  --sl-color-accent-high: #1b3f9e;
+
+  --sl-color-bg-nav: var(--sl-color-black);
+  --sl-color-bg-sidebar: var(--sl-color-black);
+}
+
+/* Headings in the homepage's display style: medium weight, set tight. */
+h1,
+.sl-markdown-content :is(h2, h3, h4) {
+  font-weight: 500;
+  letter-spacing: -0.025em;
+}
+h1 {
+  letter-spacing: -0.035em;
+}
+
+/* Geist Mono stops at weight 500, as on the homepage. */
+code {
+  font-weight: 400;
+}
+
+/* Names from Weft's interface, from src/lib/markdown-ui.ts. A button, a menu item or a dialog is set in
+   the text colour at a heavier weight, as most manuals do. A menu path joins its items with chevrons. */
+.sl-markdown-content .ui {
+  font-weight: 600;
+  color: var(--sl-color-white);
+  white-space: nowrap;
+}
+.menu__sep {
+  display: inline-block;
+  width: 0.34em;
+  height: 0.34em;
+  margin: 0 0.42em 0.12em 0.3em;
+  border-top: 1.5px solid var(--sl-color-gray-3);
+  border-right: 1.5px solid var(--sl-color-gray-3);
+  transform: rotate(45deg);
+}
+
+/* Keys: a cap for each, with a muted "+" between the caps of keys pressed together. */
+.sl-markdown-content kbd.keys {
+  font: inherit;
+  white-space: nowrap;
+}
+.sl-markdown-content kbd.keys > kbd {
+  display: inline-block;
+  min-width: 1.75em;
+  margin: 0;
+  padding: 0 0.4em;
+  font-family: var(--__sl-font);
+  font-size: 0.8125em;
+  font-weight: 500;
+  line-height: 1.55;
+  text-align: center;
+  color: var(--sl-color-white);
+  background: var(--sl-color-gray-6);
+  border: 1px solid var(--sl-color-gray-5);
+  border-bottom-width: 2px;
+  border-radius: 0.3rem;
+  vertical-align: 0.1em;
+}
+.keys__plus {
+  margin: 0 0.2em;
+  font-size: 0.8125em;
+  color: var(--sl-color-gray-3);
+}
+
+/* Two code blocks side by side, like a program's input and its answer (the :::pair directive). They
+   stack when the column is too narrow for both, whatever the window's width. */
+.sl-markdown-content .code-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(19rem, 100%), 1fr));
+  gap: 1rem;
+}
+.sl-markdown-content .code-pair > * {
+  margin-top: 0;
+  min-width: 0;
+}

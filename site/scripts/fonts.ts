@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { brotliCompressSync, constants } from 'node:zlib';
 
 /** Printable ASCII and the few other characters the copy uses. */
-const CHARS = String.fromCharCode(...Array.from({ length: 95 }, (_, i) => 32 + i)) + ' ©·…›';
+const CHARS = String.fromCharCode(...Array.from({ length: 95 }, (_, i) => 32 + i)) + ' ©·…›‘’“”µ';
 /** Left to the system font on purpose. Google Fonts never served these from Geist either. */
 const FALLBACK = '→⌄✓';
 

@@ -3,6 +3,7 @@
 // whatever the page puts in its head slot), the base styles and palette and the page's one script, all
 // bundled by Astro.
 import { themeCss } from '../lib/wave';
+import { UMAMI } from '../data/umami';
 import geist from '../fonts/geist.woff2?url';
 import geistMono from '../fonts/geist-mono.woff2?url';
 import '../styles/fonts.css';
@@ -51,7 +52,7 @@ const shareUrl = share && new URL(share.src, Astro.site ?? Astro.url).href;
 <link rel="preload" href={geistMono} as="font" type="font/woff2" crossorigin>
 <Fragment set:html={`<style>${themeCss()}</style>`} />
 <script is:inline>document.documentElement.classList.add('m-enter')</script>
-<script is:inline defer src="https://umami.fnord.tech/script.js" data-website-id="7d16a004-a3eb-4636-82a1-01fd4086b777"></script>
+<script is:inline defer src={UMAMI.src} data-website-id={UMAMI.id}></script>
 <slot name="head" />
 </head>
 <body>

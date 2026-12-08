@@ -1,0 +1,62 @@
+---
+title: Socket protocol
+description: The local socket every Weft window listens on, and its JSON commands.
+---
+
+Every Weft window listens on a local socket that only your user can open. The
+[`weft` command](/docs/command-line/) talks to Weft through it, and so can a program in any language.
+
+## Where the sockets are
+
+Each window registers in a folder, with one `.sock` entry per window. On macOS and Linux the entry is
+the socket itself. On Windows it's a file that holds the name of the window's named pipe.
+
+| System | Folder |
+| --- | --- |
+| macOS | `~/Library/Caches/weft/instances` |
+| Linux | `$XDG_RUNTIME_DIR/weft/instances`, or `~/.cache/weft/instances` |
+| Windows | `%LOCALAPPDATA%\weft\instances` |
+
+## Requests and replies
+
+Each request and each reply is a single line of JSON:
+
+```json title="Request"
+{"id":1,"cmd":"add","paths":["top.cpu.pc"]}
+```
+
+```json title="Reply"
+{"id":1,"ok":true,"count":1}
+```
+
+Times are tick counts or strings like `"1.5us"`.
+
+## Commands
+
+| Command | Fields |
+| --- | --- |
+| `open` | `path`, `background` |
+| `add` | `paths`, `recursive`, `all`, `map`, `filter` |
+| `remove` | `paths` |
+| `goto` | `time` |
+| `zoom` | `start`, `end` |
+| `zoom_fit` | |
+| `marker` | `time`, `name` |
+| `reload` | |
+| `view` | `path` |
+| `map` | `path`, `rows` |
+| `filter` | `filter`, `rows` |
+| `decode` | `decoder` |
+| `hello` | describes the window |
+
+A filter is an object `{program, args, radix, name, signals}`. Only `program` is required, and it has
+to be an absolute path.
+
+## Reading commands
+
+| Command | Fields | Answered in |
+| --- | --- | --- |
+| `signals` | `patterns`, `recursive` | `signals`, as `[{path, width}]` |
+| `cursor` | | `time`, as `{ticks, text}` |
+| `get` | `paths`, `time`, `radix` | `time`, and `values` as `[{path, value}]` |
+| `rows` | | `rows` |
