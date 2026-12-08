@@ -1485,7 +1485,10 @@ impl Render for Workspace {
                     });
                 }
             }))
-            .on_action(cx.listener(|this, _: &RemoveSelected, _, cx| this.with_doc(cx, |d| d.remove_selected())))
+            .on_action(cx.listener(|this, _: &RemoveSelected, _, cx| this.with_doc(cx, |d| d.remove_selected(false))))
+            .on_action(
+                cx.listener(|this, _: &RemoveSelectedBackward, _, cx| this.with_doc(cx, |d| d.remove_selected(true))),
+            )
             .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| this.with_doc(cx, |d| d.select_all())))
             .on_action(
                 cx.listener(|this, _: &SelectPrevRow, _, cx| this.with_doc(cx, |d| d.step_selection(false, false))),

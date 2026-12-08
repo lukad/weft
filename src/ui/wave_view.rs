@@ -1638,7 +1638,7 @@ fn row_menu(
         .item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
             doc_entity.update(cx, |d, cx| {
                 if count > 1 {
-                    d.remove_selected();
+                    d.remove_selected(false);
                 } else {
                     d.remove_row(id);
                 }

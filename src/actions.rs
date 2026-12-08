@@ -42,6 +42,7 @@ actions!(
         SetBaseline,
         ClearBaseline,
         RemoveSelected,
+        RemoveSelectedBackward,
         SelectAllRows,
         FocusSearch,
         FocusWaves,
@@ -145,7 +146,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("]", NextMarker, waves),
         KeyBinding::new("b", SetBaseline, waves),
         KeyBinding::new("escape", ClearBaseline, waves),
-        KeyBinding::new("backspace", RemoveSelected, waves),
+        // Both remove the selected rows. Backspace then selects the row above
+        // them, Delete the row below.
+        KeyBinding::new("backspace", RemoveSelectedBackward, waves),
         KeyBinding::new("delete", RemoveSelected, waves),
         KeyBinding::new(primary!("a"), SelectAllRows, waves),
         KeyBinding::new("up", SelectPrevRow, waves),

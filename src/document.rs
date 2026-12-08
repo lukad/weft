@@ -1288,18 +1288,23 @@ impl Document {
     // Editing --------------------------------------------------------------
 
     /// Removes the selected rows, and everything inside selected groups.
-    pub fn remove_selected(&mut self) {
+    /// The selection moves to the shown row above them with `above`, as
+    /// Backspace does, or else to the one below, as Delete does. Without a
+    /// row on that side it takes the one on the other.
+    pub fn remove_selected(&mut self, above: bool) {
         self.undoable(|d| {
             let units = outline::units(&d.rows, |i| d.rows[i].selected);
             let Some(first) = units.first().map(|u| u.start) else {
                 return;
             };
             d.remove_units(&units);
-            // Keep a selection where the removed rows were, so Backspace can repeat.
-            if let Some(ix) = d.layout.lines().iter().map(|l| l.row).find(|&r| r >= first) {
+            // Keep a selection next to the removed rows, so the key can repeat.
+            let lines = d.layout.lines();
+            let before = lines.iter().map(|l| l.row).rfind(|&r| r < first);
+            let after = lines.iter().map(|l| l.row).find(|&r| r >= first);
+            let next = if above { before.or(after) } else { after.or(before) };
+            if let Some(ix) = next {
                 d.select_row(ix, SelectMode::Replace);
-            } else if let Some(l) = d.layout.lines().last() {
-                d.select_row(l.row, SelectMode::Replace);
             }
         });
     }
@@ -4600,7 +4605,7 @@ top.bus[1]
             d.add_vars(&vars[..3], None, cx);
             // Selecting is not an edit, the removal after it is.
             d.select_row(0, SelectMode::Replace);
-            d.remove_selected();
+            d.remove_selected(false);
             assert_eq!(d.rows.len(), 2);
             let id = d.rows[0].id;
             d.edit_rows(id, |r| r.color = 5);
@@ -4682,6 +4687,36 @@ top.bus[1]
             assert_eq!(d.rows.len(), 1);
             assert!(d.undo(cx));
             assert_eq!(d.rows.len(), 3);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn backspace_selects_the_row_above_and_delete_the_row_below(cx: &mut TestAppContext) {
+        let (doc, vars) = open(cx);
+        doc.update(cx, |d, cx| {
+            d.add_vars(&vars[..4], None, cx);
+            let rows = |d: &Document| d.rows.iter().map(|r| r.id).collect::<Vec<_>>();
+            let selected = |d: &Document| d.rows.iter().filter(|r| r.selected).map(|r| r.id).collect::<Vec<_>>();
+            let ids = rows(d);
+
+            d.select_row(1, SelectMode::Replace);
+            d.remove_selected(true);
+            assert_eq!(rows(d), [ids[0], ids[2], ids[3]]);
+            assert_eq!(selected(d), [ids[0]]);
+
+            d.select_row(1, SelectMode::Replace);
+            d.remove_selected(false);
+            assert_eq!(rows(d), [ids[0], ids[3]]);
+            assert_eq!(selected(d), [ids[3]]);
+
+            // At either end the selection takes the only side there is.
+            d.select_row(1, SelectMode::Replace);
+            d.remove_selected(false);
+            assert_eq!(selected(d), [ids[0]]);
+            assert!(d.undo(cx));
+            d.select_row(0, SelectMode::Replace);
+            d.remove_selected(true);
+            assert_eq!(selected(d), [ids[3]]);
         });
     }
 
@@ -4795,7 +4830,7 @@ top.bus[1]
             d.add_vars(&vars[..4], None, cx);
             select(d, &[1, 2]);
             d.group_selected();
-            d.remove_selected();
+            d.remove_selected(false);
             assert_eq!(d.rows.len(), 2);
             assert!(d.rows.iter().all(|r| !r.is_group()));
             // The selection stays where the group was.
@@ -5136,7 +5171,7 @@ top.bus[1]
         );
         // With its row gone there is nothing to repeat.
         doc.update(cx, |d, cx| {
-            d.remove_selected();
+            d.remove_selected(false);
             assert!(d.find_value_again(true, cx).is_none());
         });
     }
