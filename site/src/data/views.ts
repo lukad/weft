@@ -338,6 +338,11 @@ export const MAPPED: Row[] = colour([
   { path: `${D}.axi.wstrb`, radix: 'bin' },
   { path: `${D}.uart0.state`, radix: 'enum' },
   { path: `${D}.uart0.shift`, radix: 'ascii' },
+  { path: `${D}.uart0.tx_busy` },
+  { path: `${D}.axi.rvalid` },
+  { path: `${D}.axi.wvalid` },
+  { path: `${D}.cpu.instr`, radix: 'hex' },
+  { path: `${T}.rst_n` },
 ]);
 
 /** The instruction bus as the disassembler filter names it, under the same bus as a number. */
@@ -359,4 +364,9 @@ export const NAMED: Row[] = colour([
   { path: `${T}.rst_n` },
   { path: `${D}.axi.arvalid` },
   { path: `${D}.axi.awvalid` },
+  { path: `${D}.axi.bvalid` },
+  { path: `${D}.uart0.shift`, radix: 'ascii' },
+  { path: `${D}.axi.wstrb`, radix: 'bin' },
+  { path: `${D}.uart0.tx_busy` },
+  { path: `${D}.axi.rvalid` },
 ]);

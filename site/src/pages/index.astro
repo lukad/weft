@@ -52,13 +52,15 @@ const OV = `${+(M_OVERFLOW.t / 1000).toFixed(3)}us`;
 const crop = (rows: Row[]) => RULER_H + rowsHeight(rows, 28);
 const win = (rows: Row[], status = true) => 34 + RULER_H + rowsHeight(rows, 24) + (status ? 26 : 0);
 const picH = (...h: number[]) => `--pic-h: ${Math.max(...h)}px`;
+// the two rows of cards in #tools and #names, each as tall as its taller picture at most (home.css)
+const rowsH = (a: number[], b: number[]) => `--pic-a: ${Math.max(...a)}px; --pic-b: ${Math.max(...b)}px`;
 // a phone gets a copy of each picture of its own (.p-phone, home.css), zoomed in so that what the card
 // is about falls in the lanes a 360px screen leaves beside the names, the narrowest the page plans for.
 // PHONE_BOX is the picture's box there, and the chips and labels stay inside its lanes. The lanes are
 // PHONE wide, so a wider phone shows more of the run, never a cut chip. t0 and the nanoseconds a pixel
 // give the time.
 const PHONE = 460;
-const PHONE_BOX = 278;
+const PHONE_BOX = 312;
 const phone = (t0: number, ns: number) => ({ t0, t1: t0 + ns * PHONE, width: PHONE });
 // a phone panel shows only a view's top rows, so its copy draws those and one past the panel's foot,
 // with the whole view's count in the header
@@ -66,7 +68,7 @@ const top = (rows: Row[], n: number) => ({ rows: rows.slice(0, n), count: rows.f
 // the whole run fills the lanes as Weft's zoom to fit does, which no one scale can do on every phone, so the
 // picture comes in bands of screen widths (.p-band, the <style> under the speed section), each fit to its
 // widest screen. Each band ends where the overflow marker would leave the lanes of its narrowest one.
-const PAGE_SIDE = 360 - PHONE_BOX; // the page's gutters and the frame's insets, beside a phone picture
+const PAGE_SIDE = 360 - PHONE_BOX; // the page's gutters beside a phone picture, which fills its panel
 const WHOLE_TOP = top(WHOLE, 11);
 const wholeLane = (vw: number) => vw - PAGE_SIDE - cropNames(WHOLE_TOP.rows, { count: WHOLE_TOP.count, tags: false }).width;
 const wholeBands: { from: number; to: number }[] = [];
@@ -207,7 +209,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
   </section>
 
   <section class="section g2" id="tools" aria-labelledby="tools-h">
-    <div class="wrap">
+    <div class="wrap" style={rowsH([crop(RADIX), win(POLL, false)], [crop(ANALOG), crop(MARK)])}>
       <div class="group">
         <div class="section-head">
           <h2 id="tools-h">Reading waveforms</h2>
@@ -219,8 +221,8 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
             <p>Hex, binary, octal, signed or unsigned decimal, ASCII, fixed or floating point, simulation time or a count of set bits. Enums from FST and GHW files appear by name. Invert, reverse or Gray-decode the bits first.</p>
             <div class="panel" style="--p-h-sm: 264px" role="img" aria-label="The UART's shift register as hex, binary and ASCII, its state as enum names, the ADC as an analog trace, and Weft's Format menu with ASCII checked">
               <div class="stage">
-                <div class="at-corner to-edge p-radix p-desk"><WaveCrop rows={RADIX} t0={420} t1={2400} width={900} rowH={28} /></div>
-                <div class="at-corner to-edge p-radix p-phone"><WaveCrop {...top(RADIX, 8)} {...phone(480, 4.7)} rowH={28} box={PHONE_BOX} /></div>
+                <div class="pane p-radix p-desk"><WaveCrop rows={RADIX} t0={420} t1={2400} width={900} rowH={28} /></div>
+                <div class="pane p-radix p-phone"><WaveCrop {...top(RADIX, 8)} {...phone(480, 4.7)} rowH={28} box={PHONE_BOX} /></div>
                 <div class="at-over p-menu"><FormatMenu checked="ASCII" /></div>
               </div>
             </div>
@@ -228,9 +230,9 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           <article class="card card--row card--open span-6">
             <h3>Fuzzy signal search</h3>
             <p>Type a few letters from anywhere in a signal's path. Typing uatx finds uart0.tx.</p>
-            <div class="panel" role="img" aria-label="Weft's signal search with uatx typed and uart0.tx first in the results">
+            <div class="panel" style="--p-h-sm: 264px" role="img" aria-label="Weft's signal search with uatx typed and uart0.tx first in the results">
               <div class="stage">
-                <div class="at-corner to-edge p-search"><WeftWindow rows={POLL} t0={380} t1={1300} waveWidth={560} search="uatx" sideW={280} values={false} status={false} /></div>
+                <div class="pane p-search"><WeftWindow rows={POLL} t0={380} t1={1300} waveWidth={560} search="uatx" sideW={280} values={false} status={false} /></div>
               </div>
             </div>
           </article>
@@ -242,8 +244,8 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           <p>Draw a bus or a real as a stepped or interpolated trace, for ADC samples, filter outputs or supply voltages.</p>
           <div class="panel" style="--p-h-sm: 264px" role="img" aria-label="A 12-bit ADC sampling a 625 kHz tone, drawn stepped and interpolated, and the supply voltage as a real">
             <div class="stage">
-              <div class="at-corner to-edge p-crop p-desk"><WaveCrop rows={ANALOG} t0={0} t1={3400} width={800} rowH={28} cursor={1500} /></div>
-              <div class="at-corner to-edge p-crop p-phone"><WaveCrop {...top(ANALOG.map((r) => (r.units ? { ...r, units: Math.min(r.units, 3) } : r)), 4)} {...phone(0, 12)} rowH={28} box={PHONE_BOX} tags={false} cursor={1500} /></div>
+              <div class="pane p-crop p-desk"><WaveCrop rows={ANALOG} t0={0} t1={3400} width={800} rowH={28} cursor={1500} /></div>
+              <div class="pane p-crop p-phone"><WaveCrop {...top(ANALOG.map((r) => (r.units ? { ...r, units: Math.min(r.units, 3) } : r)), 4)} {...phone(0, 12)} rowH={28} box={PHONE_BOX} tags={false} cursor={1500} /></div>
             </div>
           </div>
         </article>
@@ -252,9 +254,9 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           <p>Name points in time and jump between them. Set a baseline to read the time from it to the cursor.</p>
           <div class="panel" style="--p-h-sm: 272px" role="img" aria-label="A marker named write on the first AXI write, and a baseline 640 ns before the cursor as the UART sends the bits of its first byte">
             <div class="stage">
-              <div class="at-corner to-edge p-crop p-narrow p-desk"><WaveCrop rows={MARK} t0={400} t1={1300} width={440} rowH={28} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
-              <div class="at-corner to-edge p-crop p-phone"><WaveCrop {...top(MARK, 9)} {...phone(455, 6.2)} rowH={28} box={PHONE_BOX} tags={false} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
-              <div class="at-corner to-edge p-crop p-wide"><WaveCrop rows={MARK} t0={400} t1={1300} width={720} rowH={28} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
+              <div class="pane p-crop p-narrow p-desk"><WaveCrop rows={MARK} t0={400} t1={1300} width={440} rowH={28} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
+              <div class="pane p-crop p-phone"><WaveCrop {...top(MARK, 9)} {...phone(455, 6.2)} rowH={28} box={PHONE_BOX} tags={false} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
+              <div class="pane p-crop p-wide"><WaveCrop rows={MARK} t0={400} t1={1300} width={720} rowH={28} cursor={1230} baseline={590} markers={[M_WRITE]} /></div>
             </div>
           </div>
         </article>
@@ -263,7 +265,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
   </section>
 
   <section class="section" id="speed" aria-labelledby="speed-h">
-    <div class="wrap">
+    <div class="wrap" style={picH(crop(WHOLE))}>
       <div class="wide fill">
         <div class="wide__head">
           <div class="wide__main">
@@ -279,11 +281,11 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
             <p class="t-small muted speed-note">That is all {SPEED.changes} value changes in the file, parsed by Weft {SPEED.version} on {SPEED.machine}. Build the same file with <a href={SPEED.generator}>the stress generator</a> and time your own machine.</p>
           </div>
         </div>
-        <div class="frame wide__pic speed-frame" style={picH(crop(WHOLE))} role="img" aria-label="The whole six microsecond run zoomed out: the clock as a solid band, the UART sending its bytes, the ADC tone and the SPI read, with markers on the first write and the TX FIFO overflow">
+        <div class="frame wide__pic speed-frame" role="img" aria-label="The whole six microsecond run zoomed out: the clock as a solid band, the UART sending its bytes, the ADC tone and the SPI read, with markers on the first write and the TX FIFO overflow">
           <div class="stage">
-            <div class="at-corner to-edge p-desk"><WaveCrop rows={WHOLE} t0={0} t1={6000} width={1240} rowH={28} markers={[M_WRITE, M_OVERFLOW]} /></div>
+            <div class="pane p-desk"><WaveCrop rows={WHOLE} t0={0} t1={6000} width={1240} rowH={28} markers={[M_WRITE, M_OVERFLOW]} /></div>
             {wholeBands.map((b, i) => (
-              <div class:list={['at-corner to-edge p-phone p-band', `p-band-${i}`]}><WaveCrop {...WHOLE_TOP} t0={0} t1={END_TIME} width={wholeLane(b.to - 1)} rowH={28} box={Math.max(b.from, 360) - PAGE_SIDE} tags={false} markers={[M_WRITE, M_OVERFLOW]} /></div>
+              <div class:list={['pane p-phone p-band', `p-band-${i}`]}><WaveCrop {...WHOLE_TOP} t0={0} t1={END_TIME} width={wholeLane(b.to - 1)} rowH={28} box={Math.max(b.from, 360) - PAGE_SIDE} tags={false} markers={[M_WRITE, M_OVERFLOW]} /></div>
             ))}
           </div>
         </div>
@@ -294,7 +296,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
   <style is:inline set:html={bandCss}></style>
 
   <section class="section ground-surface" id="decode" aria-labelledby="decode-h">
-    <div class="wrap">
+    <div class="wrap" style={picH(win(DECODE))}>
       <div class="wide fill">
         <div class="wide__head">
           <div class="wide__main"><h2 id="decode-h">UART, SPI and I2C decoders</h2></div>
@@ -304,9 +306,9 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
             <a class="link" href={`${REPO}#decoders`}>Read the decoder reference</a>
           </div>
         </div>
-        <div class="frame wide__pic decode-frame" style={picH(win(DECODE))} role="img" aria-label="Weft with the console decoder reading the UART's tx line as the bytes w, e, f and t, and the flash decoder reading the SPI bus as the command 9f on mosi and the id ef 40 18 on miso. The sidebar lists the decoders of weft.toml: console, flash, frames and pmic, which is dimmed.">
+        <div class="frame wide__pic decode-frame" role="img" aria-label="Weft with the console decoder reading the UART's tx line as the bytes w, e, f and t, and the flash decoder reading the SPI bus as the command 9f on mosi and the id ef 40 18 on miso. The sidebar lists the decoders of weft.toml: console, flash, frames and pmic, which is dimmed.">
           <div class="stage">
-            <div class="at-corner to-edge p-win p-desk"><WeftWindow
+            <div class="pane p-win p-desk"><WeftWindow
               rows={DECODE}
               t0={700}
               t1={3500}
@@ -322,7 +324,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
                 { name: 'pmic', kind: 'i2c', misfit: true },
               ]}
             /></div>
-            <div class="at-corner to-edge p-win p-phone"><WeftWindow
+            <div class="pane p-win p-phone"><WeftWindow
               {...top(DECODE, 12)}
               t0={740}
               t1={740 + 9 * PHONE}
@@ -339,7 +341,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
   </section>
 
   <section class="section g2" id="names" aria-labelledby="names-h">
-    <div class="wrap">
+    <div class="wrap" style={rowsH([crop(MAPPED), crop(NAMED)], [tomlH])}>
       <div class="group">
         <div class="section-head">
           <h2 id="names-h">Show bus values by name</h2>
@@ -351,9 +353,9 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
             <p>A map file names values and can color them. Two comment lines set its buses and radix.</p>
             <div class="panel" style="--p-h-sm: 236px" role="img" aria-label="The AXI read and write addresses with the UART's registers named UART_STATUS in blue and UART_TXDATA in green, beside the map file regs.map that names them">
               <div class="stage">
-                <div class="at-corner to-edge p-crop p-narrow p-desk"><WaveCrop rows={MAPPED} t0={200} t1={1000} width={480} rowH={28} /></div>
-                <div class="at-corner to-edge p-crop p-phone"><WaveCrop {...top(MAPPED, 7)} {...phone(760, 3.2)} rowH={28} box={PHONE_BOX} tags={false} /></div>
-                <div class="at-corner to-edge p-crop p-wide"><WaveCrop rows={MAPPED} t0={200} t1={1500} width={780} rowH={28} /></div>
+                <div class="pane p-crop p-narrow p-desk"><WaveCrop rows={MAPPED} t0={200} t1={1000} width={480} rowH={28} /></div>
+                <div class="pane p-crop p-phone"><WaveCrop {...top(MAPPED, 7)} {...phone(760, 3.2)} rowH={28} box={PHONE_BOX} tags={false} /></div>
+                <div class="pane p-crop p-wide"><WaveCrop rows={MAPPED} t0={200} t1={1500} width={780} rowH={28} /></div>
                 <div class="at-over p-file"><CodeFile name="regs.map" lines={REGS_MAP} /></div>
               </div>
             </div>
@@ -363,8 +365,8 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
             <p>A program reads each value on stdin and prints its name, such as the disassembled instruction.</p>
             <div class="panel" style="--p-h-sm: 236px" role="img" aria-label="The instruction bus named by a disassembler filter, lbu a2, 0(a1) and the rest, above the same bus in hex, beside the filter's stdin and stdout">
               <div class="stage">
-                <div class="at-corner to-edge p-crop p-desk"><WaveCrop rows={NAMED} t0={110} t1={510} width={900} rowH={28} /></div>
-                <div class="at-corner to-edge p-crop p-phone"><WaveCrop {...top(NAMED, 7)} {...phone(120, 0.8)} rowH={28} box={PHONE_BOX} tags={false} /></div>
+                <div class="pane p-crop p-desk"><WaveCrop rows={NAMED} t0={110} t1={510} width={900} rowH={28} /></div>
+                <div class="pane p-crop p-phone"><WaveCrop {...top(NAMED, 7)} {...phone(120, 0.8)} rowH={28} box={PHONE_BOX} tags={false} /></div>
                 <div class="at-over p-file"><FilterIo path="TOP.tb_soc.dut.cpu.instr" name="rv-disasm" /></div>
               </div>
             </div>
@@ -377,15 +379,16 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
           <p>Put a weft.toml at the top of your repository, and every waveform in it opens with the same maps, filters and decoders.</p>
           <div class="panel" style="--p-h-sm: 300px" role="img" aria-label="A weft.toml with the register map, the disassembler filter for the instruction bus, the console UART decoder and a decoder program named frames">
             <div class="stage">
-              <div class="at-corner to-edge p-toml"><CodeFile name="weft.toml" lines={toml} /></div>
+              <div class="pane p-toml"><CodeFile name="weft.toml" lines={toml} /></div>
             </div>
           </div>
         </article>
         <article class="card card--row card--open span-6">
           <h3>Folder trust</h3>
           <p>Programs from a view or weft.toml run only once you trust their folder. Maps and built-in decoders always work.</p>
-          <div class="panel" role="img" aria-label="Weft's Restricted Mode dialog for the folder ~/work/soc, listing the filter rv-disasm and the decoder frames as not run, with Stay Restricted as the default button">
+          <div class="panel" role="img" aria-label="Weft's Restricted Mode dialog over its window for the folder ~/work/soc, listing the filter rv-disasm and the decoder frames as not run, with Stay Restricted as the default button">
             <div class="stage">
+              <div class="pane p-behind"><WeftWindow rows={BENCH} t0={200} t1={1500} waveWidth={780} sidebar={false} status={false} /></div>
               <div class="p-dialog"><TrustDialog
                 folder="~/work/soc"
                 parent="~/work"
@@ -402,8 +405,8 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
   </section>
 
   <section class="section ground-surface" id="script" aria-labelledby="script-h">
-    <div class="wrap">
-      <div class="wide fill" style={`--term-n: ${session.length + 1}`}>
+    <div class="wrap" style={`--term-n: ${session.length + 1}`}>
+      <div class="wide fill">
         <div class="wide__head">
           <div class="wide__main"><h2 id="script-h">Control Weft from the command line</h2></div>
           <div class="wide__side">
@@ -423,7 +426,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
   </section>
 
   <section class="section" id="views" aria-labelledby="views-h">
-    <div class="wrap">
+    <div class="wrap" style={picH(win(SAVED, false))}>
       <div class="wide fill">
         <div class="wide__head">
           <div class="wide__main"><h2 id="views-h">Saved views</h2></div>
@@ -435,10 +438,10 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
             </ul>
           </div>
         </div>
-        <div class="frame wide__pic views-frame" style={picH(win(SAVED, false))} role="img" aria-label="Weft just after it reloaded tb_soc.fst, with its notice in the corner: the AXI and UART groups, their formats, the overflow marker and the cursor are as they were before the run">
+        <div class="frame wide__pic views-frame" role="img" aria-label="Weft just after it reloaded tb_soc.fst, with its notice in the corner: the AXI and UART groups, their formats, the overflow marker and the cursor are as they were before the run">
           <div class="stage">
-            <div class="at-corner to-edge p-win p-desk"><WeftWindow rows={SAVED} t0={4300} t1={5500} waveWidth={1000} cursor={4730} markers={[M_OVERFLOW]} sidebar={false} status={false} toast="Reloaded tb_soc.fst" /></div>
-            <div class="at-corner to-edge p-win p-phone"><WeftWindow {...top(SAVED, 11)} t0={4504} t1={4504 + 2.1 * PHONE} waveWidth={PHONE} box={PHONE_BOX} cursor={4730} markers={[M_OVERFLOW]} sidebar={false} status={false} toast="Reloaded tb_soc.fst" /></div>
+            <div class="pane p-win p-desk"><WeftWindow rows={SAVED} t0={4300} t1={5500} waveWidth={1000} cursor={4730} markers={[M_OVERFLOW]} sidebar={false} status={false} toast="Reloaded tb_soc.fst" /></div>
+            <div class="pane p-win p-phone"><WeftWindow {...top(SAVED, 11)} t0={4504} t1={4504 + 2.1 * PHONE} waveWidth={PHONE} box={PHONE_BOX} cursor={4730} markers={[M_OVERFLOW]} sidebar={false} status={false} toast="Reloaded tb_soc.fst" /></div>
           </div>
         </div>
       </div>

@@ -2,30 +2,42 @@
 .nav__logo { gap: 10px; }
 .logo-icon { width: 28px; height: 28px; border-radius: 7px; flex: none; }
 
-/* every picture of Weft stands on a quiet step of the page's own ground with a hairline edge, flat:
-   no lit colour, no mesh and no vignette, so the window's own colours carry it */
-.speed-frame, .views-frame, :is(#tools, #names) .panel.panel {
-  background: color-mix(in oklab, var(--ink) 6%, var(--bg));
+/* every picture of Weft is a whole pane on the page's own ground, as the hero's window is: the box it
+   stands in draws nothing, the pane fills that box, and the pane's own rounded edge, hairline and
+   shadow end it on all four sides. What runs past an edge is cut by the pane, as a window cuts its
+   lanes, never by a panel around it. */
+:is(#tools, #names) .panel.panel, .wide__pic.frame {
+  --ay: 0px; background: none; border: 0; border-radius: 12px; overflow: visible;
 }
-:is(#tools, #names) .panel::before { display: none; }
+:is(#tools, #names) .panel::before, :is(#tools, #names) .panel::after { display: none; }
+.stage > .pane {
+  inset: 0; overflow: hidden; border-radius: 12px; background: var(--wv-bg);
+  box-shadow: 0 0 0 1px var(--wv-border), 0 24px 60px -28px rgb(0 0 0 / .45);
+}
+@media (prefers-color-scheme: dark) {
+  .stage > .pane { box-shadow: 0 0 0 1px rgb(255 255 255 / .09), 0 30px 70px -30px rgb(0 0 0 / .8); }
+}
+.stage > .pane > .ui { width: 100%; height: 100%; max-width: none; border-radius: 0; box-shadow: none; }
 
 /* speed, the command line and saved views are built like the hero: a head row (the h2 on columns 1
    to 6, the words from column 7, both from the same top), then the picture across the whole wrap
-   down to the section's foot. The picture is never taller than 3:4 of its width, so a tall screen
-   (1440p, 4K) leaves room under it rather than stand a window on its end. */
+   down to the section's foot. On a desktop the picture is never taller than 3:4 of its width or its
+   own rows (--pic-cap), so a tall screen ends the section under it rather than stand a window on its
+   end, and never flatter than 36% of its width (the terminal 33%, --pic-floor), so a short laptop
+   screen lets the section grow past the fold rather than squash the window into a strip. */
 .wide { display: flex; flex-direction: column; gap: var(--s-7); container-type: inline-size; }
 main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 .wide__head { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: var(--gutter); row-gap: var(--s-5); align-items: start; }
 .wide__head > * { grid-column: 1 / -1; display: grid; gap: var(--s-4); min-width: 0; }
 .wide__head h2 { margin: 0; }
 .wide__side > .link { justify-self: start; }
-.wide__pic { flex: 1 1 0; min-height: 420px; max-height: min(75cqw, calc(var(--pic-h, 100cqw) + 2 * var(--ay, 0px))); }
+.wide__pic { flex: 1 1 0; min-height: 420px; max-height: min(75cqw, var(--pic-h, 100cqw)); }
 @media (min-width: 1024px) {
   .wide__head > .wide__main { grid-column: 1 / span 6; }
   .wide__head > .wide__side { grid-column: 7 / -1; }
-  .wide__pic { min-height: 360px; }
+  .wide__pic { min-height: max(360px, 36cqw); }
 }
-@media (min-width: 1024px) and (max-width: 1279px) { .wide { gap: var(--s-6); } .wide__pic { min-height: 240px; } }
+@media (min-width: 1024px) and (max-width: 1279px) { .wide { gap: var(--s-6); } .wide__pic { min-height: max(240px, 36cqw); } }
 @media (max-width: 1023px) { .wide { gap: var(--s-6); } }
 @media (max-width: 639px) { .wide__pic { min-height: 320px; } }
 
@@ -52,34 +64,61 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
    (88px + 10 * 24px) and the hero grows past the fold to hold them */
 @media (max-width: 639px) { .hero--window .hero__window { min-height: 328px; } }
 
-/* the tools: one panel height for the group, each piece cut by the panel's edges. A panel is never
-   taller than 9:10 of its width. */
-.bento .panel { --p-h: 288px; --ay: 28px; }
+/* the tools and the value names: the section's head, then two rows of cards with one gap between
+   them. The words and the panels of both rows are rows of the section's own grid, so the panels of
+   a row stand level and grow with the screen, each up to its cap: its pictures' own height (--pic-a,
+   --pic-b, index.astro) or half the wrap's width, so two cards side by side never stand on end.
+   Once the panels reach their caps the section ends under the second row (the foot of this file). */
+.bento .panel { --p-h: 288px; }
+:is(#tools, #names) { --rows-gap: var(--s-8); --pan-min: 240px; container-type: inline-size; }
 :is(#tools, #names) .bento { container-type: inline-size; }
-.p-wide { display: none; }
-/* two cards side by side share their rows, so both panels start on one line under the longer words */
-@media (min-width: 1024px) {
-  :is(#tools, #names) .bento { grid-template-rows: auto auto minmax(0, 1fr); }
+@media (min-width: 1024px) { :is(#tools, #names) { --rows-gap: 88px; --pan-min: 288px; } }
+@media (min-width: 640px) {
+  main > :is(#tools, #names) > .wrap { display: flex; flex-direction: column; gap: var(--rows-gap); }
+  :is(#tools, #names) > .wrap > .group { display: contents; }
+  :is(#tools, #names) > .wrap .section-head { margin-bottom: calc(var(--ly-head-gap) - var(--rows-gap)); }
+  :is(#tools, #names) .bento { row-gap: var(--rows-gap); }
+  :is(#tools, #names) > .wrap > :is(.bento, .group > .bento) { align-self: stretch; }
+}
+/* one card a row: a panel as wide as the wrap is 3:5 as tall, not a strip */
+@media (min-width: 640px) and (max-width: 719px) { :is(#tools, #names) .bento .panel { --p-h: 60cqw; max-height: none; } }
+@media (min-width: 720px) {
+  main > :is(#tools, #names) > .wrap {
+    --wrap-w: min(100cqw - 2 * var(--gut), var(--container));
+    --cap-a: min(.5 * var(--wrap-w), var(--pic-a));
+    --cap-b: min(.5 * var(--wrap-w), var(--pic-b));
+    display: grid; gap: 0; align-content: start;
+    grid-template-rows:
+      auto
+      auto auto minmax(var(--pan-min), var(--cap-a)) var(--rows-gap)
+      auto auto minmax(var(--pan-min), var(--cap-b));
+  }
+  :is(#tools, #names) > .wrap .section-head { margin-bottom: var(--ly-head-gap); }
+  :is(#tools, #names) > .wrap > .group > .bento { grid-row: 2 / span 3; }
+  :is(#tools, #names) > .wrap > .bento { grid-row: 6 / span 3; }
+  /* a size container lays out on its own and cannot share its parent's rows, so the rows of cards are
+     none here: their caps come from the wrap's width instead */
+  :is(#tools, #names) .bento { container-type: normal; grid-template-rows: subgrid; row-gap: 0; }
   :is(#tools, #names) .bento > .card { grid-row: span 3; display: grid; grid-template-rows: subgrid; row-gap: 0; }
   :is(#tools, #names) .bento > .card > p { margin-top: var(--s-2); }
+  :is(#tools, #names) .bento > .card > .panel { min-height: 0; max-height: none; }
 }
-.bento .wc, .bento .wf { box-shadow: 0 0 0 1px var(--wf-border), 0 18px 40px -24px rgb(0 0 0 / .35); }
-.p-radix { --ax: 28px; }
-.p-menu { --bx: 28px; --by: 28px; }
-.p-search { --ax: 24px; }
-/* the search is the whole window, wide enough to keep its browser (it goes under 860px), cut by the
-   panel's right edge */
-.stage > .p-search { width: 960px; }
-.p-crop { --ax: 24px; }
+.p-wide { display: none; }
 /* the menu needs the wide card to sit over the lanes, not the names */
 @media (max-width: 1279px) { .p-menu { display: none; } }
-@media (min-width: 640px) and (max-width: 1023px) {
-  .bento .panel { --p-h: 240px; }
-  /* as on a desktop, each screen's row of cards runs down to that screen's foot */
-  :is(#tools, #names) > .wrap > .grid:last-child { align-self: stretch; }
-  :is(#tools, #names) > .wrap > .group > .grid:last-child { flex: 1 1 auto; min-height: 0; }
-}
+@media (min-width: 640px) and (max-width: 1023px) { .bento .panel { --p-h: 240px; } }
 @media (max-width: 639px) { .bento .panel { --p-h: 180px; } }
+
+/* the search is the whole window with its browser, the hits being what its card is about. Weft drops
+   the browser under 860px, so a pane narrower than that keeps it anyway. One too narrow to leave
+   lanes beside it keeps the browser and the names and drops the lanes, so the window fits whole. */
+.p-search .wf__side { display: flex; }
+.p-search .wf__body--side { grid-template-columns: var(--wf-side) var(--wf-names) var(--wf-values) minmax(0, 1fr); }
+@container (max-width: 519px) {
+  .p-search .wf__body--side { grid-template-columns: minmax(0, 1fr) var(--wf-names-sm, 128px); }
+  .p-search .wf__values, .p-search .wf__waves { display: none; }
+  .p-search .wf__names { border-right: 0; }
+}
 
 /* a phone: a picture cut down to a phone's width shows the names and the first moments of the run,
    so each one has a copy of its own (.p-phone, index.astro) zoomed in on what its card is about, and
@@ -91,29 +130,28 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
   :is(#tools, #names) .bento .panel { --p-h: var(--p-h-sm, 180px); max-height: none; }
   /* the whole run shows the band for the screen's width (index.astro) */
   .stage > .p-band { display: none; }
-  /* the search window keeps its desktop width, so its browser shows, and its own rounded box cuts it
-     at the same inset as every other picture */
-  .stage > .p-search {
-    width: auto; overflow: hidden; border-radius: 12px;
-    box-shadow: 0 0 0 1px var(--wv-border), 0 18px 40px -24px rgb(0 0 0 / .35);
-  }
-  .stage > .p-search > .wf { width: 960px; max-width: none; height: 100%; }
 }
 
-/* a tall desktop screen: each card is a row of its own, the words beside a wide panel, two rows a
-   screen, so a panel stays wider than tall where two cards side by side would stand on end */
+/* a tall desktop screen: each card is a row of its own, the words beside a panel two columns wide,
+   the same gap between all four, so a panel stays wider than tall where two cards side by side would
+   stand on end. Its cap is 49% of the wrap's width. */
 @media (min-width: 1024px) and (min-height: 960px) {
-  :is(#tools, #names) .bento { grid-template-rows: none; grid-auto-rows: minmax(0, 1fr); }
+  main > :is(#tools, #names) > .wrap {
+    --cap-a: min(.49 * var(--wrap-w), var(--pic-a));
+    --cap-b: min(.49 * var(--wrap-w), var(--pic-b));
+    grid-template-rows:
+      auto
+      minmax(var(--pan-min), var(--cap-a)) var(--rows-gap) minmax(var(--pan-min), var(--cap-a)) var(--rows-gap)
+      minmax(var(--pan-min), var(--cap-b)) var(--rows-gap) minmax(var(--pan-min), var(--cap-b));
+  }
   :is(#tools, #names) .bento > .card {
-    grid-column: 1 / -1; grid-row: auto; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    grid-column: 1 / -1; grid-row: auto / span 1; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
     grid-template-rows: auto 1fr; column-gap: var(--gutter); align-content: start;
   }
+  :is(#tools, #names) .bento > .card + .card { grid-row: 3; }
   :is(#tools, #names) .bento > .card > :not(.panel) { grid-column: 1; }
   :is(#tools, #names) .bento > .card > p { margin-bottom: 0; }
-  :is(#tools, #names) .bento > .card > .panel {
-    grid-column: 2; grid-row: 1 / -1; margin: 0; min-height: 0; height: 100%;
-    max-height: min(49cqw, calc(var(--pic-h) + 2 * var(--ay)));
-  }
+  :is(#tools, #names) .bento > .card > .panel { grid-column: 2; grid-row: 1 / -1; margin: 0; height: auto; }
   .p-wide { display: block; }
   .p-narrow { display: none; }
 }
@@ -121,14 +159,13 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 /* speed: the figures roll once under the heading, the run zoomed out under the words */
 .speed-stats { margin-top: var(--s-3); }
 .speed-note { max-width: 60ch; }
-.speed-frame { --ax: 40px; --ay: 40px; }
 
 /* the command line: the terminal on the section's own ground, never taller than its session
    (--term-n lines, the prompt included). On a desktop screen too short for all of it, it shows the
    newest whole lines, as a terminal scrolled to its prompt does. */
 @media (min-width: 1024px) {
   .wide > .script-term {
-    min-height: 240px; max-height: calc(34px + 32px + var(--term-n) * 13px * 1.75); container-type: size;
+    min-height: max(240px, 33cqw); max-height: calc(34px + 32px + var(--term-n) * 13px * 1.75); container-type: size;
   }
   .wide > .script-term > .term__screen {
     flex: none; margin-top: auto; padding-top: 0; display: flex; flex-direction: column; justify-content: flex-end;
@@ -140,9 +177,6 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 
 /* saved views: the words, then the window just after a reload, whole from side to side so its notice
    sits in its own top-right corner */
-.views-frame { --ax: 40px; --ay: 40px; }
-.views-frame .stage > .p-win { right: 40px; }
-@media (max-width: 639px) { .views-frame .stage > .p-win { right: 16px; } }
 .views-list { display: grid; gap: var(--s-3); margin: var(--s-2) 0 0; padding: 0; list-style: none; }
 .views-list > li { padding-top: var(--s-3); border-top: 1px solid var(--line); }
 
@@ -186,11 +220,10 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 
 /* every picture runs to its frame's foot and the frame cuts it there. On a screen taller than every
    row (4K at full size) the frame stops an inset under the last one rather than run the window on
-   empty: --pic-h is the picture's own height (index.astro). The words keep their place at the top. */
-.hero--window .hero__window { max-height: var(--pic-h); }
-.bento .panel { max-height: min(44cqw, calc(var(--pic-h) + 2 * var(--ay))); }
-/* a panel the cap stops short of its card leaves the slack over it, so a row's panels stand level */
-.bento .card--open > p { margin-bottom: auto; }
+   empty: --pic-h is the picture's own height (index.astro). */
+.hero--window .hero__in { container-type: inline-size; }
+.hero--window .hero__window { max-height: min(var(--pic-h), 75cqw); }
+.bento .panel { max-height: min(44cqw, var(--pic-h)); }
 
 /* #speed's figures roll like an odometer (src/scripts/site.ts): each digit is a column one line tall
    that clips a strip of digits, moved by transform only */
@@ -201,31 +234,19 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 .roll__ch { display: inline-block; line-height: 1; white-space: pre; font-variant-numeric: normal; }
 .roll__text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-/* decoders: the window whole, its bottom too, so the project's decoders show at the foot of its
-   sidebar */
-.decode-frame { --ax: 40px; --ay: 40px; background: color-mix(in oklab, var(--ink) 6%, var(--bg)); }
-.decode-frame .stage > .p-win { right: 40px; bottom: 40px; }
-.decode-frame .stage > .p-win > .wf { height: 100%; }
-/* a phone keeps both decoders whole: the window's bar, ruler and status and the twelve rows from tx down to
-   the flash decoder's error row, under a 24px inset and over a 16px one */
-@media (max-width: 639px) {
-  .decode-frame { min-height: calc(24px + 34px + 28px + 12 * 24px + 26px + 16px); }
-  .decode-frame .stage > .p-win { right: 16px; bottom: 16px; }
-}
+/* decoders: a phone keeps both decoders whole: the window's bar, ruler and status and the twelve rows
+   from tx down to the flash decoder's error row */
+@media (max-width: 639px) { .decode-frame { min-height: calc(34px + 28px + 12 * 24px + 26px); } }
 
-/* value names: a file or a filter over the lanes it names, the project file alone, the trust dialog
-   over the rows it leaves as they were */
-.p-file { --bx: 24px; --by: 24px; }
-.p-toml { --ax: 28px; }
-/* the project file fills its panel from side to side, as an editor pane would, with the same inset
-   on both sides */
-@media (min-width: 640px) { .stage > .p-toml { right: var(--ax); } }
-.p-toml > .cf { width: auto; }
-/* the dialog centred on its panel, as narrow as the panel needs. On a phone the dialog stands in the
-   panel's flow, so the panel grows to hold all of it down to its buttons. */
-.stage > .p-dialog { inset: 0; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 24px; }
+/* value names: a file or a filter over the lanes it names, the project file as an editor pane, and
+   the trust dialog over the window it holds back, dimmed as a modal does. On a phone the dialog
+   stands in the panel's flow, so the panel grows to hold all of it down to its buttons. */
+.stage > .p-dialog {
+  inset: 0; z-index: 2; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 24px;
+  border-radius: 12px; overflow: hidden; background: rgb(0 0 0 / .22);
+}
+@media (prefers-color-scheme: dark) { .stage > .p-dialog { background: rgb(0 0 0 / .45); } }
 .p-dialog > .td { width: min(470px, 100%); }
-@media (max-width: 1279px) { .stage > .p-dialog { place-items: start center; padding: 24px 24px 0; } }
 @media (max-width: 639px) {
   .panel > .stage:has(> .p-dialog), .stage > .p-dialog { position: relative; }
   .stage > .p-dialog { padding: 16px; }
@@ -233,3 +254,41 @@ main > section > .wrap > .wide.fill { flex: 1 0 auto; }
 /* a file or a filter sits over the lanes, which only the wide cards leave beside the names */
 @media (max-width: 1279px) { .p-file { display: none; } }
 @media (max-width: 639px) { .cf__text { font-size: 11.5px; padding-inline: 12px; } }
+
+/* each section with pictures is a grid of one row, as tall as its content up to its one or two
+   screens: it fills its screens while its pictures have rows left to show and ends under them once
+   each has reached its cap (a tall screen, 1440p, 4K), so no slack opens under the last one. A grid's
+   least height in Chrome is its whole content, so the row cannot grow to fit the pictures' floors:
+   this takes a screen tall enough for those, and a shorter one keeps the layout above, where the
+   pictures fill the screen, grow the section past it at their floors and never reach their caps. */
+@media (min-width: 720px) and (min-height: 760px) {
+  main > :is(#tools, #names) {
+    display: grid; grid-template-rows: fit-content(calc(2 * 100svh - var(--padt) - var(--padb) - var(--bar)));
+    height: auto; min-height: 0;
+  }
+  main > :is(#tools, #names) > .wrap { height: auto; min-height: 0; }
+}
+@media (min-width: 1024px) and (min-height: 1024px) {
+  main > :is(#speed, #decode, #script, #views) {
+    display: grid; grid-template-rows: fit-content(calc(100svh - var(--padt) - var(--padb) - var(--bar)));
+    height: auto; min-height: 0; container-type: inline-size;
+  }
+  /* the wrap is the grid that sizes the picture (a grid nested in a flex box would not give way), so
+     the wide block between them steps aside */
+  main > :is(#speed, #decode, #script, #views) > .wrap {
+    --wrap-w: min(100cqw - 2 * var(--gut), var(--container));
+    --pic-cap: min(.75 * var(--wrap-w), var(--pic-h, 100svh)); --pic-floor: max(360px, .36 * var(--wrap-w));
+    display: grid; grid-template-rows: auto minmax(var(--pic-floor), var(--pic-cap)); gap: var(--s-7);
+    align-content: start; height: auto; min-height: 0;
+  }
+  main > :is(#speed, #decode, #script, #views) > .wrap > .wide { display: contents; }
+  main > #script > .wrap { --pic-h: calc(34px + 32px + var(--term-n) * 13px * 1.75); --pic-floor: max(240px, .33 * var(--wrap-w)); }
+  .wide > .wide__pic.wide__pic { min-height: 0; max-height: none; }
+}
+@media (min-width: 1024px) and (max-width: 1279px) and (min-height: 1024px) {
+  main > :is(#speed, #decode, #views) > .wrap { --pic-floor: max(240px, .36 * var(--wrap-w)); gap: var(--s-6); }
+  main > #script > .wrap { gap: var(--s-6); }
+}
+/* the hero's window stops at its last row or at 3:4 of its width, and what a tall screen leaves goes
+   over and under the words and the window together */
+.hero--window .hero__in { justify-content: center; }
