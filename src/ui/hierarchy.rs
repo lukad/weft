@@ -141,9 +141,9 @@ pub struct HierarchyPanel {
 impl HierarchyPanel {
     pub fn new(doc: Entity<Document>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search signals")
-                .clean_on_escape()
+            // Not `clean_on_escape`: that keeps every Escape, so the search
+            // could never be left. `leave_search` clears it instead.
+            InputState::new(window, cx).placeholder("Search signals")
         });
         let subscriptions = vec![
             cx.subscribe_in(&input, window, Self::on_input_event),
@@ -209,6 +209,16 @@ impl HierarchyPanel {
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Escape in the search field clears the search. From the field or the
+    /// list it then goes on to the workspace, which gives the waves focus.
+    fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let in_field = self.input.read(cx).focus_handle(cx).is_focused(window);
+        if in_field && !self.input.read(cx).value().is_empty() {
+            self.input.update(cx, |input, cx| input.clean(window, cx));
+        }
+        cx.propagate();
     }
 
     fn on_input_event(
@@ -984,6 +994,7 @@ impl Render for HierarchyPanel {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &AddSelectedSignals, window, cx| this.add_marked(false, window, cx)))
             .on_action(cx.listener(|this, _: &AddSelectedRecursive, window, cx| this.add_marked(true, window, cx)))
+            .on_action(cx.listener(|this, _: &FocusWaves, window, cx| this.leave_search(window, cx)))
             .on_action(cx.listener(|this, _: &TreeUp, _, cx| this.move_selection(-1, cx)))
             .on_action(cx.listener(|this, _: &TreeDown, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &TreeCollapse, _, cx| this.expand_selected(false, cx)))
