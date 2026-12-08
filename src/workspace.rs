@@ -175,6 +175,18 @@ impl Workspace {
         .detach();
         cx.observe_global_in::<Store>(window, |this, window, cx| this.settings_changed(window, cx))
             .detach();
+        // A dialog hands focus back to what had it when it opened. Opened from
+        // a context menu or popover, that is gone by the time the dialog
+        // closes, and with nothing focused no shortcut of the waves applies.
+        // So focus that lands nowhere goes to the waves.
+        cx.on_focus_lost(window, |this, window, cx| {
+            let focus = match &this.waves {
+                Some(waves) => waves.read(cx).focus_handle().clone(),
+                None => this.focus.clone(),
+            };
+            focus.focus(window, cx);
+        })
+        .detach();
         // Commands without a target go to the window used last.
         cx.observe_window_activation(window, |this, window, _| {
             if window.is_window_active() {
