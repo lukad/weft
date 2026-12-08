@@ -1,10 +1,15 @@
-//! Bit rows: one bit of a vector, shown as a signal of its own.
+//! Bit rows: one bit of a vector, shown as a signal of its own, and vectors
+//! combined from single bits.
 //!
 //! A row knows a bit by the path `(i)vector`, as GTKWave's save files do,
 //! where `i` counts from the vector's left index. So `(0)top.bus[7:0]` is
 //! `top.bus[7]` and `(0)top.v[0:7]` is `top.v[0]`. The bit's changes are
 //! worked out once from the vector's, see [`extract`], and draw as those of
 //! any one bit signal.
+//!
+//! A combined vector is known by GTKWave's `#{name} bit bit ...`, its bits
+//! from the left, each a one bit signal or a bit as above. Its changes are
+//! worked out once from theirs, see [`combine`].
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +45,19 @@ pub fn name(var: &Var, i: u32) -> String {
     format!("{}[{index}]", var.name)
 }
 
+/// The bit, counted from the left, that `path` names in `var` when it names
+/// one bit, like `top.n[0]` of `top.n[3:0]`. A dump that declares the bits
+/// of a bus one by one, as gate level simulations write them, may come in
+/// as a vector of them.
+pub fn bit_of(var: &Var, path: &str) -> Option<u32> {
+    let (_, index) = path.strip_suffix(']')?.rsplit_once('[')?;
+    let index: i64 = index.parse().ok()?;
+    let (left, right) = var.range?;
+    let i = if left >= right { left - index } else { index - left };
+    let width = var.width()?;
+    (width > 1 && (0..i64::from(width)).contains(&i)).then_some(i as u32)
+}
+
 /// The changes of bits `bits` of a vector `width` bits wide, one signal for
 /// each, in that order. A bit changes only where its own level does, and
 /// of several changes at one time the last counts, as when drawing.
@@ -48,7 +66,7 @@ pub fn extract(vector: &dyn SignalData, width: u32, bits: &[u32], cancel: &Atomi
     let mut out: Vec<(DerivedBuilder, Option<Logic>)> = bits.iter().map(|_| (DerivedBuilder::new(), None)).collect();
     let n = vector.change_count();
     for k in 0..n {
-        if k % 65_536 == 0 && cancel.load(Ordering::Relaxed) {
+        if k.is_multiple_of(65_536) && cancel.load(Ordering::Relaxed) {
             return None;
         }
         let t = vector.time_at(k);
@@ -67,6 +85,111 @@ pub fn extract(vector: &dyn SignalData, width: u32, bits: &[u32], cancel: &Atomi
         }
     }
     Some(out.into_iter().map(|(b, _)| b.finish()).collect())
+}
+
+/// The name and the bit paths, from the left, of a vector combined from
+/// single bits, which a row knows by GTKWave's `#{name} bit bit ...`. A bit
+/// is the path of a one bit signal or of a bit row. `None` for the path of
+/// any other row.
+pub fn split_combined(path: &str) -> Option<(&str, Vec<&str>)> {
+    let (name, bits) = path.strip_prefix("#{")?.split_once('}')?;
+    let bits: Vec<&str> = bits.split_whitespace().collect();
+    (!name.is_empty() && !bits.is_empty()).then_some((name, bits))
+}
+
+/// The path rows know the vector `name` combined from `bits` by.
+pub fn combined_path(name: &str, bits: &[&str]) -> String {
+    let mut path = format!("#{{{name}}}");
+    for bit in bits {
+        path.push(' ');
+        path.push_str(bit);
+    }
+    path
+}
+
+/// The vector the bits of a combined vector were taken from, when they are
+/// `bus[i]` down or up to `bus[j]`, as `bus[i:j]`. GTKWave shows that vector
+/// when the dump has none of the bits, as a dump of the same design from
+/// another tool might.
+pub fn whole_vector(bits: &[&str]) -> Option<String> {
+    let index = |p: &str| -> Option<(String, i64)> {
+        let (base, i) = p.strip_suffix(']')?.rsplit_once('[')?;
+        Some((base.to_string(), i.parse().ok()?))
+    };
+    let (base, first) = index(bits.first()?)?;
+    let (last_base, last) = index(bits.last()?)?;
+    (bits.len() > 1 && base == last_base && first.abs_diff(last) + 1 == bits.len() as u64)
+        .then(|| format!("{base}[{first}:{last}]"))
+}
+
+/// One bit of a combined vector: bit `i` from the left of a signal `width`
+/// bits wide, or `None` for a bit the file lacks, which reads as x.
+pub type BitSource<'a> = Option<(&'a dyn SignalData, u32, u32)>;
+
+/// The changes of the vector combined from `bits`, from the left. It
+/// changes where any of its bits does, and of several changes of a bit at
+/// one time the last counts. Returns `None` once `cancel` is set.
+pub fn combine(bits: &[BitSource], cancel: &AtomicBool) -> Option<DerivedSignal> {
+    let mut next = vec![0usize; bits.len()];
+    let mut levels = vec![Logic::X; bits.len()];
+    let mut out = DerivedBuilder::new();
+    let mut last: Option<Vec<Logic>> = None;
+    let mut steps = 0usize;
+    loop {
+        if steps.is_multiple_of(65_536) && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        steps += 1;
+        // The earliest change still to come, of any bit.
+        let t = bits
+            .iter()
+            .zip(&next)
+            .filter_map(|(b, &k)| b.and_then(|(s, _, _)| (k < s.change_count()).then(|| s.time_at(k))))
+            .min();
+        let Some(t) = t else {
+            break;
+        };
+        for ((b, k), level) in bits.iter().zip(&mut next).zip(&mut levels) {
+            let Some((s, width, i)) = *b else {
+                continue;
+            };
+            let n = s.change_count();
+            if *k >= n || s.time_at(*k) != t {
+                continue;
+            }
+            while *k + 1 < n && s.time_at(*k + 1) == t {
+                *k += 1;
+            }
+            if let Value::Bits(value) = s.value(*k) {
+                *level = self::level(&value, width, i);
+            }
+            *k += 1;
+        }
+        if last.as_ref() != Some(&levels) {
+            out.push(t, word(&levels));
+            last = Some(levels.clone());
+        }
+    }
+    Some(out.finish())
+}
+
+/// A value of the bits `levels`, from the left, as a file holds one.
+fn word(levels: &[Logic]) -> Value<'static> {
+    let two_state: Option<u128> = (levels.len() <= 128)
+        .then(|| {
+            levels.iter().try_fold(0u128, |acc, l| {
+                let b = l.as_bool().filter(|_| !l.is_weak())?;
+                Some(acc << 1 | u128::from(b))
+            })
+        })
+        .flatten();
+    match two_state {
+        Some(value) => Value::Bits(Bits::Word {
+            width: levels.len() as u32,
+            value,
+        }),
+        None => Value::Bits(Bits::Logic(Cow::Owned(levels.to_vec()))),
+    }
 }
 
 /// Bit `i` from the left of `value`. A value narrower than the vector, which
@@ -146,6 +269,17 @@ mod tests {
     }
 
     #[test]
+    fn a_bit_by_its_index_in_a_vector() {
+        assert_eq!(bit_of(&var(Some((3, 0))), "top.bus[0]"), Some(3));
+        assert_eq!(bit_of(&var(Some((3, 0))), "top.bus[3]"), Some(0));
+        assert_eq!(bit_of(&var(Some((4, 7))), "top.bus[5]"), Some(1));
+        assert_eq!(bit_of(&var(Some((3, 0))), "top.bus[4]"), None);
+        assert_eq!(bit_of(&var(Some((3, 0))), "top.bus[3:0]"), None, "the whole vector");
+        assert_eq!(bit_of(&var(Some((3, 0))), "top.bus"), None);
+        assert_eq!(bit_of(&var(None), "top.bus[0]"), None);
+    }
+
+    #[test]
     fn a_bit_changes_only_where_its_level_does() {
         let v = Changes(vec![(0, "0000"), (5, "0001"), (7, "0011"), (9, "1x11"), (12, "0z10")]);
         let never = AtomicBool::new(false);
@@ -167,5 +301,53 @@ mod tests {
     fn stops_when_told() {
         let v = Changes(vec![(0, "0")]);
         assert!(extract(&v, 1, &[0], &AtomicBool::new(true)).is_none());
+    }
+
+    #[test]
+    fn combined_paths_name_their_bits() {
+        let path = "#{nibble} top.a[1] (2)top.b[3:0] top.c";
+        assert_eq!(
+            split_combined(path),
+            Some(("nibble", vec!["top.a[1]", "(2)top.b[3:0]", "top.c"]))
+        );
+        assert_eq!(combined_path("nibble", &["top.a[1]", "(2)top.b[3:0]", "top.c"]), path);
+        assert_eq!(split_combined("#{nibble}"), None, "no bits");
+        assert_eq!(split_combined("#{} top.a"), None);
+        assert_eq!(split_combined("top.a"), None);
+        assert_eq!(
+            whole_vector(&["t.b[3]", "t.b[2]", "t.b[1]", "t.b[0]"]).as_deref(),
+            Some("t.b[3:0]")
+        );
+        assert_eq!(whole_vector(&["t.b[0]", "t.b[1]"]).as_deref(), Some("t.b[0:1]"));
+        assert_eq!(whole_vector(&["t.b[3]", "t.b[0]"]), None, "bits left out");
+        assert_eq!(whole_vector(&["t.b[1]", "t.c[0]"]), None);
+        assert_eq!(whole_vector(&["t.b[1]"]), None);
+    }
+
+    #[test]
+    fn a_combined_vector_changes_where_any_bit_does() {
+        let text = |v: Value| match v {
+            Value::Bits(b) => (0..b.width()).rev().map(|i| b.bit(i).to_char()).collect::<String>(),
+            _ => unreachable!(),
+        };
+        let a = Changes(vec![(0, "0"), (4, "1"), (4, "0"), (6, "1")]);
+        let bus = Changes(vec![(0, "10"), (5, "11"), (6, "x1")]);
+        let never = AtomicBool::new(false);
+        // a, then the left bit of bus, then a bit the file lacks.
+        let s = combine(&[Some((&a, 1, 0)), Some((&bus, 2, 0)), None], &never).unwrap();
+        let changes: Vec<(Time, String)> = (0..s.change_count())
+            .map(|k| (s.time_at(k), text(s.value(k))))
+            .collect();
+        assert_eq!(
+            changes,
+            [(0, "01x".into()), (6, "1xx".into())],
+            "the glitch at 4 and the right bit of bus change nothing"
+        );
+        let two_state = combine(&[Some((&a, 1, 0)), Some((&bus, 2, 1))], &never).unwrap();
+        assert!(matches!(
+            two_state.value(0),
+            Value::Bits(Bits::Word { width: 2, value: 0 })
+        ));
+        assert!(combine(&[Some((&a, 1, 0))], &AtomicBool::new(true)).is_none());
     }
 }

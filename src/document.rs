@@ -92,7 +92,14 @@ pub enum Source {
     /// Bit `i`, counted from the left, of a vector of the file, see
     /// [`weft_core::bit`].
     Bit(SignalId, u32),
+    /// A vector combined from single bits of the file.
+    Combined(CombinedBits),
 }
+
+/// The bits of a combined vector, from the left: bit `i`, counted from the
+/// left, of a signal `width` bits wide, as `(signal, width, i)`, or `None`
+/// for a bit the file lacks.
+pub type CombinedBits = Arc<[Option<(SignalId, u32, u32)>]>;
 
 /// An output of a decoder, by the names in its path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -561,6 +568,9 @@ pub struct Document {
     /// read for them.
     bits: HashMap<(SignalId, u32), Arc<DerivedSignal>>,
     bit_tasks: HashMap<SignalId, BitTask>,
+    /// The signals of combined vectors, and the ones being built.
+    combined: HashMap<CombinedBits, Arc<DerivedSignal>>,
+    combined_tasks: HashMap<CombinedBits, BitTask>,
     _search_task: Option<Task<()>>,
     /// The cursor search running, if any.
     seeking: Option<Seeking>,
@@ -623,6 +633,8 @@ impl Document {
             envelope_tasks: HashMap::new(),
             bits: HashMap::new(),
             bit_tasks: HashMap::new(),
+            combined: HashMap::new(),
+            combined_tasks: HashMap::new(),
             _search_task: None,
             seeking: None,
             value_search: None,
@@ -683,6 +695,7 @@ impl Document {
                 Some(output.signal.clone() as Arc<dyn SignalData>)
             }
             Source::Bit(id, i) => Some(self.bits.get(&(*id, *i))?.clone() as Arc<dyn SignalData>),
+            Source::Combined(bits) => Some(self.combined.get(bits)?.clone() as Arc<dyn SignalData>),
         }
     }
 
@@ -933,10 +946,15 @@ impl Document {
     }
 
     fn signal_ids(&self) -> impl Iterator<Item = SignalId> + '_ {
-        self.rows.iter().filter_map(|r| match &r.as_signal()?.source {
-            // A bit row reads its vector.
-            Some(Source::File(id) | Source::Bit(id, _)) => Some(*id),
-            _ => None,
+        let sources = self.rows.iter().filter_map(|r| r.as_signal()?.source.as_ref());
+        sources.flat_map(|source| {
+            let (one, bits) = match source {
+                // A bit row reads its vector, a combined vector its bits.
+                Source::File(id) | Source::Bit(id, _) => (Some(*id), &[][..]),
+                Source::Combined(bits) => (None, &bits[..]),
+                Source::Derived(_) => (None, &[][..]),
+            };
+            one.into_iter().chain(bits.iter().flatten().map(|&(id, _, _)| id))
         })
     }
 
@@ -947,6 +965,7 @@ impl Document {
                 .iter()
                 .any(|r| match r.as_signal().and_then(|s| s.source.as_ref()) {
                     Some(Source::Bit(id, i)) => !self.bits.contains_key(&(*id, *i)),
+                    Some(Source::Combined(bits)) => !self.combined.contains_key(bits),
                     _ => false,
                 })
     }
@@ -1040,10 +1059,73 @@ impl Document {
             });
             self.bit_tasks.insert(id, BitTask { cancel, _task: task });
         }
+        self.build_combined(cx);
     }
 
-    /// Drops the bit signals no row shows any more.
+    /// Works out the signals combined vectors lack, off the UI thread, once
+    /// all of their bits are loaded.
+    fn build_combined(&mut self, cx: &mut Context<Self>) {
+        let mut wanted: Vec<CombinedBits> = Vec::new();
+        for s in self.rows.iter().filter_map(Row::as_signal) {
+            if let Some(Source::Combined(bits)) = &s.source
+                && !self.combined.contains_key(bits)
+                && !self.combined_tasks.contains_key(bits)
+                && !wanted.contains(bits)
+            {
+                wanted.push(bits.clone());
+            }
+        }
+        for bits in wanted {
+            let data: Option<Vec<_>> = bits
+                .iter()
+                .map(|b| match *b {
+                    Some((id, width, i)) => self.wave.signal(id).map(|d| Some((d, width, i))),
+                    None => Some(None),
+                })
+                .collect();
+            let Some(data) = data else {
+                continue;
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = cancel.clone();
+            let key = bits.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let signal = cx
+                    .background_spawn(async move {
+                        let sources: Vec<weft_core::bit::BitSource> = data
+                            .iter()
+                            .map(|b| b.as_ref().map(|(d, width, i)| (d.as_ref(), *width, *i)))
+                            .collect();
+                        weft_core::bit::combine(&sources, &stop)
+                    })
+                    .await;
+                this.update(cx, |d, cx| {
+                    d.combined_tasks.remove(&key);
+                    if let Some(signal) = signal {
+                        d.combined.insert(key, Arc::new(signal));
+                    }
+                    cx.notify();
+                })
+                .ok();
+            });
+            self.combined_tasks.insert(bits, BitTask { cancel, _task: task });
+        }
+    }
+
+    /// Drops the bit signals and combined vectors no row shows any more.
     fn prune_bits(&mut self) {
+        if !self.combined.is_empty() || !self.combined_tasks.is_empty() {
+            let used: HashSet<CombinedBits> = self
+                .rows
+                .iter()
+                .filter_map(|r| match &r.as_signal()?.source {
+                    Some(Source::Combined(bits)) => Some(bits.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.combined.retain(|k, _| used.contains(k));
+            self.combined_tasks.retain(|k, _| used.contains(k));
+        }
         if self.bits.is_empty() && self.bit_tasks.is_empty() {
             return;
         }
@@ -2155,12 +2237,19 @@ impl Document {
         self.programs_from = Some(std::path::absolute(&folder).unwrap_or(folder));
         self.imported_from = Some(path.to_path_buf());
         self.apply_view(&view, cx);
-        let (mut all, mut missing) = (Vec::new(), Vec::new());
+        let (mut all, mut missing) = (HashSet::new(), Vec::new());
         for s in self.rows.iter().filter_map(Row::as_signal) {
-            if !all.contains(&s.path) {
-                all.push(s.path.clone());
-                if s.source.is_none() {
-                    missing.push(s.path.clone());
+            // A combined vector lacks the bits the file does not have.
+            let (paths, lacking): (Vec<&str>, Vec<bool>) = match weft_core::bit::split_combined(&s.path) {
+                Some((_, bits)) => match &s.source {
+                    Some(Source::Combined(found)) => bits.into_iter().zip(found.iter().map(Option::is_none)).unzip(),
+                    _ => bits.into_iter().map(|b| (b, s.source.is_none())).unzip(),
+                },
+                None => (vec![s.path.as_str()], vec![s.source.is_none()]),
+            };
+            for (path, lacking) in paths.into_iter().zip(lacking) {
+                if all.insert(path) && lacking {
+                    missing.push(path.to_string());
                 }
             }
         }
@@ -2252,9 +2341,10 @@ impl Document {
 
     fn missing_row(&mut self, path: String, format: Format, color: u8, alias: Option<SharedString>) -> Row {
         let last = |p: &str| p.rsplit('.').next().unwrap_or(p).to_string();
-        let name = match weft_core::bit::split_path(&path) {
-            Some((i, vector)) => weft_core::bit::path(&last(vector), i),
-            None => last(&path),
+        let name = match (weft_core::bit::split_path(&path), weft_core::bit::split_combined(&path)) {
+            (Some((i, vector)), _) => weft_core::bit::path(&last(vector), i),
+            (_, Some((name, _))) => last(name),
+            _ => last(&path),
         };
         Row {
             id: self.next_id(),
@@ -2326,9 +2416,57 @@ impl Document {
                 _ => self.missing_row(path.to_string(), format, color, alias),
             };
         }
-        match self.wave.hierarchy.resolve_path(path) {
-            Some(var) => self.make_row(var, format, color, alias),
-            None => self.missing_row(path.to_string(), format, color, alias),
+        if let Some((name, bits)) = weft_core::bit::split_combined(path) {
+            let found: CombinedBits = bits.iter().map(|b| self.find_bit(b)).collect();
+            // All bits of a vector of the file, in its order, are that vector.
+            let whole = weft_core::bit::whole_vector(&bits).and_then(|p| self.wave.hierarchy.resolve_path(&p));
+            if let Some(var) = whole {
+                let v = self.wave.hierarchy.var(var);
+                let w = found.len() as u32;
+                if v.width() == Some(w) && (0..w).all(|k| found[k as usize] == Some((v.signal, w, k))) {
+                    return self.make_row(var, format, color, alias);
+                }
+            }
+            if found.iter().any(Option::is_some) {
+                let mut row = self.missing_row(path.to_string(), format, color, alias);
+                row.name = name.rsplit('.').next().unwrap_or(name).to_string().into();
+                if let Some(s) = row.as_signal_mut() {
+                    s.encoding = Encoding::Bits(found.len() as u32);
+                    s.source = Some(Source::Combined(found));
+                }
+                return row;
+            }
+            // A dump without the bits may have the vector they came from,
+            // as GTKWave finds it.
+            return match weft_core::bit::whole_vector(&bits).and_then(|p| self.wave.hierarchy.resolve_path(&p)) {
+                Some(var) => self.make_row(var, format, color, alias),
+                None => self.missing_row(path.to_string(), format, color, alias),
+            };
+        }
+        let Some(var) = self.wave.hierarchy.resolve_path(path) else {
+            return self.missing_row(path.to_string(), format, color, alias);
+        };
+        // One bit of a bus the file holds as a vector, as a bit row.
+        let h = &self.wave.hierarchy;
+        if h.var_path(var) != path
+            && let Some(i) = weft_core::bit::bit_of(h.var(var), path)
+        {
+            return self.make_bit_row(var, i, format, color, alias);
+        }
+        self.make_row(var, format, color, alias)
+    }
+
+    /// A bit of a combined vector by its path, a one bit signal or a bit of
+    /// a vector, as `(signal, width, i)`.
+    fn find_bit(&self, path: &str) -> Option<(SignalId, u32, u32)> {
+        let h = &self.wave.hierarchy;
+        let (i, vector) = weft_core::bit::split_path(path).unzip();
+        let v = h.var(h.resolve_path(vector.unwrap_or(path))?);
+        match (v.encoding, i) {
+            (Encoding::Bits(1), None) => Some((v.signal, 1, 0)),
+            (Encoding::Bits(w), None) => Some((v.signal, w, weft_core::bit::bit_of(v, path)?)),
+            (Encoding::Bits(w), Some(i)) if i < w => Some((v.signal, w, i)),
+            _ => None,
         }
     }
 
@@ -2354,6 +2492,8 @@ impl Document {
         self.envelope_tasks.clear();
         self.bits.clear();
         self.bit_tasks.clear();
+        self.combined.clear();
+        self.combined_tasks.clear();
         // Decoders run again on the new data, as `load_signals` starts them.
         self.decodes.clear();
         let old = std::mem::take(&mut self.rows);
@@ -4281,6 +4421,63 @@ mod tests {
             assert!(d.rows[0].selected);
             assert!(d.undo(cx));
             assert_eq!(d.rows.len(), 9);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn bits_combine_into_a_vector(cx: &mut TestAppContext) {
+        let text = "\
+@22
+#{mix} top.clk (0)top.count[7:0] top.gone top.bus[0]
+#{top.bus[3:0]} top.bus[3] top.bus[2] top.bus[1] top.bus[0]
+#{top.lost} top.nope top.never
+top.bus[1]
+";
+        let (doc, _) = open(cx);
+        doc.update(cx, |d, cx| {
+            let view = weft_core::gtkw::parse(text).view;
+            let missing = d.import_view(view, Path::new("top.gtkw"), cx);
+            assert_eq!(
+                missing.as_deref(),
+                Some("Not in basic.vcd: top.gone, top.nope and top.never."),
+                "the bits the file lacks"
+            );
+            let names: Vec<&str> = d.rows.iter().map(|r| r.name.as_ref()).collect();
+            assert_eq!(names, ["mix", "bus[3:0]", "lost", "bus[1]"]);
+            assert!(matches!(
+                d.rows[0].as_signal().unwrap().source,
+                Some(Source::Combined(_))
+            ));
+            // The file has the vector of the bits, which GTKWave would show.
+            assert_eq!(d.rows[1].as_signal().unwrap().path, "top.bus[3:0]");
+            assert_eq!(d.rows[2].as_signal().unwrap().source, None);
+            // One bit of a vector by its index, as a gate level dump names it.
+            assert_eq!(d.rows[3].as_signal().unwrap().path, "(2)top.bus[3:0]");
+            d.build_envelopes(cx);
+        });
+        for _ in 0..2 {
+            cx.run_until_parked();
+            doc.update(cx, |d, cx| d.build_envelopes(cx));
+        }
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            let s = d.signal(&d.rows[0]).expect("built");
+            let text = |k: usize| match s.value(k) {
+                weft_core::Value::Bits(b) => (0..b.width()).rev().map(|i| b.bit(i).to_char()).collect::<String>(),
+                _ => unreachable!(),
+            };
+            let changes: Vec<(u64, String)> = (0..s.change_count()).map(|k| (s.time_at(k), text(k))).collect();
+            let expect = [(0, "00xx"), (5, "10xx"), (10, "01xz"), (15, "11x1"), (20, "01x1")];
+            assert_eq!(changes, expect.map(|(t, v)| (t, v.to_string())));
+            assert!(!d.is_loading_signals());
+            // A reload finds the bits again by the row's path.
+            let wave = load();
+            d.replace_wave(wave, cx);
+            assert!(matches!(
+                d.rows[0].as_signal().unwrap().source,
+                Some(Source::Combined(_))
+            ));
+            assert!(d.signal(&d.rows[0]).is_none(), "built again for the new file");
         });
     }
 

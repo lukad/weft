@@ -108,14 +108,18 @@ Weft takes over:
 - Groups, nested and folded as they were. A comment row becomes a group header with no rows in it.
 - Single bits of a vector, as rows after the vector. Expand Bits in the Signal menu or a vector's menu
   does the same in Weft, and Collapse Bits takes them away again. A `.weft` view keeps them.
+- Vectors combined from single bits (`#{...}` lines), as netlist and gate level views use to rebuild
+  buses. A bit the dump lacks shows as `x` and the warning names it. When the dump has none of the
+  bits but has the vector they came from, as a dump of the RTL might, Weft shows that vector, as
+  GTKWave does.
 - Analog rows, step or interpolated, with their height.
 - Translate filter files as [value maps](#value-names), and translate filter processes as
   [value filters](#value-filters). The processes need the save file's folder to be
   [trusted](#folder-trust), like the programs of a `.weft` view.
 
-A few things have no counterpart. Vectors combined from single bits (`#{...}` lines) are left out,
-and rows with a time shift or a transaction filter show without it. A warning
-names those signals and stays until you close it. Blank rows are left out without one. Weft reads the
+A few things have no counterpart. Rows with a time shift or a transaction filter show without it, and
+a vector combined from bits that a wildcard picks is left out. A warning names those signals and stays
+until you close it. Blank rows are left out without one. Weft reads the
 keys of a translate filter file as hex, where GTKWave matched them to the row's text. A file used on a
 row that showed decimal, binary or octal needs a `# radix:` line, and Weft says which.
 

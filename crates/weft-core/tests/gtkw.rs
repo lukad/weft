@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use weft_core::gtkw;
 use weft_core::{OpenOptions, Progress, Radix, Waveform};
+use weft_core::{bit, gtkw};
 
 fn data(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)
@@ -22,20 +22,20 @@ fn a_saved_view_finds_its_waveform_and_signals() {
     let wave_path = import.waveform().unwrap().to_path_buf();
     assert_eq!(wave_path, data("basic.vcd"));
     assert_eq!(import.view.maps, [data("count.map")]);
-    assert_eq!(
-        import.warnings,
-        ["Left out top.bus[3:0]: Weft shows the vectors of the waveform, not ones combined from single bits."]
-    );
+    assert!(import.warnings.is_empty(), "{:?}", import.warnings);
 
     let wave = open(&wave_path);
     let mut view = import.view;
     gtkw::fit_timescale(&mut view, wave.timescale());
     let h = &wave.hierarchy;
     for e in view.signals.iter().filter(|e| e.group.is_none()) {
-        let id = h
-            .resolve_path(&e.path)
-            .unwrap_or_else(|| panic!("{} not found", e.path));
-        assert_eq!(h.var_path(id), e.path, "the path names the variable itself");
+        // The dump has the vector the bits of a combined one came from.
+        let path = match bit::split_combined(&e.path) {
+            Some((_, bits)) => bit::whole_vector(&bits).unwrap(),
+            None => e.path.clone(),
+        };
+        let id = h.resolve_path(&path).unwrap_or_else(|| panic!("{path} not found"));
+        assert_eq!(h.var_path(id), path, "the path names the variable itself");
     }
     let rows: Vec<_> = view
         .signals
@@ -54,6 +54,11 @@ fn a_saved_view_finds_its_waveform_and_signals() {
             ("top.cpu.clk", 2, Some(Radix::Bin)),
             ("top.count[7:0]", 0, Some(Radix::Signed)),
             ("top.temp", 0, Some(Radix::Float)),
+            (
+                "#{top.bus[3:0]} top.bus[3] top.bus[2] top.bus[1] top.bus[0]",
+                0,
+                Some(Radix::Ascii)
+            ),
             ("top.bus[3:0]", 0, None),
         ]
     );

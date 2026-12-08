@@ -11,8 +11,9 @@
 //! the flag bits are those of `TraceEntFlagBits` in its `analyzer.h`.
 //!
 //! A single bit of a vector, `(3)top.bus[7:0]`, keeps that path, which is
-//! also how Weft knows a bit row, see [`crate::bit`]. What Weft cannot show
-//! is left out with a warning: vectors combined from single bits (`#{...}`),
+//! also how Weft knows a bit row, and so does a vector combined from single
+//! bits, `#{name} bit bit ...`, see [`crate::bit`]. What Weft cannot show
+//! is left out or shown without it, with a warning: bits a wildcard picks,
 //! time shifts and transaction filters. Blank rows are left out, and a
 //! comment becomes a group header without rows.
 
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 
 use crate::analog::{Analog, Interpolation, Scale};
+use crate::bit;
 use crate::filter::{FilterRadix, FilterSpec, absolute_path, is_bare};
 use crate::format::Gray;
 use crate::model::{Time, Timescale};
@@ -273,9 +275,7 @@ impl Loss {
     fn message(self, names: &[String]) -> String {
         let list = name_list(names);
         match self {
-            Loss::Combined => {
-                format!("Left out {list}: Weft shows the vectors of the waveform, not ones combined from single bits.")
-            }
+            Loss::Combined => format!("Left out {list}: Weft combines bits named one by one, not by a wildcard."),
             Loss::Shift => format!("Showed {list} without GTKWave's time shift."),
             Loss::Transaction => format!("Showed {list} without GTKWave's transaction filter."),
             Loss::FirstOne => format!("Showed {list} as plain values, not as the first set bit."),
@@ -509,21 +509,41 @@ impl Parser {
         }
         self.stretching = None;
         let f = self.flags;
-        if let Some(vector) = path.strip_prefix(['#', ':']) {
-            let name = vector
-                .strip_prefix('{')
-                .and_then(|v| v.split_once('}'))
-                .map_or(vector, |(name, _)| name);
-            self.lose(Loss::Combined, name.to_string());
-            // GTKWave reads a group start on a vector it cannot make as a
-            // group header.
-            if f & flag::GRP_BEGIN != 0 {
-                self.groups.push(false);
+        let mut shown = alias.filter(|a| !a.is_empty()).unwrap_or(path).to_string();
+        let mut shifted = self.shifted;
+        let combined = match path.strip_prefix(['#', ':']) {
+            Some(vector) => {
+                let annotated = path.starts_with(':');
+                let (name, bits) = vector
+                    .strip_prefix('{')
+                    .and_then(|v| v.split_once('}'))
+                    .unwrap_or(("", vector));
+                let bits: Vec<&str> = bits.split_whitespace().collect();
+                // `:` gives each bit a time shift and flags after it.
+                let (bits, shifts): (Vec<&str>, Vec<&str>) = if annotated {
+                    bits.chunks(3).map(|c| (c[0], c.get(1).copied().unwrap_or("0"))).unzip()
+                } else {
+                    (bits, Vec::new())
+                };
+                if alias.is_none_or(str::is_empty) && !name.is_empty() {
+                    shown = name.to_string();
+                }
+                shifted |= shifts.iter().any(|s| s.parse::<i64>().unwrap_or(0) != 0);
+                if name.is_empty() || bits.is_empty() || bits.iter().any(|b| b.contains('*')) {
+                    self.lose(Loss::Combined, shown);
+                    // GTKWave reads a group start on a vector it cannot make
+                    // as a group header.
+                    if f & flag::GRP_BEGIN != 0 {
+                        self.groups.push(false);
+                    }
+                    return;
+                }
+                Some(bit::combined_path(name, &bits))
             }
-            return;
-        }
+            None => None,
+        };
         let mut e = SignalEntry {
-            path: path.to_string(),
+            path: combined.unwrap_or_else(|| path.to_string()),
             alias: alias.map(str::to_string).filter(|a| !a.is_empty()),
             depth: self.depth(),
             color,
@@ -576,8 +596,7 @@ impl Parser {
             }
             e.filter = Some(spec);
         }
-        let shown = e.alias.clone().unwrap_or_else(|| path.to_string());
-        if self.shifted {
+        if shifted {
             self.lose(Loss::Shift, shown.clone());
         }
         if f & flag::TTRANSLATED != 0 && self.transaction {
@@ -1008,8 +1027,10 @@ top.cpu.offset[11:0]
         let text = "\
 @22
 #{top.bus[3:0]} top.bus[3] top.bus[2] top.bus[1] top.bus[0]
-+{nibble} #{top.a[1:0]} top.a[1] top.a[0]
++{nibble} #{top.a[1:0]} top.a[1] (7)top.x[7:0]
 :{top.b[1:0]} top.b[1] 0 0 top.b[0] 0 0
+:{top.c[1:0]} top.c[1] -2 0 top.c[0] 0 0
+#{top.w[1:0]} top.w*
 @28
 (0)top.data[7:0]
 +{msb} (7)top.data[7:0]
@@ -1036,6 +1057,10 @@ top.r2b
         assert_eq!(
             paths,
             [
+                "#{top.bus[3:0]} top.bus[3] top.bus[2] top.bus[1] top.bus[0]",
+                "#{top.a[1:0]} top.a[1] (7)top.x[7:0]",
+                "#{top.b[1:0]} top.b[1] top.b[0]",
+                "#{top.c[1:0]} top.c[1] top.c[0]",
                 "(0)top.data[7:0]",
                 "(7)top.data[7:0]",
                 "top.late[3:0]",
@@ -1046,12 +1071,12 @@ top.r2b
                 "top.r2b"
             ]
         );
+        assert_eq!(import.view.signals[1].alias.as_deref(), Some("nibble"));
         assert_eq!(
             import.warnings,
             [
-                "Left out top.bus[3:0], top.a[1:0] and top.b[1:0]: Weft shows the vectors of the waveform, not ones \
-                 combined from single bits.",
-                "Showed top.late[3:0] and top.later[3:0] without GTKWave's time shift.",
+                "Showed top.c[1:0], top.late[3:0] and top.later[3:0] without GTKWave's time shift.",
+                "Left out top.w[1:0]: Weft combines bits named one by one, not by a wildcard.",
                 "Showed top.axi[63:0] without GTKWave's transaction filter.",
                 "Showed top.ffo[7:0] as plain values, not as the first set bit.",
                 "Showed top.r2b as real values, not as bits.",
