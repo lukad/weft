@@ -6,6 +6,14 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.3.1](https://github.com/lukad/weft/compare/v0.3.0...v0.3.1) (2026-12-08)
+
+### Bug Fixes
+
+* give focus back to the waves when a dialog's restore target is gone
+* leave the signal search with escape
+* select the row above after backspace and the row below after delete
+
 ## [v0.3.0](https://github.com/lukad/weft/compare/v0.2.0...v0.3.0) (2026-12-08)
 
 ### Features
