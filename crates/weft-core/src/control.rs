@@ -31,7 +31,7 @@ use crate::viewport::Span;
 
 /// Bumped on every change a client or server of the previous version would
 /// misread.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {

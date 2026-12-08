@@ -141,9 +141,9 @@ for line in sys.stdin:
         print(flush=True)  # no name, the value shows as a number
 ```
 
-- Values go out in hex unless the filter was started with another radix (`bin`, `oct` or `dec`), with
-  GTKWave's digits: uppercase, and one digit for each four bits, leading zeros included. The row's own
-  format does not change what the filter reads.
+- Values go out in hex unless the filter was started with another radix (`bin`, `oct`, `dec`
+  or `signed`, where 8-bit `FD` goes out as `-3`), with GTKWave's digits: uppercase, and one digit for
+  each four bits, leading zeros included. The row's own format does not change what the filter reads.
   Values with `x` or `z` bits are not sent.
 - Names show once the answers are in, and Weft keeps them, so each value is asked for once. A filter
   has to answer each line right away, so it must flush its output after each answer. Weft sets

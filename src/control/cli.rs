@@ -181,7 +181,7 @@ pub enum Verb {
         /// Rows to show with this filter, by path or glob.
         #[arg(value_name = "ROWS")]
         rows: Vec<String>,
-        /// How values are written to the program: hex, bin, oct or dec.
+        /// How values are written to the program: hex, bin, oct, dec or signed.
         #[arg(long, default_value = "hex", value_parser = parse_radix)]
         radix: FilterRadix,
         /// The name for menus and badges, in place of the program's.
@@ -641,7 +641,7 @@ fn parse_pair(s: &str) -> Result<(String, String), String> {
 }
 
 fn parse_radix(s: &str) -> Result<FilterRadix, String> {
-    FilterRadix::from_key(s).ok_or_else(|| format!("\"{s}\" is not hex, bin, oct or dec"))
+    FilterRadix::from_key(s).ok_or_else(|| format!("\"{s}\" is not hex, bin, oct, dec or signed"))
 }
 
 fn zoom(range: &[String]) -> Result<Command, String> {

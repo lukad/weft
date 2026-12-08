@@ -391,6 +391,7 @@ fn radix_label(radix: FilterRadix) -> &'static str {
         FilterRadix::Bin => "Binary",
         FilterRadix::Oct => "Octal",
         FilterRadix::Dec => "Decimal",
+        FilterRadix::Signed => "Signed",
     }
 }
 

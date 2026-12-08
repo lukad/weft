@@ -17,8 +17,8 @@ use crate::viewport::Viewport;
 
 pub const EXTENSION: &str = "weft";
 /// 2 added groups, row heights and analog rows. 3 added value maps. 4 added
-/// value filters. 5 added decoders.
-pub const VERSION: u32 = 5;
+/// value filters. 5 added decoders. 6 added signed values for filters.
+pub const VERSION: u32 = 6;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewFile {

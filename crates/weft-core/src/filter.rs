@@ -91,10 +91,12 @@ pub enum FilterRadix {
     Bin,
     Oct,
     Dec,
+    /// Signed decimal, as GTKWave writes a row that shows it.
+    Signed,
 }
 
 impl FilterRadix {
-    pub const ALL: [Self; 4] = [Self::Hex, Self::Bin, Self::Oct, Self::Dec];
+    pub const ALL: [Self; 5] = [Self::Hex, Self::Bin, Self::Oct, Self::Dec, Self::Signed];
 
     /// The name used in view files and on the command line.
     pub fn key(self) -> &'static str {
@@ -103,6 +105,7 @@ impl FilterRadix {
             Self::Bin => "bin",
             Self::Oct => "oct",
             Self::Dec => "dec",
+            Self::Signed => "signed",
         }
     }
 
@@ -125,6 +128,7 @@ impl FilterRadix {
                 .collect(),
             Self::Oct => value::format_bits(bits, Radix::Oct),
             Self::Dec => value::format_bits(bits, Radix::Unsigned),
+            Self::Signed => value::format_bits(bits, Radix::Signed),
         })
     }
 }
@@ -1332,6 +1336,9 @@ mod tests {
         assert_eq!(FilterRadix::Bin.text(&v).as_deref(), Some("0000101000000101"));
         assert_eq!(FilterRadix::Oct.text(&v).as_deref(), Some("005005"));
         assert_eq!(FilterRadix::Dec.text(&v).as_deref(), Some("2565"));
+        assert_eq!(FilterRadix::Signed.text(&v).as_deref(), Some("2565"));
+        assert_eq!(FilterRadix::Signed.text(&b("11111101")).as_deref(), Some("-3"));
+        assert_eq!(FilterRadix::Dec.text(&b("11111101")).as_deref(), Some("253"));
         // A width that is not a multiple of four keeps its top digit.
         assert_eq!(FilterRadix::Hex.text(&b("10011")).as_deref(), Some("13"));
         let word = Bits::Word {
@@ -1651,6 +1658,12 @@ mod tests {
         let back: Wrap = toml::from_str(&text).unwrap();
         assert_eq!(back.filter, spec);
         assert_eq!(FilterRadix::from_key("BIN"), Some(FilterRadix::Bin));
+        // Files and the command line name a radix alike.
+        for radix in FilterRadix::ALL.into_iter().filter(|r| *r != FilterRadix::default()) {
+            spec.radix = radix;
+            let text = toml::to_string(&Wrap { filter: spec.clone() }).unwrap();
+            assert!(text.contains(&format!("radix = \"{}\"", radix.key())), "{text}");
+        }
     }
 
     #[test]
