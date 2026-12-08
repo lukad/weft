@@ -8,13 +8,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::*;
+use weft_core::bit;
 use weft_core::control::{self, Command, Match, Reply, RowInfo, RowKind, SignalInfo, SignalValue, TimeArg, TimeValue};
 use weft_core::derive::DecoderSpec;
 use weft_core::format::format_value;
 use weft_core::gtkw;
 use weft_core::mapping::Warning;
 use weft_core::model::EnumMap;
-use weft_core::model::Hierarchy;
+use weft_core::model::{Encoding, Hierarchy};
 use weft_core::view_file::{self, ViewFile};
 use weft_core::{FilterSpec, Format, FormatContext, Radix, SignalId, Time, Value, VarId, Waveform};
 
@@ -563,7 +564,7 @@ fn add(
                 .iter()
                 .filter_map(|(_, i)| match i {
                     OutlineItem::Var(v) => Some(*v),
-                    OutlineItem::Group(_) => None,
+                    OutlineItem::Group(_) | OutlineItem::Bit(..) => None,
                 })
                 .collect();
             let reply = insert(d, &wave, found, all, cx);
@@ -797,15 +798,50 @@ struct Found {
 }
 
 /// Signals come in as they are, scopes as groups like the signal browser
-/// adds them.
+/// adds them, and a bit of a vector, `(3)top.bus[7:0]`, as a bit row.
 fn find(h: &Hierarchy, paths: &[String], recursive: bool) -> Found {
-    let matched = control::match_paths(h, paths);
-    let mut warnings: Vec<String> = matched
-        .unmatched
-        .iter()
-        .map(|p| format!("nothing matches \"{p}\""))
-        .collect();
     let mut items = Vec::new();
+    let mut warnings = Vec::new();
+    // Runs of patterns without bits are matched together, which drops
+    // repeats. `insert` drops the rest.
+    for run in paths.chunk_by(|a, b| is_bit(a) == is_bit(b)) {
+        if !is_bit(&run[0]) {
+            find_signals(h, run, recursive, &mut items, &mut warnings);
+            continue;
+        }
+        for pattern in run {
+            let (i, vector) = bit::split_path(pattern.trim()).expect("a bit path");
+            let Some(var) = h.resolve_path(vector) else {
+                warnings.push(format!("nothing matches \"{vector}\""));
+                continue;
+            };
+            match h.var(var).encoding {
+                Encoding::Bits(w) if i < w && w > 1 => items.push((0, OutlineItem::Bit(var, i))),
+                Encoding::Bits(w) if w > 1 => warnings.push(format!(
+                    "{} has bits 0 to {}, counted from the left",
+                    h.var_path(var),
+                    w - 1
+                )),
+                _ => warnings.push(format!("{} is not a vector of bits", h.var_path(var))),
+            }
+        }
+    }
+    Found { items, warnings }
+}
+
+fn is_bit(pattern: &str) -> bool {
+    bit::split_path(pattern.trim()).is_some()
+}
+
+fn find_signals(
+    h: &Hierarchy,
+    patterns: &[String],
+    recursive: bool,
+    items: &mut Vec<(u8, OutlineItem)>,
+    warnings: &mut Vec<String>,
+) {
+    let matched = control::match_paths(h, patterns);
+    warnings.extend(matched.unmatched.iter().map(|p| format!("nothing matches \"{p}\"")));
     for m in matched.items {
         match m {
             Match::Var(v) => items.push((0, OutlineItem::Var(v))),
@@ -821,7 +857,6 @@ fn find(h: &Hierarchy, paths: &[String], recursive: bool) -> Found {
             }
         }
     }
-    Found { items, warnings }
 }
 
 /// Adds what `find` found in `wave`. A reload in the meantime makes the
@@ -838,8 +873,29 @@ fn insert(d: &mut Document, wave: &Arc<Waveform>, found: Found, all: bool, cx: &
         };
     }
     let shown: HashSet<_> = d.rows.iter().filter_map(Row::var).collect();
-    let items = without_shown(items, shown);
-    let count = items.iter().filter(|(_, i)| matches!(i, OutlineItem::Var(_))).count();
+    // So are bits, which never sit in a group.
+    let mut shown_bits: HashSet<(VarId, u32)> = d
+        .rows
+        .iter()
+        .filter_map(|r| {
+            let s = r.as_signal()?;
+            match s.source {
+                Some(Source::Bit(_, i)) => Some((s.var?, i)),
+                _ => None,
+            }
+        })
+        .collect();
+    let items: Vec<_> = without_shown(items, shown)
+        .into_iter()
+        .filter(|(_, item)| match item {
+            OutlineItem::Bit(v, i) => shown_bits.insert((*v, *i)),
+            _ => true,
+        })
+        .collect();
+    let count = items
+        .iter()
+        .filter(|(_, i)| !matches!(i, OutlineItem::Group(_)))
+        .count();
     if count > LARGE_IMPORT && !all {
         return Reply::error(format!(
             "that adds {} signals and loads every one of them, pass --all to go ahead",
@@ -864,7 +920,7 @@ fn without_shown(items: Vec<(u8, OutlineItem)>, mut shown: HashSet<VarId>) -> Ve
         .into_iter()
         .filter(|(_, item)| match item {
             OutlineItem::Var(v) => shown.insert(*v),
-            OutlineItem::Group(_) => true,
+            OutlineItem::Group(_) | OutlineItem::Bit(..) => true,
         })
         .collect();
     // A group's contents are the items after it that sit deeper.
@@ -874,7 +930,7 @@ fn without_shown(items: Vec<(u8, OutlineItem)>, mut shown: HashSet<VarId>) -> Ve
                 .iter()
                 .take_while(|(d, _)| d > depth)
                 .any(|(_, item)| matches!(item, OutlineItem::Var(_))),
-            (_, OutlineItem::Var(_)) => true,
+            (_, OutlineItem::Var(_) | OutlineItem::Bit(..)) => true,
         })
         .collect();
     items
@@ -936,7 +992,7 @@ mod read_tests {
     use weft_core::control::{Command, Reply, RowKind, TimeArg};
     use weft_core::{OpenOptions, Progress, Radix, Waveform};
 
-    use super::{apply, get, list_signals};
+    use super::{apply, find, get, insert, list_signals};
     use crate::control::ControlRequest;
     use crate::document::{Document, OutlineItem};
 
@@ -993,6 +1049,61 @@ mod read_tests {
 
     fn pair(path: &str, value: Option<&str>) -> (String, Option<String>) {
         (path.to_string(), value.map(str::to_string))
+    }
+
+    #[gpui_kit::test]
+    fn add_takes_bits_of_vectors(cx: &mut TestAppContext) {
+        let doc = open(cx);
+        let paths = [
+            "top.clk",
+            "(0)top.count[7:0]",
+            "(1)top.count",
+            "(9)top.count[7:0]",
+            "(0)top.temp",
+            "(0)top.nope",
+            "top.bus",
+        ]
+        .map(String::from);
+        doc.update(cx, |d, cx| {
+            let wave = d.wave.clone();
+            let found = find(&wave.hierarchy, &paths, false);
+            assert_eq!(
+                found.warnings,
+                [
+                    "top.count[7:0] has bits 0 to 7, counted from the left",
+                    "top.temp is not a vector of bits",
+                    "nothing matches \"top.nope\"",
+                ]
+            );
+            let reply = insert(d, &wave, found, false, cx);
+            assert_eq!(reply.count, Some(4));
+            let shown: Vec<&str> = d.rows.iter().map(|r| r.as_signal().unwrap().path.as_str()).collect();
+            assert_eq!(
+                shown,
+                ["top.clk", "(0)top.count[7:0]", "(1)top.count[7:0]", "top.bus[3:0]"],
+                "in the order asked"
+            );
+            // A bit shows apart from its vector, which can still be added.
+            let found = find(
+                &wave.hierarchy,
+                &paths[1..3]
+                    .iter()
+                    .cloned()
+                    .chain(["top.count".into()])
+                    .collect::<Vec<_>>(),
+                false,
+            );
+            let reply = insert(d, &wave, found, false, cx);
+            assert_eq!(reply.count, Some(1), "the bits shown already do not count");
+            assert_eq!(d.rows.len(), 5);
+            assert_eq!(d.rows[4].as_signal().unwrap().path, "top.count[7:0]");
+            d.build_envelopes(cx);
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| d.build_envelopes(cx));
+        // At 12 ns count is 0xa5, so its left bit is 1.
+        let reply = ask(cx, &doc, get_at(&["(0)top.count[7:0]"], Some("12ns"), None));
+        assert_eq!(values(&reply), [pair("(0)top.count[7:0]", Some("1"))], "{reply:?}");
     }
 
     #[gpui_kit::test]

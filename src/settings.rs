@@ -97,9 +97,30 @@ pub struct AppState {
     /// name, subfolders included. Elsewhere Weft is in restricted mode.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trusted_folders: Vec<PathBuf>,
+    /// Waveforms picked with Locate for view files whose own was not there,
+    /// the latest last.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub located: Vec<Located>,
 }
 
+/// A waveform picked for a view file, both by their real paths.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Located {
+    pub view: PathBuf,
+    pub waveform: PathBuf,
+}
+
+/// How many picked waveforms Weft remembers.
+const LOCATED_LIMIT: usize = 100;
+
 impl AppState {
+    /// The waveform picked for the view file at `view`, if it is still there.
+    pub fn located(&self, view: &Path) -> Option<PathBuf> {
+        let view = real_path(view);
+        let found = self.located.iter().rev().find(|l| l.view == view)?;
+        found.waveform.is_file().then(|| found.waveform.clone())
+    }
+
     /// The trusted folder that holds `folder`, maybe `folder` itself. None
     /// when the folder's real path cannot be found: compared as written, a
     /// path like `/trusted/../elsewhere` would count as inside `/trusted`.
@@ -121,6 +142,11 @@ impl AppState {
 /// `/private/tmp` names the same place.
 pub fn real_folder(folder: &Path) -> PathBuf {
     dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf())
+}
+
+/// The real path of a file, or `path` when it has none.
+fn real_path(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[derive(Clone, Debug)]
@@ -271,6 +297,21 @@ impl Store {
         Self::update_state(cx, |s| {
             s.trusted_folders.retain(|t| !t.starts_with(&folder));
             s.trusted_folders.push(folder);
+        });
+    }
+
+    /// Remembers `waveform` as the one to show the view file at `view` with
+    /// while the waveform the view names is not there.
+    pub fn remember_located(cx: &mut App, view: &Path, waveform: &Path) {
+        let located = Located {
+            view: real_path(view),
+            waveform: real_path(waveform),
+        };
+        Self::update_state(cx, |s| {
+            s.located.retain(|l| l.view != located.view);
+            s.located.push(located);
+            let over = s.located.len().saturating_sub(LOCATED_LIMIT);
+            s.located.drain(..over);
         });
     }
 

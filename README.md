@@ -96,9 +96,11 @@ Open a `.gtkw` save file like a `.weft` view: with File > Open, by dropping it o
 by the path it had when it was saved. When the save file has moved along with it, as in a copied
 project, Weft finds it relative to the save file, as GTKWave does, or else next to it. The same goes for
 translate filter files and processes. When it is not there either, the error has a Locate Dump File...
-button to pick it. To show another dump with the save file, say a new run converted to FST, give both:
-`weft sim.fst view.gtkw`, or drop both on the window. `weft view other.gtkw` applies a save file to the
-open waveform. Signals of the save file that the dump lacks show as missing, and a warning names them.
+button to pick it. Weft remembers the file you pick, and opens the save file with it while the one the
+save file names is missing. To show another dump with the save file, say a new run converted to FST,
+give both: `weft sim.fst view.gtkw`, or drop both on the window. `weft view other.gtkw` applies a save
+file to the open waveform. Signals of the save file that the dump lacks show as missing, and a warning
+names them.
 
 Weft takes over:
 
@@ -356,6 +358,7 @@ weft sim.fst old.gtkw            # shows it with a saved view, .weft or .gtkw
 weft add top.cpu.pc 'top.alu.*'  # exact paths, scopes and globs
 weft add 'top.**.valid'          # ** crosses scopes
 weft add top.cpu --recursive     # a scope as a group, with its nested scopes
+weft add '(0)top.cpu.irq[7:0]'   # one bit, counted from the left, so irq[7]
 weft remove 'top.alu.*'
 weft goto 1.2us                  # times take a unit, or are raw ticks
 weft zoom 1us 2us                # or: weft zoom fit

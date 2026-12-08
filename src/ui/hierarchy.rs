@@ -1049,6 +1049,7 @@ mod tests {
                     let name = match item {
                         OutlineItem::Group(name) => format!("[{name}]"),
                         OutlineItem::Var(v) => h.var(v).name.to_string(),
+                        OutlineItem::Bit(v, i) => weft_core::bit::path(&h.var(v).name, i),
                     };
                     format!("{}{name}", "  ".repeat(depth as usize))
                 })

@@ -81,8 +81,9 @@ enum Unread {
 }
 
 /// Reads the view file at `path`, and which waveform to open with it: `wave`
-/// when given, else the one the view names.
-fn read_view(path: &Path, wave: Option<PathBuf>) -> Result<(PathBuf, OpenView), Unread> {
+/// when given, else the one the view names, else `located`, the one picked
+/// for it before.
+fn read_view(path: &Path, wave: Option<PathBuf>, located: Option<PathBuf>) -> Result<(PathBuf, OpenView), Unread> {
     let (view, imported) = if weft_core::gtkw::is_gtkw(path) {
         let import = weft_core::gtkw::read(path).map_err(|e| Unread::Failed(format!("{e:#}")))?;
         (import.view, Some(import.warnings))
@@ -94,10 +95,12 @@ fn read_view(path: &Path, wave: Option<PathBuf>) -> Result<(PathBuf, OpenView), 
     };
     let name = file_name(path);
     let given = wave.is_some();
-    let wave = match wave.or_else(|| view.waveform_path(path)) {
-        Some(wave) => wave,
-        None if imported.is_some() => return Err(Unread::NoWaveform(format!("{name} names no dump file."))),
-        None => return Err(Unread::NoWaveform(format!("{name} names no waveform."))),
+    let wave = match (wave.or_else(|| view.waveform_path(path)), located) {
+        (Some(wave), _) if given || wave.is_file() => wave,
+        (_, Some(located)) => located,
+        (Some(wave), None) => wave,
+        (None, None) if imported.is_some() => return Err(Unread::NoWaveform(format!("{name} names no dump file."))),
+        (None, None) => return Err(Unread::NoWaveform(format!("{name} names no waveform."))),
     };
     if given && !wave.is_file() {
         return Err(Unread::Failed(format!("{} is not a file", wave.display())));
@@ -319,12 +322,14 @@ impl Workspace {
         if self.loading.is_some() {
             self.control_superseded(&path);
         }
+        let located = Store::global(cx).state.located(&path);
         let task = {
             let path = path.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let read = {
                     let path = path.clone();
-                    cx.background_spawn(async move { read_view(&path, wave) }).await
+                    cx.background_spawn(async move { read_view(&path, wave, located) })
+                        .await
                 };
                 this.update_in(cx, |this, window, cx| {
                     // The waveform's load takes over, or nothing does.
@@ -385,7 +390,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Asks for the waveform to show the view file at `view` with.
+    /// Asks for the waveform to show the view file at `view` with, and
+    /// remembers it for the next time the view opens without its own.
     fn locate_waveform(&mut self, view: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -400,8 +406,11 @@ impl Workspace {
             let Some(wave) = paths.into_iter().next() else {
                 return;
             };
-            this.update_in(cx, |this, window, cx| this.open_view_file(view, Some(wave), window, cx))
-                .ok();
+            this.update_in(cx, |this, window, cx| {
+                Store::remember_located(cx, &view, &wave);
+                this.open_view_file(view, Some(wave), window, cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -1529,4 +1538,26 @@ pub(crate) fn import_warnings(imported: Option<(&Path, &[String])>, window: &mut
         message.push_str(w);
     }
     window.push_notification(Notification::warning(message).id::<ImportToast>().autohide(false), cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Unread, read_view};
+
+    #[test]
+    fn a_view_opens_with_the_waveform_picked_for_it_while_its_own_is_gone() {
+        let dir = std::env::temp_dir().join(format!("weft-workspace-{}-located", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (view, named, picked) = (dir.join("top.gtkw"), dir.join("named.vcd"), dir.join("picked.vcd"));
+        std::fs::write(&view, format!("[dumpfile] \"{}\"\ntop.clk\n", named.display())).unwrap();
+        std::fs::write(&picked, "").unwrap();
+        assert!(matches!(read_view(&view, None, None), Err(Unread::NoWaveform(_))));
+        let (wave, _) = read_view(&view, None, Some(picked.clone())).ok().unwrap();
+        assert_eq!(wave, picked);
+        // Once the dump the save file names is back, it wins.
+        std::fs::write(&named, "").unwrap();
+        let (wave, _) = read_view(&view, None, Some(picked.clone())).ok().unwrap();
+        assert_eq!(wave, named);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

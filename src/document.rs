@@ -372,8 +372,11 @@ impl Row {
     }
 
     /// The variable this row shows, if it is a signal that resolved.
+    /// The variable of the file the row shows, `None` for groups, missing
+    /// signals and rows of bits or decoders.
     pub fn var(&self) -> Option<VarId> {
-        self.as_signal().and_then(|s| s.var)
+        let s = self.as_signal()?;
+        s.var.filter(|_| matches!(s.source, Some(Source::File(_))))
     }
 
     /// The bus width, or `None` for groups, reals, strings and events.
@@ -401,12 +404,14 @@ impl Node for Row {
     }
 }
 
-/// One thing to add: a group, or a variable. Each comes with its depth
-/// relative to where the adding happens.
+/// One thing to add: a group, a variable, or bit `i`, counted from the left,
+/// of a vector. Each comes with its depth relative to where the adding
+/// happens.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutlineItem {
     Group(SharedString),
     Var(VarId),
+    Bit(VarId, u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -823,12 +828,21 @@ impl Document {
     }
 
     fn insert_outline(&mut self, items: &[(u8, OutlineItem)], at: Option<Slot>, cx: &mut Context<Self>) {
-        let plain = items.iter().all(|(_, i)| matches!(i, OutlineItem::Var(_)));
+        let plain = items.iter().all(|(_, i)| !matches!(i, OutlineItem::Group(_)));
         let mut seen: HashSet<VarId> = if plain {
             self.rows.iter().filter_map(Row::var).collect()
         } else {
             HashSet::new()
         };
+        // Bits come only on their own, never in a group, so the ones shown
+        // already are always left out.
+        let sources = self.rows.iter().filter_map(|r| r.as_signal()?.source.as_ref());
+        let mut seen_bits: HashSet<(SignalId, u32)> = sources
+            .filter_map(|s| match *s {
+                Source::Bit(id, i) => Some((id, i)),
+                _ => None,
+            })
+            .collect();
         let slot = at.unwrap_or(Slot {
             at: self.rows.len(),
             depth: 0,
@@ -846,6 +860,14 @@ impl Document {
                 OutlineItem::Group(name) => {
                     let color = self.take_color();
                     self.group_row(name.clone(), color)
+                }
+                OutlineItem::Bit(var, i) => {
+                    let signal = self.wave.hierarchy.var(*var).signal;
+                    if !seen_bits.insert((signal, *i)) {
+                        continue;
+                    }
+                    let color = self.take_color();
+                    self.make_bit_row(*var, *i, Format::new(self.default_radix), color, None)
                 }
             };
             row.depth = slot.depth.saturating_add(*depth);

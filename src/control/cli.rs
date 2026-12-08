@@ -76,9 +76,10 @@ pub struct Args {
 
 #[derive(Subcommand)]
 pub enum Verb {
-    /// Add signals: exact paths, scopes, or globs like 'top.*.valid' and 'top.**.clk'.
+    /// Add signals: exact paths, scopes, globs like 'top.*.valid' and 'top.**.clk', or bits like '(0)top.bus'.
     Add {
-        /// A signal path, a scope path or a glob. Quote globs so the shell leaves them alone.
+        /// A signal path, a scope path, a glob, or (N)VECTOR for bit N of a vector, counted from the
+        /// left. Quote globs and bits so the shell leaves them alone.
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<String>,
         /// Add the nested scopes of a scope as well.
