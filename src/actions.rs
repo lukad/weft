@@ -62,6 +62,8 @@ actions!(
         Ungroup,
         CollapseAllGroups,
         ExpandAllGroups,
+        ExpandBits,
+        CollapseBits,
         ShowMarkers,
         ToggleSidebar,
         CloseWindow,

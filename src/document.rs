@@ -11,7 +11,7 @@ use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{AppContext as _, Context, EventEmitter, SharedString, Task};
 use weft_core::analog::{Analog, Envelope};
 use weft_core::control::{TimeArg, clamp_time, path_matches};
-use weft_core::derive::{self, DecoderSpec, DerivedOutput};
+use weft_core::derive::{self, DecoderSpec, DerivedOutput, DerivedSignal};
 use weft_core::filter::{Filter, FilterEvent, FilterSpec, StartOptions};
 use weft_core::find::{Cancelled, Seek, ValueQuery, find};
 use weft_core::mapping::{ValueMap, Warning};
@@ -89,6 +89,9 @@ pub enum Source {
     /// An output of one of the view's decoders. Boxed, as every row holds
     /// a source and few of them are derived.
     Derived(Arc<Output>),
+    /// Bit `i`, counted from the left, of a vector of the file, see
+    /// [`weft_core::bit`].
+    Bit(SignalId, u32),
 }
 
 /// An output of a decoder, by the names in its path.
@@ -323,6 +326,18 @@ impl SignalRow {
     }
 }
 
+/// A pass over a vector for its bit rows. Dropping it stops the pass.
+struct BitTask {
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for BitTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Envelopes depend on the signal and on how its values read.
 type EnvelopeKey = (Source, Format);
 
@@ -539,6 +554,10 @@ pub struct Document {
     /// Envelopes of the analog rows, and the ones being built.
     envelopes: HashMap<EnvelopeKey, Arc<Envelope>>,
     envelope_tasks: HashMap<EnvelopeKey, Task<()>>,
+    /// The signals of bit rows by vector and bit, and the vectors being
+    /// read for them.
+    bits: HashMap<(SignalId, u32), Arc<DerivedSignal>>,
+    bit_tasks: HashMap<SignalId, BitTask>,
     _search_task: Option<Task<()>>,
     /// The cursor search running, if any.
     seeking: Option<Seeking>,
@@ -598,6 +617,8 @@ impl Document {
             loading: None,
             envelopes: HashMap::new(),
             envelope_tasks: HashMap::new(),
+            bits: HashMap::new(),
+            bit_tasks: HashMap::new(),
             _search_task: None,
             seeking: None,
             value_search: None,
@@ -657,6 +678,7 @@ impl Document {
                 let output = self.decode(&o.decoder)?.state.output(&o.output)?;
                 Some(output.signal.clone() as Arc<dyn SignalData>)
             }
+            Source::Bit(id, i) => Some(self.bits.get(&(*id, *i))?.clone() as Arc<dyn SignalData>),
         }
     }
 
@@ -707,6 +729,7 @@ impl Document {
         let shown = outline::shown(&self.rows, |i| self.is_folded(i));
         self.layout = Layout::build(shown.into_iter().map(|i| (i, self.rows[i].units() as u32)));
         self.prune_envelopes();
+        self.prune_bits();
         self.decoders_stale = true;
     }
 
@@ -907,13 +930,21 @@ impl Document {
 
     fn signal_ids(&self) -> impl Iterator<Item = SignalId> + '_ {
         self.rows.iter().filter_map(|r| match &r.as_signal()?.source {
-            Some(Source::File(id)) => Some(*id),
+            // A bit row reads its vector.
+            Some(Source::File(id) | Source::Bit(id, _)) => Some(*id),
             _ => None,
         })
     }
 
     pub fn is_loading_signals(&self) -> bool {
         self.signal_ids().any(|s| !self.wave.is_loaded(s))
+            || self
+                .rows
+                .iter()
+                .any(|r| match r.as_signal().and_then(|s| s.source.as_ref()) {
+                    Some(Source::Bit(id, i)) => !self.bits.contains_key(&(*id, *i)),
+                    _ => false,
+                })
     }
 
     /// The envelope of an analog row, once it is built.
@@ -921,13 +952,15 @@ impl Document {
         self.envelopes.get(&s.envelope_key()?).cloned()
     }
 
-    /// Builds the envelopes that analog rows in view lack, off the UI
-    /// thread. Rows out of view wait until they scroll in. Call it on every
-    /// frame. It is cheap when there is nothing to build.
+    /// Builds the envelopes that analog rows in view lack, and the signals
+    /// of bit rows, off the UI thread. Rows out of view wait for their
+    /// envelopes until they scroll in. Call it on every frame. It is cheap
+    /// when there is nothing to build.
     pub fn build_envelopes(&mut self, cx: &mut Context<Self>) {
         if self.decoders_stale {
             self.sync_decoders(cx);
         }
+        self.build_bits(cx);
         if self.row_height <= 0.0 {
             return;
         }
@@ -959,6 +992,67 @@ impl Document {
             });
             self.envelope_tasks.insert(key, task);
         }
+    }
+
+    /// Works out the signals bit rows lack, off the UI thread, in one pass
+    /// over each vector for all of its bits. A vector still loading gets
+    /// them on a later call. It is cheap when there is nothing to build.
+    fn build_bits(&mut self, cx: &mut Context<Self>) {
+        let mut wanted: HashMap<SignalId, (u32, Vec<u32>)> = HashMap::new();
+        for s in self.rows.iter().filter_map(Row::as_signal) {
+            let Some(Source::Bit(id, i)) = s.source else {
+                continue;
+            };
+            if self.bits.contains_key(&(id, i)) || self.bit_tasks.contains_key(&id) {
+                continue;
+            }
+            let Some(width) = s.var.and_then(|v| self.wave.hierarchy.var(v).width()) else {
+                continue;
+            };
+            let (_, bits) = wanted.entry(id).or_insert((width, Vec::new()));
+            if !bits.contains(&i) {
+                bits.push(i);
+            }
+        }
+        for (id, (width, bits)) in wanted {
+            let Some(data) = self.wave.signal(id) else {
+                continue;
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = cancel.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let wanted = bits.clone();
+                let signals = cx
+                    .background_spawn(async move { weft_core::bit::extract(data.as_ref(), width, &wanted, &stop) })
+                    .await;
+                this.update(cx, |d, cx| {
+                    d.bit_tasks.remove(&id);
+                    for (i, signal) in bits.into_iter().zip(signals.into_iter().flatten()) {
+                        d.bits.insert((id, i), Arc::new(signal));
+                    }
+                    cx.notify();
+                })
+                .ok();
+            });
+            self.bit_tasks.insert(id, BitTask { cancel, _task: task });
+        }
+    }
+
+    /// Drops the bit signals no row shows any more.
+    fn prune_bits(&mut self) {
+        if self.bits.is_empty() && self.bit_tasks.is_empty() {
+            return;
+        }
+        let used: HashSet<(SignalId, u32)> = self
+            .rows
+            .iter()
+            .filter_map(|r| match r.as_signal()?.source {
+                Some(Source::Bit(id, i)) => Some((id, i)),
+                _ => None,
+            })
+            .collect();
+        self.bits.retain(|k, _| used.contains(k));
+        self.bit_tasks.retain(|id, _| used.iter().any(|(v, _)| v == id));
     }
 
     /// Drops the envelopes no row draws with any more. Dropping a task
@@ -1266,6 +1360,123 @@ impl Document {
                 f(s);
             }
         });
+    }
+
+    // Bit rows -------------------------------------------------------------
+
+    /// Whether `ix` is a vector of the file that bit rows can show.
+    pub fn can_expand(&self, ix: usize) -> bool {
+        self.rows[ix]
+            .as_signal()
+            .is_some_and(|s| matches!(s.source, Some(Source::File(_))) && s.width().is_some_and(|w| w > 1))
+    }
+
+    /// How many rows of bits of the vector at `ix` follow it, at its level.
+    pub fn bit_rows_after(&self, ix: usize) -> usize {
+        let Some(Some(Source::File(id))) = self.rows[ix].as_signal().map(|s| &s.source) else {
+            return 0;
+        };
+        let depth = self.rows[ix].depth;
+        self.rows[ix + 1..]
+            .iter()
+            .take_while(|r| {
+                r.depth == depth
+                    && matches!(r.as_signal().and_then(|s| s.source.as_ref()), Some(Source::Bit(v, _)) if v == id)
+            })
+            .count()
+    }
+
+    /// Shows each bit of the vectors `edit_rows` reaches in a row of its
+    /// own after the vector, from the left bit on, as GTKWave's Expand
+    /// does. A vector whose bits follow it already keeps them.
+    pub fn expand_bits(&mut self, row: RowId) {
+        self.undoable(|d| {
+            let hit = d.targets(row, false);
+            d.expand_where(&hit);
+        });
+    }
+
+    pub fn expand_selected_bits(&mut self) {
+        self.undoable(|d| {
+            let hit: Vec<bool> = d.rows.iter().map(|r| r.selected).collect();
+            d.expand_where(&hit);
+        });
+    }
+
+    fn expand_where(&mut self, hit: &[bool]) {
+        let ids: Vec<RowId> = (0..self.rows.len())
+            .filter(|&ix| hit[ix] && self.can_expand(ix) && self.bit_rows_after(ix) == 0)
+            .map(|ix| self.rows[ix].id)
+            .collect();
+        for id in ids {
+            let Some(ix) = self.index_of(id) else {
+                continue;
+            };
+            let vector = self.rows[ix].clone();
+            let Some(s) = vector.as_signal() else {
+                continue;
+            };
+            let (Some(var), Some(width)) = (s.var, s.width()) else {
+                continue;
+            };
+            let bits: Vec<Row> = (0..width)
+                .map(|i| {
+                    let mut row = self.make_bit_row(var, i, s.format, vector.color, None);
+                    row.depth = vector.depth;
+                    row
+                })
+                .collect();
+            self.rows.splice(ix + 1..ix + 1, bits);
+        }
+    }
+
+    /// Takes away the bit rows of the vectors `edit_rows` reaches, and the
+    /// bit rows next to those it reaches.
+    pub fn collapse_bits(&mut self, row: RowId) {
+        self.undoable(|d| {
+            let hit = d.targets(row, false);
+            d.collapse_where(&hit);
+        });
+    }
+
+    pub fn collapse_selected_bits(&mut self) {
+        self.undoable(|d| {
+            let hit: Vec<bool> = d.rows.iter().map(|r| r.selected).collect();
+            d.collapse_where(&hit);
+        });
+    }
+
+    fn collapse_where(&mut self, hit: &[bool]) {
+        let bit_of = |r: &Row| match r.as_signal()?.source {
+            Some(Source::Bit(id, _)) => Some((id, r.depth)),
+            _ => None,
+        };
+        let mut gone = vec![false; self.rows.len()];
+        for ix in (0..self.rows.len()).filter(|&ix| hit[ix]) {
+            let n = self.bit_rows_after(ix);
+            gone[ix + 1..ix + 1 + n].fill(true);
+            if let Some(bit) = bit_of(&self.rows[ix]) {
+                let same = |j: &usize| bit_of(&self.rows[*j]) == Some(bit);
+                let start = (0..ix).rev().take_while(same).last().unwrap_or(ix);
+                let end = (ix..self.rows.len()).take_while(same).last().unwrap_or(ix);
+                gone[start..=end].fill(true);
+                // The vector stays selected in place of its bits.
+                if let Some(v) = start.checked_sub(1).filter(|&v| self.bit_rows_after(v) > 0) {
+                    self.rows[v].selected = true;
+                }
+            }
+        }
+        if !gone.contains(&true) {
+            return;
+        }
+        let mut i = 0;
+        self.rows.retain(|_| {
+            i += 1;
+            !gone[i - 1]
+        });
+        self.anchor = None;
+        self.lead = None;
+        self.scroll_y = self.scroll_y.min(self.max_scroll());
     }
 
     // Groups ---------------------------------------------------------------
@@ -2007,7 +2218,11 @@ impl Document {
     }
 
     fn missing_row(&mut self, path: String, format: Format, color: u8, alias: Option<SharedString>) -> Row {
-        let name = path.rsplit('.').next().unwrap_or(&path).to_string();
+        let last = |p: &str| p.rsplit('.').next().unwrap_or(p).to_string();
+        let name = match weft_core::bit::split_path(&path) {
+            Some((i, vector)) => weft_core::bit::path(&last(vector), i),
+            None => last(&path),
+        };
         Row {
             id: self.next_id(),
             name: name.into(),
@@ -2071,10 +2286,31 @@ impl Document {
             }
             return row;
         }
+        if let Some((i, vector)) = weft_core::bit::split_path(path) {
+            let var = self.wave.hierarchy.resolve_path(vector);
+            return match var.map(|v| self.wave.hierarchy.var(v).encoding) {
+                Some(Encoding::Bits(w)) if i < w && w > 1 => self.make_bit_row(var.unwrap(), i, format, color, alias),
+                _ => self.missing_row(path.to_string(), format, color, alias),
+            };
+        }
         match self.wave.hierarchy.resolve_path(path) {
             Some(var) => self.make_row(var, format, color, alias),
             None => self.missing_row(path.to_string(), format, color, alias),
         }
+    }
+
+    /// A row for bit `i`, counted from the left, of the vector `var`.
+    fn make_bit_row(&mut self, var: VarId, i: u32, format: Format, color: u8, alias: Option<SharedString>) -> Row {
+        let mut row = self.make_row(var, format, color, alias);
+        let v = self.wave.hierarchy.var(var);
+        row.name = weft_core::bit::name(v, i).into();
+        if let Some(s) = row.as_signal_mut() {
+            s.source = Some(Source::Bit(v.signal, i));
+            s.path = weft_core::bit::path(&s.path, i);
+            s.encoding = Encoding::Bits(1);
+            s.enum_map = None;
+        }
+        row
     }
 
     /// Swaps in a fresh load of the file, keeping rows, markers and zoom.
@@ -2083,6 +2319,8 @@ impl Document {
         self.wave_gen += 1;
         self.envelopes.clear();
         self.envelope_tasks.clear();
+        self.bits.clear();
+        self.bit_tasks.clear();
         // Decoders run again on the new data, as `load_signals` starts them.
         self.decodes.clear();
         let old = std::mem::take(&mut self.rows);
@@ -3957,6 +4195,60 @@ mod tests {
         let vars = wave.hierarchy.var_ids().collect();
         let doc = cx.new(|cx| Document::new("basic.vcd".into(), wave, Radix::Hex, cx));
         (doc, vars)
+    }
+
+    #[gpui_kit::test]
+    fn a_vector_expands_into_bit_rows_that_last(cx: &mut TestAppContext) {
+        let (doc, _) = open(cx);
+        doc.update(cx, |d, cx| {
+            let count = d.wave.hierarchy.resolve_path("top.count[7:0]").unwrap();
+            d.add_vars(&[count], None, cx);
+            d.rows[0].selected = true;
+            d.expand_selected_bits();
+            let names: Vec<&str> = d.rows.iter().map(|r| r.name.as_ref()).collect();
+            assert_eq!(names[..3], ["count[7:0]", "count[7]", "count[6]"]);
+            assert_eq!(names.len(), 9);
+            assert_eq!(d.rows[8].name.as_ref(), "count[0]");
+            assert_eq!(d.rows[1].as_signal().unwrap().path, "(0)top.count[7:0]");
+            assert_eq!(d.bit_rows_after(0), 8);
+            // Again, a vector keeps the bits it has.
+            d.expand_selected_bits();
+            assert_eq!(d.rows.len(), 9);
+            // The vector is still loading, so the bits wait for a later frame.
+            d.build_envelopes(cx);
+            assert!(d.is_loading_signals());
+        });
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| d.build_envelopes(cx));
+        cx.run_until_parked();
+        doc.update(cx, |d, cx| {
+            let levels = |d: &Document, ix: usize| -> Vec<(u64, char)> {
+                let s = d.signal(&d.rows[ix]).expect("built");
+                (0..s.change_count())
+                    .map(|k| (s.time_at(k), s.value(k).as_logic().unwrap().to_char()))
+                    .collect()
+            };
+            // 0, then 1 and a5 at 10, where the last counts, then ff at 20.
+            assert_eq!(levels(d, 1), [(0, '0'), (10, '1')], "count[7]");
+            assert_eq!(levels(d, 2), [(0, '0'), (20, '1')], "count[6]");
+            assert!(!d.is_loading_signals());
+
+            // A view keeps them, and one for another vector shows it missing.
+            let mut view = d.to_view_file();
+            view.signals[8].path = "(9)top.count[7:0]".into();
+            d.apply_view(&view, cx);
+            assert_eq!(d.rows[1].name.as_ref(), "count[7]");
+            assert_eq!(d.rows[8].as_signal().unwrap().source, None);
+            assert_eq!(d.rows[8].name.as_ref(), "(9)count[7:0]");
+
+            // Collapsing on a bit row takes them all away and selects the vector.
+            d.rows[3].selected = true;
+            d.collapse_selected_bits();
+            assert_eq!(d.rows.len(), 2, "the missing one stays");
+            assert!(d.rows[0].selected);
+            assert!(d.undo(cx));
+            assert_eq!(d.rows.len(), 9);
+        });
     }
 
     #[gpui_kit::test]

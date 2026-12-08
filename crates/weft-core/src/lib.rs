@@ -3,6 +3,7 @@
 //! Nothing in this crate depends on the UI, so it builds and tests quickly.
 
 pub mod analog;
+pub mod bit;
 pub mod control;
 pub mod derive;
 pub mod filter;

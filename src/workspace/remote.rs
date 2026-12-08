@@ -371,15 +371,15 @@ fn get(
         (None, Some(t)) => t,
         (None, None) => return request.answer(Reply::error("the cursor is not placed, ask for a time like @1us")),
     };
-    // Without paths every signal row is read. Rows of decoder outputs
-    // match here, as the file does not have them.
+    // Without paths every signal row is read. Rows of decoder outputs and
+    // of bits match here, as the file does not have them.
     let rows: Vec<(RowId, &SignalRow)> = d
         .rows
         .iter()
         .filter_map(|r| Some((r.id, r.as_signal()?)))
         .filter(|(_, s)| {
             paths.is_empty()
-                || matches!(s.source, Some(Source::Derived(_)))
+                || matches!(s.source, Some(Source::Derived(_) | Source::Bit(..)))
                     && paths.iter().any(|p| control::path_matches(p, &s.path))
         })
         .collect();
@@ -475,7 +475,11 @@ fn read_values(
             Target::Var(v) => {
                 let var = h.var(v);
                 // The first row that shows the signal says how.
-                let row = d.rows.iter().filter_map(Row::as_signal).find(|s| s.var == Some(v));
+                let row = d
+                    .rows
+                    .iter()
+                    .filter_map(Row::as_signal)
+                    .find(|s| s.var == Some(v) && matches!(s.source, Some(Source::File(_))));
                 (h.var_path(v), row, d.wave.signal(var.signal), var.enum_map.as_deref())
             }
             Target::Row(id) => {

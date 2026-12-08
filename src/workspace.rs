@@ -1309,6 +1309,8 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ExpandAllGroups, _, cx| this.with_doc(cx, |d| d.set_all_collapsed(false))),
             )
+            .on_action(cx.listener(|this, _: &ExpandBits, _, cx| this.with_doc(cx, |d| d.expand_selected_bits())))
+            .on_action(cx.listener(|this, _: &CollapseBits, _, cx| this.with_doc(cx, |d| d.collapse_selected_bits())))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if let Some(path) = paths.paths().first() {
                     this.open_path(path.clone(), window, cx);

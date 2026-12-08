@@ -24,7 +24,9 @@ use weft_core::value::Unknown;
 use weft_core::{FilterSpec, Format, Radix, VarId};
 
 use crate::actions::*;
-use crate::document::{DecodeState, Document, EditStart, FilterState, NamesChoice, RowId, SelectMode, map_name};
+use crate::document::{
+    DecodeState, Document, EditStart, FilterState, NamesChoice, RowId, SelectMode, Source, map_name,
+};
 use crate::layout::Line;
 use crate::outline::Slot;
 use crate::settings::Store;
@@ -1201,6 +1203,11 @@ fn row_menu(
         .or_else(|| doc.pending_decoder(&row))
         .filter(|n| doc.decoder(n).is_some())
         .map(str::to_string);
+    // A vector's bits, or the bits of the vector a bit row belongs to.
+    let ix = doc.index_of(id);
+    let is_bit = matches!(row.as_signal().and_then(|s| s.source.as_ref()), Some(Source::Bit(..)));
+    let collapses_bits = is_bit || ix.is_some_and(|ix| doc.bit_rows_after(ix) > 0);
+    let expands_bits = !collapses_bits && ix.is_some_and(|ix| doc.can_expand(ix));
     let mut menu = menu;
     if row.is_group() {
         let folded = doc.is_collapsed(id);
@@ -1554,6 +1561,23 @@ fn row_menu(
         .item(PopupMenuItem::new("Group...").on_click(move |_, window, cx| {
             group_view.update(cx, |this, cx| this.group_selection(window, cx));
         }));
+    if collapses_bits {
+        let doc = doc_entity.clone();
+        menu = menu.item(PopupMenuItem::new("Collapse Bits").on_click(move |_, _, cx| {
+            doc.update(cx, |d, cx| {
+                d.collapse_bits(id);
+                cx.notify();
+            });
+        }));
+    } else if expands_bits {
+        let doc = doc_entity.clone();
+        menu = menu.item(PopupMenuItem::new("Expand Bits").on_click(move |_, _, cx| {
+            doc.update(cx, |d, cx| {
+                d.expand_bits(id);
+                cx.notify();
+            });
+        }));
+    }
     if row.is_group() {
         let doc = doc_entity.clone();
         menu = menu.item(PopupMenuItem::new("Ungroup").on_click(move |_, _, cx| {
