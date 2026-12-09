@@ -56,6 +56,8 @@ pub struct Settings {
     /// Remember the signals of each file and restore them when it is reopened.
     pub restore_views: bool,
     pub recent_limit: usize,
+    /// Look for a new release once a day.
+    pub check_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -67,6 +69,7 @@ impl Default for Settings {
             auto_reload: true,
             restore_views: true,
             recent_limit: 12,
+            check_for_updates: true,
         }
     }
 }
@@ -101,6 +104,9 @@ pub struct AppState {
     /// the latest last.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub located: Vec<Located>,
+    /// When Weft last looked for an update, in seconds since 1970.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_update_check: Option<u64>,
 }
 
 /// A waveform picked for a view file, both by their real paths.

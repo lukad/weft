@@ -14,6 +14,11 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 - Remote control: the protocol and path matching are `weft-core::control`. `src/control/` has the socket
   server, instance registry, client and CLI. `src/workspace/remote.rs` applies commands to the open file.
   Bump `control::PROTOCOL` on any change a client or server of the previous version would misread.
+- Updates: `src/update/` finds the latest GitHub release with `self_update`, downloads it and installs it the way
+  this copy was installed (`channel.rs`): the bundle from the DMG on macOS, the installer or the portable `weft.exe`
+  on Windows, the AppImage or the tarball's binary on Linux. Package-manager installs and dev builds never check.
+  Distribution packages built from source can set `WEFT_UPDATE_EXPLANATION` at build time to turn it off with
+  their own text. `release::asset_name` must match the file names the packaging scripts write.
 - `assets/icon/weft.svg`: the app icon, the single source for every icon format. Edit the SVG, never the renders.
 - `xtask/`: build tasks run with `cargo xtask` (alias in `.cargo/config.toml`). `release.rs` holds the
   Conventional Commit parsing and the release task.

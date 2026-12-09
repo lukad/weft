@@ -41,6 +41,21 @@ futures = "0.3"
 notify = "9"
 notify-debouncer-full = "0.8"
 interprocess = "2"
+# Finds and downloads releases on GitHub. ureq with rustls keeps OpenSSL out of the
+# Linux builds, and native-certs trusts the system store, so a company proxy that
+# inspects TLS works too.
+self_update = { version = "1.3", default-features = false, features = [
+    "github",
+    "ureq",
+    "rustls",
+    "native-certs",
+    "archive-zip",
+    "compression-zip-deflate",
+    "archive-tar",
+    "compression-tar-gz",
+] }
+self-replace = "1"
+sha2 = "0.10"
 
 # Lets the windowed release build print to the terminal that started it.
 [target.'cfg(windows)'.dependencies]

@@ -81,6 +81,7 @@ fn menus(cx: &App) -> Vec<Menu> {
     } else {
         menus.push(Menu::new("Weft").items([
             MenuItem::action("About Weft", About),
+            MenuItem::action("Check for Updates...", CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action("Settings...", OpenPreferences),
             MenuItem::separator(),
@@ -150,7 +151,11 @@ fn menus(cx: &App) -> Vec<Menu> {
         ]),
     ]);
     if IN_WINDOW {
-        menus.push(Menu::new("Help").items([MenuItem::action("About Weft", About)]));
+        menus.push(Menu::new("Help").items([
+            MenuItem::action("Check for Updates...", CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::action("About Weft", About),
+        ]));
     } else {
         menus.push(Menu::new("Window").items([]));
     }

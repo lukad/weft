@@ -9,6 +9,7 @@ actions!(
     [
         Quit,
         About,
+        CheckForUpdates,
         Open,
         Reload,
         SaveView,

@@ -11,6 +11,7 @@ use weft_core::Radix;
 
 use crate::actions::{CloseWindow, PREFERENCES_CONTEXT};
 use crate::settings::{Settings, Store, ThemePreference};
+use crate::update::Channel;
 
 type Icon = gpui_kit::assets::IconName;
 
@@ -92,42 +93,59 @@ impl Render for PreferencesView {
 
 fn pages() -> Vec<SettingPage> {
     let defaults = Settings::default();
+    let mut general = SettingPage::new("General").icon(Icon::Palette).group(
+        SettingGroup::new().title("Appearance").items([
+            SettingItem::new(
+                "Theme",
+                SettingField::dropdown(
+                    ThemePreference::ALL
+                        .iter()
+                        .map(|t| (t.key().into(), t.label().into()))
+                        .collect(),
+                    |cx| Store::settings(cx).theme.key().into(),
+                    |key, cx| {
+                        if let Some(theme) = ThemePreference::from_key(&key) {
+                            Store::update_settings(cx, |s| s.theme = theme);
+                        }
+                    },
+                )
+                .default_value(defaults.theme.key()),
+            )
+            .description("Follow the system appearance, or always use light or dark."),
+            SettingItem::new(
+                "Row height",
+                SettingField::number_input(
+                    NumberFieldOptions {
+                        min: 18.0,
+                        max: 48.0,
+                        step: 2.0,
+                    },
+                    |cx| Store::settings(cx).row_height() as f64,
+                    |v, cx| Store::update_settings(cx, |s| s.row_height = v as f32),
+                )
+                .default_value(defaults.row_height as f64),
+            )
+            .description("Height of each waveform row, in points."),
+        ]),
+    );
+    // A copy whose updates come from elsewhere never checks.
+    if Channel::current().checks() {
+        general = general.group(
+            SettingGroup::new().title("Updates").item(
+                SettingItem::new(
+                    "Check for updates",
+                    SettingField::switch(
+                        |cx| Store::settings(cx).check_for_updates,
+                        |v, cx| Store::update_settings(cx, |s| s.check_for_updates = v),
+                    )
+                    .default_value(defaults.check_for_updates),
+                )
+                .description("Look for a new version once a day. Weft asks before it installs one."),
+            ),
+        );
+    }
     vec![
-        SettingPage::new("General").icon(Icon::Palette).group(
-            SettingGroup::new().title("Appearance").items([
-                SettingItem::new(
-                    "Theme",
-                    SettingField::dropdown(
-                        ThemePreference::ALL
-                            .iter()
-                            .map(|t| (t.key().into(), t.label().into()))
-                            .collect(),
-                        |cx| Store::settings(cx).theme.key().into(),
-                        |key, cx| {
-                            if let Some(theme) = ThemePreference::from_key(&key) {
-                                Store::update_settings(cx, |s| s.theme = theme);
-                            }
-                        },
-                    )
-                    .default_value(defaults.theme.key()),
-                )
-                .description("Follow the system appearance, or always use light or dark."),
-                SettingItem::new(
-                    "Row height",
-                    SettingField::number_input(
-                        NumberFieldOptions {
-                            min: 18.0,
-                            max: 48.0,
-                            step: 2.0,
-                        },
-                        |cx| Store::settings(cx).row_height() as f64,
-                        |v, cx| Store::update_settings(cx, |s| s.row_height = v as f32),
-                    )
-                    .default_value(defaults.row_height as f64),
-                )
-                .description("Height of each waveform row, in points."),
-            ]),
-        ),
+        general,
         SettingPage::new("Signals").icon(Icon::AudioWaveform).group(
             SettingGroup::new().title("New signals").item(
                 SettingItem::new(

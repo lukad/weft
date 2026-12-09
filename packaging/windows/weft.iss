@@ -99,3 +99,12 @@ Root: HKA; Subkey: "Software\Classes\.weft"; ValueType: string; ValueName: ""; V
 
 [Run]
 Filename: "{app}\weft.exe"; Description: "{cm:LaunchProgram,Weft}"; Flags: nowait postinstall skipifsilent
+; Weft updates itself by running this installer silently with /LAUNCH=1, which
+; starts the new version once it is in place.
+Filename: "{app}\weft.exe"; Flags: nowait runasoriginaluser; Check: LaunchRequested
+
+[Code]
+function LaunchRequested: Boolean;
+begin
+  Result := ExpandConstant('{param:LAUNCH|0}') = '1';
+end;

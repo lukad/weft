@@ -22,6 +22,7 @@ mod settings;
 mod shell_path;
 mod theme;
 mod ui;
+mod update;
 mod watch;
 mod workspace;
 
@@ -105,6 +106,7 @@ fn main() {
             };
             cx.update(|cx| {
                 let mut server = start_control(workspace.read(cx).instance(), control_tx);
+                update::init(window, cx);
 
                 // Every way out ends here: the menu, the Dock, logging out and
                 // closing the main window. So the session is saved in one place.
