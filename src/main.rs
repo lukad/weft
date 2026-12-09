@@ -79,37 +79,7 @@ fn main() {
         // Started by a build with --no-focus, it opens behind the window in use.
         options.focus = focus;
 
-        let (window, workspace) =
-            match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(window, cx))) {
-                Ok(opened) => opened,
-                Err(e) => {
-                    log::error!("could not open the window: {e:#}");
-                    cx.quit();
-                    return;
-                }
-            };
-
-        let mut server = start_control(workspace.read(cx).instance(), control_tx);
-
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
-        // Every way out ends here: the menu, the Dock, logging out and
-        // closing the main window. So the session is saved in one place.
-        {
-            let workspace = workspace.clone();
-            cx.on_app_quit(move |cx| {
-                save_session(&workspace, cx);
-                // Unregisters, so no one sends commands to a closed window.
-                server.take();
-                // Filters and decoder programs, which may outlive Weft.
-                weft_core::filter::stop_all_programs();
-                // A load cut off by the quit cannot remove its own snapshot.
-                if let Some(paths) = &Store::global(cx).paths {
-                    weft_core::source::close_snapshots(&paths.snapshots);
-                }
-                async {}
-            })
-            .detach();
-        }
         cx.on_action(|_: &actions::About, cx| about::open(cx));
         cx.on_action(|_: &actions::OpenPreferences, cx| preferences::open(cx));
         // The workspace observes the store and applies the new theme.
@@ -121,58 +91,94 @@ fn main() {
             };
             Store::update_settings(cx, |s| s.theme = next);
         });
-        // Weft has one main window. Closing it ends the app, even while
-        // the Settings window is still open.
-        let main_window = window.window_id();
-        cx.on_window_closed(move |cx, closed| {
-            if closed == main_window || cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
 
-        window
-            .update(cx, |_, window, cx| {
-                theme::apply(Store::settings(cx).theme, window, cx);
-                workspace.read(cx).focus_handle(cx).focus(window, cx);
-                if let Some(error) = Store::global(cx).load_error.clone() {
-                    window.push_notification(Notification::warning(error), cx);
-                }
-                workspace.update(cx, |w, cx| w.open_paths(&files, window, cx));
-            })
-            .ok();
-
-        {
-            let workspace = workspace.clone();
-            cx.spawn(async move |cx| {
-                while let Some(request) = control_rx.next().await {
-                    let workspace = workspace.clone();
-                    window
-                        .update(cx, |_, window, cx| {
-                            workspace.update(cx, |w, cx| w.handle_control(request, window, cx));
-                        })
-                        .ok();
-                }
-            })
-            .detach();
-        }
-
+        // The window opens asynchronously, and the rest needs it.
+        let opening = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(window, cx)));
         cx.spawn(async move |cx| {
-            while let Some(urls) = url_rx.next().await {
-                // A waveform and a view handed over together open as one.
-                let paths: Vec<PathBuf> = urls.iter().filter_map(|u| file_url_to_path(u)).collect();
+            let (window, workspace) = match opening.await {
+                Ok(opened) => opened,
+                Err(e) => {
+                    log::error!("could not open the window: {e:#}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+            };
+            cx.update(|cx| {
+                let mut server = start_control(workspace.read(cx).instance(), control_tx);
+
+                // Every way out ends here: the menu, the Dock, logging out and
+                // closing the main window. So the session is saved in one place.
+                {
+                    let workspace = workspace.clone();
+                    cx.on_app_quit(move |cx| {
+                        save_session(&workspace, cx);
+                        // Unregisters, so no one sends commands to a closed window.
+                        server.take();
+                        // Filters and decoder programs, which may outlive Weft.
+                        weft_core::filter::stop_all_programs();
+                        // A load cut off by the quit cannot remove its own snapshot.
+                        if let Some(paths) = &Store::global(cx).paths {
+                            weft_core::source::close_snapshots(&paths.snapshots);
+                        }
+                        async {}
+                    })
+                    .detach();
+                }
+                // Weft has one main window. Closing it ends the app, even while
+                // the Settings window is still open.
+                let main_window = window.window_id();
+                cx.on_window_closed(move |cx, closed| {
+                    if closed == main_window || cx.windows().is_empty() {
+                        cx.quit();
+                    }
+                })
+                .detach();
+
                 window
                     .update(cx, |_, window, cx| {
-                        workspace.update(cx, |w, cx| w.open_paths(&paths, window, cx));
+                        theme::apply(Store::settings(cx).theme, window, cx);
+                        workspace.read(cx).focus_handle(cx).focus(window, cx);
+                        if let Some(error) = Store::global(cx).load_error.clone() {
+                            window.push_notification(Notification::warning(error), cx);
+                        }
+                        workspace.update(cx, |w, cx| w.open_paths(&files, window, cx));
                     })
                     .ok();
-            }
+
+                {
+                    let workspace = workspace.clone();
+                    cx.spawn(async move |cx| {
+                        while let Some(request) = control_rx.next().await {
+                            let workspace = workspace.clone();
+                            window
+                                .update(cx, |_, window, cx| {
+                                    workspace.update(cx, |w, cx| w.handle_control(request, window, cx));
+                                })
+                                .ok();
+                        }
+                    })
+                    .detach();
+                }
+
+                cx.spawn(async move |cx| {
+                    while let Some(urls) = url_rx.next().await {
+                        // A waveform and a view handed over together open as one.
+                        let paths: Vec<PathBuf> = urls.iter().filter_map(|u| file_url_to_path(u)).collect();
+                        window
+                            .update(cx, |_, window, cx| {
+                                workspace.update(cx, |w, cx| w.open_paths(&paths, window, cx));
+                            })
+                            .ok();
+                    }
+                })
+                .detach();
+
+                if focus {
+                    cx.activate(true);
+                }
+            });
         })
         .detach();
-
-        if focus {
-            cx.activate(true);
-        }
     });
 }
 

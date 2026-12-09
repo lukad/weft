@@ -73,8 +73,9 @@ pub fn open(cx: &mut App) {
     )));
     options.is_resizable = false;
     options.is_minimizable = false;
-    match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| AboutView::new(window, cx))) {
-        Ok((handle, view)) => {
+    let opening = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| AboutView::new(window, cx)));
+    cx.spawn(async move |cx| match opening.await {
+        Ok((handle, view)) => cx.update(|cx| {
             cx.set_global(AboutWindow(handle));
             handle
                 .update(cx, |_, window, cx| {
@@ -82,9 +83,10 @@ pub fn open(cx: &mut App) {
                     view.read(cx).focus.clone().focus(window, cx);
                 })
                 .ok();
-        }
+        }),
         Err(e) => log::error!("could not open the About window: {e:#}"),
-    }
+    })
+    .detach();
 }
 
 struct AboutView {

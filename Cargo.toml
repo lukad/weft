@@ -33,7 +33,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 log.workspace = true
-gpui-kit = "=0.12.0"
+gpui-kit = "=0.13.0"
 env_logger = "0.11"
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "7"
@@ -47,7 +47,7 @@ interprocess = "2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
-gpui-kit = { version = "=0.12.0", features = ["test-support"] }
+gpui-kit = { version = "=0.13.0", features = ["test-support"] }
 
 # Only needed when building on Windows, see build.rs.
 [target.'cfg(windows)'.build-dependencies]
