@@ -296,3 +296,23 @@ fn rejects_non_waveforms() {
     );
     assert!(err.is_err());
 }
+
+/// Array elements declared one by one, like `regs[5] [31:0]`, come in as the
+/// members `[5]` of a scope `regs`. Each register holds its own index.
+#[test]
+fn array_elements_resolve_by_index() {
+    let w = open("regs.vcd");
+    let h = &w.hierarchy;
+    for i in [0, 5, 10, 31] {
+        let var = h.resolve_path(&format!("Soc.core.regs.[{i}]")).expect("found");
+        assert_eq!(h.var_path(var), format!("Soc.core.regs.[{i}][31:0]"));
+        assert_eq!(
+            sample(&w, &h.var_path(var), 0, Radix::Unsigned).as_deref(),
+            Some(&*i.to_string())
+        );
+        assert_eq!(h.resolve_path(&format!("Soc.core.regs.[{i}][15:0]")), Some(var));
+    }
+    assert_eq!(h.resolve_path("Soc.core.regs.[32]"), None);
+    assert_eq!(h.resolve_path("Soc.core.regs.[[]5]"), None);
+    assert_eq!(h.resolve_path("Soc.core.regs"), None);
+}

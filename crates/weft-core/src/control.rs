@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::derive::DecoderSpec;
 use crate::filter::FilterSpec;
-use crate::model::{Hierarchy, ScopeId, Time, VarId};
+use crate::model::{self, Hierarchy, ScopeId, Time, VarId};
 use crate::timefmt::TimeFormat;
 use crate::value::Radix;
 use crate::viewport::Span;
@@ -469,15 +469,14 @@ pub fn signals_of(h: &Hierarchy, patterns: &[String], recursive: bool) -> Listed
 pub fn path_matches(pattern: &str, path: &str) -> bool {
     let pattern = pattern.trim();
     if !is_glob(pattern) {
-        let (bare_pattern, bare_path) = (strip_range(pattern), strip_range(path));
-        // A bare name matches the signal with any range, and a range of a
-        // bus any other range of it, as a bus may change width. One bit of
-        // a vector, like `x[3]`, is a signal of its own.
-        let widths = |p: &str, bare: &str| p.len() > bare.len() && p[bare.len()..].contains(':');
-        return pattern == path
-            || bare_pattern == path
-            || pattern == bare_path
-            || (bare_pattern == bare_path && widths(pattern, bare_pattern) && widths(path, bare_path));
+        // An array element in a path, `top.regs.[5]`, may be written as the
+        // dump declares it, `top.regs[5]`.
+        let spelled = || {
+            path.contains(".[")
+                && model::array_spellings(pattern)
+                    .is_some_and(|(_, spellings)| spellings.iter().any(|p| same_signal(p, path)))
+        };
+        return same_signal(pattern, path) || spelled();
     }
     let pat: Vec<&str> = pattern.split('.').collect();
     let segs: Vec<&str> = path.split('.').collect();
@@ -491,8 +490,21 @@ pub fn path_matches(pattern: &str, path: &str) -> bool {
             return false;
         }
     }
-    let leaf_names = [*leaf, strip_range(leaf)];
+    let leaf_names = [*leaf, model::strip_range(leaf)];
     closure(&pat, step(&pat, &states, &leaf_names)).contains(&pat.len())
+}
+
+/// Whether two paths that are not globs name the same signal.
+fn same_signal(pattern: &str, path: &str) -> bool {
+    let (bare_pattern, bare_path) = (strip_path_range(pattern), strip_path_range(path));
+    // A bare name matches the signal with any range, and a range of a bus
+    // any other range of it, as a bus may change width. One bit of a vector,
+    // like `x[3]`, is a signal of its own.
+    let widths = |p: &str, bare: &str| p.len() > bare.len() && p[bare.len()..].contains(':');
+    pattern == path
+        || bare_pattern == path
+        || pattern == bare_path
+        || (bare_pattern == bare_path && widths(pattern, bare_pattern) && widths(path, bare_path))
 }
 
 fn is_glob(pattern: &str) -> bool {
@@ -500,13 +512,11 @@ fn is_glob(pattern: &str) -> bool {
 }
 
 /// `path` without the bit range at its end, as in `data[7:0]`. A bracket
-/// in a scope, as in `gen[0].data`, is part of the scope's name.
-fn strip_range(path: &str) -> &str {
+/// in a scope, as in `gen[0].data`, is part of the scope's name, and so is
+/// an array element's index, as in `regs.[5]`.
+fn strip_path_range(path: &str) -> &str {
     let leaf = path.rfind('.').map_or(0, |i| i + 1);
-    match path[leaf..].rfind('[') {
-        Some(i) if path.ends_with(']') => &path[..leaf + i],
-        _ => path,
-    }
+    &path[..leaf + model::strip_range(&path[leaf..]).len()]
 }
 
 /// Signals whose path matches a glob, depth first in hierarchy order. Walks
@@ -972,6 +982,34 @@ mod tests {
         assert_eq!(var_paths(&h, &matched(&h, &["top.*.pc[31:0]"])), ["top.cpu.pc[31:0]"]);
     }
 
+    /// Array elements declared one by one, as `regs[5] [31:0]`, are the
+    /// members `[0]` to `[11]` of a scope `regs`.
+    #[test]
+    fn array_elements_match_by_index() {
+        let mut b = HierarchyBuilder::new();
+        b.push_scope("top", ScopeKind::Module);
+        b.push_scope("regs", ScopeKind::Module);
+        for i in 0..12 {
+            b.add_var(var(&format!("[{i}]"), i, Some((31, 0))));
+        }
+        b.pop_scope();
+        b.pop_scope();
+        let h = b.finish();
+        let m = matched(
+            &h,
+            &["top.regs.[5]", "top.regs[10]", "top.regs.[1][15:0]", "top.regs[12]"],
+        );
+        assert_eq!(
+            var_paths(&h, &m),
+            ["top.regs.[5][31:0]", "top.regs.[10][31:0]", "top.regs.[1][31:0]"]
+        );
+        assert_eq!(m.unmatched, ["top.regs[12]"]);
+        assert_eq!(
+            var_paths(&h, &matched(&h, &["top.regs.*1]"])),
+            ["top.regs.[1][31:0]", "top.regs.[11][31:0]"]
+        );
+    }
+
     #[test]
     fn repeats_are_dropped_and_order_follows_the_patterns() {
         let h = sample();
@@ -1002,6 +1040,17 @@ mod tests {
         // One bit of a vector is a signal of its own.
         assert!(!path_matches("top.x[3]", "top.x[2]"));
         assert!(path_matches("top.x", "top.x[3]"));
+        // An array element's index is its name, not a bit range.
+        assert!(path_matches("top.regs.[5]", "top.regs.[5][31:0]"));
+        assert!(path_matches("top.regs.[5][15:0]", "top.regs.[5][31:0]"));
+        assert!(!path_matches("top.regs.[5]", "top.regs.[0][31:0]"));
+        assert!(!path_matches("top.regs.[1]", "top.regs.[10][31:0]"));
+        // And may be written as the dump declares it.
+        assert!(path_matches("top.regs[5]", "top.regs.[5][31:0]"));
+        assert!(path_matches("top.regs[5][15:0]", "top.regs.[5][31:0]"));
+        assert!(path_matches("top.mem[2][5]", "top.mem.[2].[5][7:0]"));
+        assert!(!path_matches("top.regs[5]", "top.regs.[0][31:0]"));
+        assert!(!path_matches("top.mem[2][5]", "top.mem.[5].[2][7:0]"));
     }
 
     #[test]

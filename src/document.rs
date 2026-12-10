@@ -4521,6 +4521,39 @@ mod tests {
         });
     }
 
+    /// Rows that name array elements, as Weft writes them and as GTKWave does.
+    #[gpui_kit::test]
+    fn array_elements_are_rows_of_their_own(cx: &mut TestAppContext) {
+        let text = "\
+Soc.core.regs.[5]
+Soc.core.regs[6][31:0]
+Soc.core.regs[7]
+Soc.core.regs.[8][3]
+Soc.core.regs[9][0]
+Soc.core.regs[32]
+";
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/weft-core/tests/data/regs.vcd");
+        let wave = Arc::new(Waveform::open(&path, &OpenOptions::default(), &Progress::new()).unwrap());
+        let doc = cx.new(|cx| Document::new("regs.vcd".into(), wave, Radix::Hex, cx));
+        doc.update(cx, |d, cx| {
+            let view = weft_core::gtkw::parse(text).view;
+            let missing = d.import_view(view, Path::new("regs.gtkw"), cx);
+            assert_eq!(missing.as_deref(), Some("Not in regs.vcd: Soc.core.regs[32]."));
+            let paths: Vec<&str> = d.rows.iter().map(|r| r.as_signal().unwrap().path.as_str()).collect();
+            assert_eq!(
+                paths,
+                [
+                    "Soc.core.regs.[5][31:0]",
+                    "Soc.core.regs.[6][31:0]",
+                    "Soc.core.regs.[7][31:0]",
+                    "(28)Soc.core.regs.[8][31:0]",
+                    "(31)Soc.core.regs.[9][31:0]",
+                    "Soc.core.regs[32]",
+                ]
+            );
+        });
+    }
+
     #[gpui_kit::test]
     fn bits_combine_into_a_vector(cx: &mut TestAppContext) {
         let text = "\

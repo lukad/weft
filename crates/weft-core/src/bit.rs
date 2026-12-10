@@ -48,9 +48,15 @@ pub fn name(var: &Var, i: u32) -> String {
 /// The bit, counted from the left, that `path` names in `var` when it names
 /// one bit, like `top.n[0]` of `top.n[3:0]`. A dump that declares the bits
 /// of a bus one by one, as gate level simulations write them, may come in
-/// as a vector of them.
+/// as a vector of them. The index must follow the vector's name, so an
+/// array element like `top.regs.[5]` is never a bit of itself, while
+/// `top.regs.[5][3]` and `top.regs[5][3]` are bit 3 of it.
 pub fn bit_of(var: &Var, path: &str) -> Option<u32> {
-    let (_, index) = path.strip_suffix(']')?.rsplit_once('[')?;
+    let (vector, index) = path.strip_suffix(']')?.rsplit_once('[')?;
+    let before = vector.strip_suffix(&*var.name)?;
+    if !(before.is_empty() || before.ends_with('.') || var.name.starts_with('[')) {
+        return None;
+    }
     let index: i64 = index.parse().ok()?;
     let (left, right) = var.range?;
     let i = if left >= right { left - index } else { index - left };
@@ -277,6 +283,14 @@ mod tests {
         assert_eq!(bit_of(&var(Some((3, 0))), "top.bus[3:0]"), None, "the whole vector");
         assert_eq!(bit_of(&var(Some((3, 0))), "top.bus"), None);
         assert_eq!(bit_of(&var(None), "top.bus[0]"), None);
+        assert_eq!(bit_of(&var(Some((3, 0))), "top.xbus[0]"), None, "another name");
+        let element = Var {
+            name: "[5]".into(),
+            ..var(Some((3, 0)))
+        };
+        assert_eq!(bit_of(&element, "top.regs.[5]"), None, "the whole element");
+        assert_eq!(bit_of(&element, "top.regs.[5][3]"), Some(0));
+        assert_eq!(bit_of(&element, "top.regs[5][0]"), Some(3));
     }
 
     #[test]

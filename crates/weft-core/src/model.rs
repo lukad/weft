@@ -305,6 +305,47 @@ impl HierarchyBuilder {
     }
 }
 
+/// A signal name without the bit range at its end: `data` for `data[7:0]` and
+/// `x` for `x[3]`. A name that is nothing but brackets, like the array
+/// element `[5]`, keeps them.
+pub fn strip_range(name: &str) -> &str {
+    match name.rfind('[') {
+        Some(i) if i > 0 && name.ends_with(']') => &name[..i],
+        _ => name,
+    }
+}
+
+/// The paths Weft may know an array element or array by, when `path` names
+/// it the way a dump declares it, as `top.mem[2][5]`. Weft makes each index
+/// a member of the array, as in `top.mem.[2].[5]`, but the last brackets may
+/// be a bit range, so the indices become members one at a time from the
+/// left: `top.mem.[2][5]`, then `top.mem.[2].[5]`. Also returns the path of
+/// the outermost array, `top.mem`. `None` when no index follows a name in
+/// the last segment.
+pub fn array_spellings(path: &str) -> Option<(&str, Vec<String>)> {
+    let leaf = path.rfind('.').map_or(0, |i| i + 1);
+    let splits: Vec<usize> = path[leaf..]
+        .match_indices('[')
+        .map(|(i, _)| leaf + i)
+        .filter(|&i| i > leaf)
+        .collect();
+    let first = *splits.first()?;
+    let spellings = (1..=splits.len())
+        .map(|k| {
+            let mut spelled = String::with_capacity(path.len() + k);
+            let mut from = 0;
+            for &at in &splits[..k] {
+                spelled.push_str(&path[from..at]);
+                spelled.push('.');
+                from = at;
+            }
+            spelled.push_str(&path[from..]);
+            spelled
+        })
+        .collect();
+    Some((&path[..first], spellings))
+}
+
 /// Scopes and variables of a loaded waveform.
 #[derive(Clone, Debug, Default)]
 pub struct Hierarchy {
@@ -372,22 +413,50 @@ impl Hierarchy {
         }
     }
 
-    /// Finds a variable by the path [`Hierarchy::var_path`] produces. Falls
-    /// back to a match without the bit range, so a view keeps working when a
-    /// bus changes width.
-    pub fn resolve_path(&self, path: &str) -> Option<VarId> {
+    /// [`Hierarchy::resolve_path`] for paths written as Weft writes them.
+    fn resolve_written_path(&self, path: &str) -> Option<VarId> {
         if let Some(id) = self.path_index.get(path) {
             return Some(*id);
         }
-        let base = path.split_once('[').map_or(path, |(b, _)| b);
-        self.var_ids().find(|&id| {
-            let p = self.var_path(id);
-            p.split_once('[').map_or(p.as_str(), |(b, _)| b) == base
+        // What `path` names in the variable's scope, if it is in that scope.
+        let leaf = |id: VarId| match self.var(id).scope {
+            Some(s) => path.strip_prefix(self.scope_path(s).as_str())?.strip_prefix('.'),
+            None => Some(path),
+        };
+        let find = |name_of: fn(&str) -> &str| {
+            self.var_ids().find(|&id| {
+                path.contains(&*self.var(id).name) && leaf(id).is_some_and(|l| name_of(l) == &*self.var(id).name)
+            })
+        };
+        find(|leaf| leaf).or_else(|| find(strip_range))
+    }
+
+    /// Finds a variable by the path [`Hierarchy::var_path`] produces. Falls
+    /// back to the variable's name without a bit range, and then to the
+    /// name with another range, so a view keeps working when a bus changes
+    /// width. A name may itself end in brackets, like the array element
+    /// `[5]` in `top.regs.[5][31:0]`, so the literal name is tried first.
+    /// An array element is also found by the path the dump declares it
+    /// with, `top.regs[5]`, as GTKWave save files name it.
+    pub fn resolve_path(&self, path: &str) -> Option<VarId> {
+        self.resolve_written_path(path).or_else(|| {
+            let (array, spellings) = array_spellings(path)?;
+            self.resolve_scope_as_written(array)?;
+            spellings.iter().find_map(|p| self.resolve_written_path(p))
         })
     }
 
-    /// Finds a scope by the path [`Hierarchy::scope_path`] produces.
+    /// Finds a scope by the path [`Hierarchy::scope_path`] produces, or by
+    /// the path the dump declares an array with, `top.mem[2]` for
+    /// `top.mem.[2]`.
     pub fn resolve_scope(&self, path: &str) -> Option<ScopeId> {
+        self.resolve_scope_as_written(path).or_else(|| {
+            let (_, spellings) = array_spellings(path)?;
+            self.resolve_scope_as_written(spellings.last()?)
+        })
+    }
+
+    fn resolve_scope_as_written(&self, path: &str) -> Option<ScopeId> {
         let mut segments = path.split('.');
         let named = |ids: &[ScopeId], name: &str| ids.iter().copied().find(|&s| &*self.scope(s).name == name);
         let mut cur = named(&self.top_scopes, segments.next()?)?;
@@ -488,6 +557,74 @@ mod tests {
     fn resolve_ignores_changed_width() {
         let h = sample();
         assert_eq!(h.resolve_path("top.cpu.pc[15:0]"), Some(VarId(1)));
+    }
+
+    #[test]
+    fn width_fallback_stays_in_the_named_scope() {
+        let mut b = HierarchyBuilder::new();
+        b.push_scope("top", ScopeKind::Module);
+        for (i, name) in ["gen[0]", "gen[1]"].into_iter().enumerate() {
+            b.push_scope(name, ScopeKind::Generate);
+            b.add_var(var("data", i as u32, 8, Some((7, 0))));
+            b.pop_scope();
+        }
+        b.pop_scope();
+        let h = b.finish();
+        assert_eq!(h.resolve_path("top.gen[1].data"), Some(VarId(1)));
+        assert_eq!(h.resolve_path("top.gen[1].data[3:0]"), Some(VarId(1)));
+        assert_eq!(h.resolve_path("top.gen[2].data"), None);
+    }
+
+    #[test]
+    fn arrays_are_spelled_with_their_indices_as_members() {
+        let spelled = |p| array_spellings(p).map(|(a, s)| (a.to_string(), s));
+        assert_eq!(
+            spelled("top.regs[5]"),
+            Some(("top.regs".into(), vec!["top.regs.[5]".into()]))
+        );
+        assert_eq!(
+            spelled("top.mem[2][5][7:0]"),
+            Some((
+                "top.mem".into(),
+                vec![
+                    "top.mem.[2][5][7:0]".into(),
+                    "top.mem.[2].[5][7:0]".into(),
+                    "top.mem.[2].[5].[7:0]".into()
+                ]
+            ))
+        );
+        assert_eq!(
+            spelled("top.mem.[2][5]"),
+            Some(("top.mem.[2]".into(), vec!["top.mem.[2].[5]".into()]))
+        );
+        assert_eq!(spelled("top.gen[0].pc"), None);
+        assert_eq!(spelled("top.regs.[5]"), None);
+    }
+
+    #[test]
+    fn array_elements_resolve_as_the_dump_declares_them() {
+        let mut b = HierarchyBuilder::new();
+        b.push_scope("top", ScopeKind::Module);
+        b.add_var(var("pc", 0, 32, Some((31, 0))));
+        b.push_scope("mem", ScopeKind::Array);
+        for (i, outer) in ["[2]", "[3]"].into_iter().enumerate() {
+            b.push_scope(outer, ScopeKind::Array);
+            b.add_var(var("[5]", i as u32 + 1, 8, Some((7, 0))));
+            b.pop_scope();
+        }
+        b.pop_scope();
+        b.pop_scope();
+        let h = b.finish();
+        let path = |p| h.resolve_path(p).map(|v| h.var_path(v));
+        assert_eq!(path("top.mem[3][5]").as_deref(), Some("top.mem.[3].[5][7:0]"));
+        assert_eq!(path("top.mem[3][5][7:0]").as_deref(), Some("top.mem.[3].[5][7:0]"));
+        assert_eq!(path("top.mem.[2][5]").as_deref(), Some("top.mem.[2].[5][7:0]"));
+        assert_eq!(path("top.mem[4][5]"), None);
+        assert_eq!(path("top.mem[2]"), None, "a scope");
+        assert_eq!(path("top.pc[3]").as_deref(), Some("top.pc[31:0]"), "a bit of a vector");
+        let mem2 = h.resolve_scope("top.mem[2]").map(|s| h.scope_path(s));
+        assert_eq!(mem2.as_deref(), Some("top.mem.[2]"));
+        assert_eq!(h.resolve_scope("top.mem[2][5]"), None, "a signal");
     }
 
     #[test]

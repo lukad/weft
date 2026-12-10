@@ -1,0 +1,79 @@
+$date today $end
+$version handwritten array test $end
+$timescale 1ns $end
+$scope module Soc $end
+$scope module core $end
+$var wire 1 ! clk $end
+$var reg 32 " pc [31:0] $end
+$var reg 32 r0 regs[0] [31:0] $end
+$var reg 32 r1 regs[1] [31:0] $end
+$var reg 32 r2 regs[2] [31:0] $end
+$var reg 32 r3 regs[3] [31:0] $end
+$var reg 32 r4 regs[4] [31:0] $end
+$var reg 32 r5 regs[5] [31:0] $end
+$var reg 32 r6 regs[6] [31:0] $end
+$var reg 32 r7 regs[7] [31:0] $end
+$var reg 32 r8 regs[8] [31:0] $end
+$var reg 32 r9 regs[9] [31:0] $end
+$var reg 32 r10 regs[10] [31:0] $end
+$var reg 32 r11 regs[11] [31:0] $end
+$var reg 32 r12 regs[12] [31:0] $end
+$var reg 32 r13 regs[13] [31:0] $end
+$var reg 32 r14 regs[14] [31:0] $end
+$var reg 32 r15 regs[15] [31:0] $end
+$var reg 32 r16 regs[16] [31:0] $end
+$var reg 32 r17 regs[17] [31:0] $end
+$var reg 32 r18 regs[18] [31:0] $end
+$var reg 32 r19 regs[19] [31:0] $end
+$var reg 32 r20 regs[20] [31:0] $end
+$var reg 32 r21 regs[21] [31:0] $end
+$var reg 32 r22 regs[22] [31:0] $end
+$var reg 32 r23 regs[23] [31:0] $end
+$var reg 32 r24 regs[24] [31:0] $end
+$var reg 32 r25 regs[25] [31:0] $end
+$var reg 32 r26 regs[26] [31:0] $end
+$var reg 32 r27 regs[27] [31:0] $end
+$var reg 32 r28 regs[28] [31:0] $end
+$var reg 32 r29 regs[29] [31:0] $end
+$var reg 32 r30 regs[30] [31:0] $end
+$var reg 32 r31 regs[31] [31:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b0 "
+b0 r0
+b1 r1
+b10 r2
+b11 r3
+b100 r4
+b101 r5
+b110 r6
+b111 r7
+b1000 r8
+b1001 r9
+b1010 r10
+b1011 r11
+b1100 r12
+b1101 r13
+b1110 r14
+b1111 r15
+b10000 r16
+b10001 r17
+b10010 r18
+b10011 r19
+b10100 r20
+b10101 r21
+b10110 r22
+b10111 r23
+b11000 r24
+b11001 r25
+b11010 r26
+b11011 r27
+b11100 r28
+b11101 r29
+b11110 r30
+b11111 r31
+#10
+1!
