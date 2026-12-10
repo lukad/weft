@@ -6,6 +6,12 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.4.1](https://github.com/lukad/weft/compare/v0.4.0...v0.4.1) (2026-12-10)
+
+### Bug Fixes
+
+* find array elements by their index
+
 ## [v0.4.0](https://github.com/lukad/weft/compare/v0.3.1...v0.4.0) (2026-12-09)
 
 ### Features
