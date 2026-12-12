@@ -20,6 +20,8 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, v_flex
 use gpui_kit::*;
 
 pub use channel::Channel;
+#[cfg(target_os = "macos")]
+pub(crate) use channel::app_bundle;
 use install::Next;
 use release::{Release, VERSION};
 

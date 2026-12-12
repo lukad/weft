@@ -14,6 +14,7 @@ actions!(
         Minimize,
         Zoom,
         OpenDocs,
+        InstallCommandLineTool,
         About,
         CheckForUpdates,
         Open,

@@ -101,7 +101,7 @@ fn detect(os: &str, exe: &Path, appimage: Option<PathBuf>) -> Channel {
 }
 
 /// `/Applications/Weft.app` for `/Applications/Weft.app/Contents/MacOS/weft`.
-fn app_bundle(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn app_bundle(exe: &Path) -> Option<PathBuf> {
     let contents = exe.parent().filter(|p| p.ends_with("Contents/MacOS"))?.parent()?;
     let bundle = contents.parent()?;
     (bundle.extension()? == "app").then(|| bundle.to_path_buf())

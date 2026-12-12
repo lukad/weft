@@ -11,6 +11,8 @@ mod actions;
 #[cfg(target_os = "linux")]
 mod appimage;
 mod assets;
+#[cfg(target_os = "macos")]
+mod command_line;
 mod control;
 mod document;
 mod history;
@@ -109,6 +111,8 @@ fn main() {
             cx.update(|cx| {
                 let mut server = start_control(workspace.read(cx).instance(), control_tx);
                 update::init(window, cx);
+                #[cfg(target_os = "macos")]
+                command_line::init(window, cx);
 
                 // Every way out ends here: the menu, the Dock, logging out and
                 // closing the main window. So the session is saved in one place.

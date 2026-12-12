@@ -79,9 +79,16 @@ fn menus(cx: &App) -> Vec<Menu> {
             MenuItem::action(quit, Quit),
         ]);
     } else {
-        menus.push(Menu::new("Weft").items([
+        let mut app = vec![
             MenuItem::action("About Weft", About),
             MenuItem::action("Check for Updates...", CheckForUpdates),
+        ];
+        // Only an app bundle has a binary for the link to point at.
+        #[cfg(target_os = "macos")]
+        if crate::command_line::binary().is_some() {
+            app.push(MenuItem::action("Install Command Line Tool...", InstallCommandLineTool));
+        }
+        app.extend([
             MenuItem::separator(),
             MenuItem::action("Settings...", OpenPreferences),
             MenuItem::separator(),
@@ -92,7 +99,8 @@ fn menus(cx: &App) -> Vec<Menu> {
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
             MenuItem::action("Quit Weft", Quit),
-        ]));
+        ]);
+        menus.push(Menu::new("Weft").items(app));
     }
     menus.extend([
         Menu::new("File").items(file),
