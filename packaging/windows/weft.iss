@@ -44,6 +44,8 @@ WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
 ChangesAssociations=yes
+; Tells running programs, Explorer among them, that PATH changed.
+ChangesEnvironment=yes
 CloseApplications=yes
 
 [Tasks]
@@ -52,6 +54,7 @@ Name: "assocvcd"; Description: "Open .vcd waveforms with Weft"; GroupDescription
 Name: "assocfst"; Description: "Open .fst waveforms with Weft"; GroupDescription: "File associations:"
 Name: "assocghw"; Description: "Open .ghw waveforms with Weft"; GroupDescription: "File associations:"
 Name: "assocweft"; Description: "Open .weft views with Weft"; GroupDescription: "File associations:"
+Name: "addtopath"; Description: "Add the weft command to PATH"; GroupDescription: "Command line:"
 
 [Files]
 Source: "{#Root}\target\release\weft.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -107,4 +110,83 @@ Filename: "{app}\weft.exe"; Flags: nowait runasoriginaluser; Check: LaunchReques
 function LaunchRequested: Boolean;
 begin
   Result := ExpandConstant('{param:LAUNCH|0}') = '1';
+end;
+
+// PATH holds {app} while the addtopath task is on: the user's PATH for a
+// per-user install, the system's for an all-users one. Code rather than a
+// [Registry] entry, so the folder is never added twice, an empty PATH gets
+// no stray semicolon, and a reinstall without the task takes it out again.
+const
+  UserEnvironment = 'Environment';
+  SystemEnvironment = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+
+function EnvironmentRoot: Integer;
+begin
+  if IsAdminInstallMode then
+    Result := HKEY_LOCAL_MACHINE
+  else
+    Result := HKEY_CURRENT_USER;
+end;
+
+function EnvironmentKey: String;
+begin
+  if IsAdminInstallMode then
+    Result := SystemEnvironment
+  else
+    Result := UserEnvironment;
+end;
+
+// Path without Dir and without empty entries. Case and a trailing backslash
+// do not count.
+function WithoutDir(Path, Dir: String): String;
+var
+  Rest, Part: String;
+  I: Integer;
+begin
+  Result := '';
+  Rest := Path + ';';
+  while Rest <> '' do
+  begin
+    I := Pos(';', Rest);
+    Part := Copy(Rest, 1, I - 1);
+    Delete(Rest, 1, I);
+    if (Part <> '') and (CompareText(RemoveBackslashUnlessRoot(Part), RemoveBackslashUnlessRoot(Dir)) <> 0) then
+    begin
+      if Result <> '' then
+        Result := Result + ';';
+      Result := Result + Part;
+    end;
+  end;
+end;
+
+procedure SetDirInPath(Dir: String; Wanted: Boolean);
+var
+  Path: String;
+begin
+  if not RegQueryStringValue(EnvironmentRoot, EnvironmentKey, 'Path', Path) then
+  begin
+    if not Wanted then
+      exit;
+    Path := '';
+  end;
+  Path := WithoutDir(Path, Dir);
+  if Wanted then
+  begin
+    if Path <> '' then
+      Path := Path + ';';
+    Path := Path + Dir;
+  end;
+  RegWriteExpandStringValue(EnvironmentRoot, EnvironmentKey, 'Path', Path);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    SetDirInPath(ExpandConstant('{app}'), WizardIsTaskSelected('addtopath'));
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    SetDirInPath(ExpandConstant('{app}'), False);
 end;
