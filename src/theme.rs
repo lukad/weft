@@ -1,7 +1,7 @@
 //! Theme mode handling and the waveform palette derived from it.
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Window, hsla};
+use gpui_kit::{App, Hsla, Window, WindowAppearance, hsla};
 
 use weft_core::MapColor;
 
@@ -12,6 +12,21 @@ pub fn apply(pref: ThemePreference, window: &mut Window, cx: &mut App) {
         ThemePreference::System => Theme::sync_system_appearance(Some(window), cx),
         ThemePreference::Light => Theme::change(ThemeMode::Light, Some(window), cx),
         ThemePreference::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+    }
+}
+
+/// What the appearance button sets: the other look, or Match System when the
+/// other look is the system's. One click away from the system look sticks, and
+/// the click back follows the system again, so trying the other look never
+/// leaves the setting pinned by accident.
+pub fn toggled(dark: bool, system: WindowAppearance) -> ThemePreference {
+    let system_dark = matches!(system, WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    if !dark == system_dark {
+        ThemePreference::System
+    } else if dark {
+        ThemePreference::Light
+    } else {
+        ThemePreference::Dark
     }
 }
 
@@ -120,5 +135,19 @@ impl WaveColors {
             MapColor::Red => hsla(0.0, 0.78, 0.40, 1.0),
             MapColor::Rgb(r, g, b) => gpui_kit::rgb(u32::from_be_bytes([0, r, g, b])).into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_back_to_the_system_look_follows_the_system() {
+        use ThemePreference::*;
+        assert_eq!(toggled(true, WindowAppearance::Dark), Light);
+        assert_eq!(toggled(false, WindowAppearance::Dark), System);
+        assert_eq!(toggled(false, WindowAppearance::VibrantLight), Dark);
+        assert_eq!(toggled(true, WindowAppearance::Light), System);
     }
 }

@@ -1347,6 +1347,10 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Open, window, cx| this.prompt_open(window, cx)))
             .on_action(cx.listener(|this, a: &OpenPath, window, cx| this.open_path(a.path.clone(), window, cx)))
+            .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {
+                let next = theme::toggled(cx.theme().mode.is_dark(), window.appearance());
+                Store::update_settings(cx, |s| s.theme = next);
+            }))
             .on_action(cx.listener(|this, _: &Reload, window, cx| this.reload(window, cx)))
             .on_action(cx.listener(|this, _: &SaveView, window, cx| this.save_view(false, window, cx)))
             .on_action(cx.listener(|this, _: &SaveViewAs, window, cx| this.save_view(true, window, cx)))

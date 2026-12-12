@@ -83,13 +83,11 @@ fn main() {
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
         cx.on_action(|_: &actions::About, cx| about::open(cx));
         cx.on_action(|_: &actions::OpenPreferences, cx| preferences::open(cx));
-        // The workspace observes the store and applies the new theme.
+        // The workspace handles it with its window's appearance, and this is
+        // for a menu click with no window. The workspace observes the store
+        // and applies the new theme.
         cx.on_action(|_: &actions::ToggleTheme, cx| {
-            let next = if cx.theme().mode.is_dark() {
-                settings::ThemePreference::Light
-            } else {
-                settings::ThemePreference::Dark
-            };
+            let next = theme::toggled(cx.theme().mode.is_dark(), cx.window_appearance());
             Store::update_settings(cx, |s| s.theme = next);
         });
 
