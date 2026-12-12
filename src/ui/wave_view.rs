@@ -1927,6 +1927,8 @@ impl Render for WaveView {
         let empty = self.doc.read(cx).rows.is_empty();
         h_flex()
             .id("wave-view")
+            .role(Role::Group)
+            .aria_label("Waves")
             .size_full()
             .bg(theme.background)
             .key_context(WAVES_CONTEXT)

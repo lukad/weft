@@ -33,6 +33,11 @@ pub fn markers_button(
                 .small()
                 .icon(Icon::MapPin)
                 .when(count > 0, |b| b.label(count.to_string()))
+                .accessibility_label(match count {
+                    0 => "Markers".to_string(),
+                    1 => "Markers, 1 marker".to_string(),
+                    n => format!("Markers, {n} markers"),
+                })
                 .tooltip("Markers"),
         )
         .content(move |_, _, cx| markers_list(&doc, cx).into_any_element())

@@ -986,6 +986,7 @@ impl Workspace {
                 .ghost()
                 .small()
                 .icon(icon)
+                .accessibility_label(tip)
                 .tooltip_with_action(tip, action.as_ref(), None)
                 .on_click(move |_, window, cx| {
                     // The title bar zooms or fills the window on a double
@@ -1201,6 +1202,7 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .icon(icon)
+                    .accessibility_label(tip)
                     .tooltip_with_action(tip, &ToggleSidebar, None)
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
             );
