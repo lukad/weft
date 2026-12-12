@@ -87,6 +87,10 @@ fn menus(cx: &App) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
+            MenuItem::action("Hide Weft", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
             MenuItem::action("Quit Weft", Quit),
         ]));
     }
@@ -152,12 +156,16 @@ fn menus(cx: &App) -> Vec<Menu> {
     ]);
     if IN_WINDOW {
         menus.push(Menu::new("Help").items([
+            MenuItem::action("Weft Documentation", OpenDocs),
+            MenuItem::separator(),
             MenuItem::action("Check for Updates...", CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action("About Weft", About),
         ]));
     } else {
-        menus.push(Menu::new("Window").items([]));
+        // macOS lists the open windows under these.
+        menus.push(Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]));
+        menus.push(Menu::new("Help").items([MenuItem::action("Weft Documentation", OpenDocs)]));
     }
     menus
 }

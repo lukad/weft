@@ -1347,6 +1347,8 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Open, window, cx| this.prompt_open(window, cx)))
             .on_action(cx.listener(|this, a: &OpenPath, window, cx| this.open_path(a.path.clone(), window, cx)))
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {
                 let next = theme::toggled(cx.theme().mode.is_dark(), window.appearance());
                 Store::update_settings(cx, |s| s.theme = next);

@@ -81,6 +81,10 @@ fn main() {
         options.focus = focus;
 
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
+        cx.on_action(|_: &actions::Hide, cx| cx.hide());
+        cx.on_action(|_: &actions::HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &actions::ShowAll, cx| cx.unhide_other_apps());
+        cx.on_action(|_: &actions::OpenDocs, cx| cx.open_url(concat!(env!("CARGO_PKG_HOMEPAGE"), "/docs/")));
         cx.on_action(|_: &actions::About, cx| about::open(cx));
         cx.on_action(|_: &actions::OpenPreferences, cx| preferences::open(cx));
         // The workspace handles it with its window's appearance, and this is

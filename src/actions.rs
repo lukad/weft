@@ -8,6 +8,12 @@ actions!(
     weft,
     [
         Quit,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        Zoom,
+        OpenDocs,
         About,
         CheckForUpdates,
         Open,
@@ -176,6 +182,9 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("cmd-g", FindNextValue, None),
             KeyBinding::new("cmd-shift-g", FindPrevValue, None),
             KeyBinding::new("cmd-l", GoToTime, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-alt-h", HideOthers, None),
+            KeyBinding::new("cmd-m", Minimize, None),
         ]);
     } else {
         // As in Windows and Linux editors: F3 finds the next match.
