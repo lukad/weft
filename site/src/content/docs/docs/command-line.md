@@ -5,6 +5,7 @@ description: Drive a running Weft from scripts, Makefiles, editors, test runners
 
 The `weft` command lets scripts, Makefiles, editors and test runners control a running Weft. Each
 command goes to the open window, and `weft FILE` starts Weft if no window is running.
+[Install](/docs/install/#the-weft-command) says how to get the command for each kind of install.
 
 ## Opening files
 

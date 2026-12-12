@@ -44,3 +44,22 @@ paru -S weft-bin
 ```
 
 To build Weft yourself, see [Building from source](/docs/building/).
+
+## The weft command
+
+The [`weft` command](/docs/command-line/) controls a running Weft from a terminal or a script. How you get it
+depends on how you installed Weft:
+
+- Homebrew, the AUR packages and the tarball put `weft` on your PATH. In the tarball it's the `weft` binary.
+- With the DMG, move Weft to Applications, open it and choose :ui[Weft > Install Command Line Tool...]. That links
+  `/usr/local/bin/weft` to the app and asks for an administrator password if the folder needs one. Updates
+  keep the link working. `sudo rm /usr/local/bin/weft` removes it.
+- The Windows installer adds Weft's folder to your PATH unless you untick :ui[Add the weft command to PATH].
+  Open a new terminal afterwards. With the portable zip, add the folder that holds `weft.exe` to your PATH
+  yourself.
+- Give the AppImage a name without a version, which updates keep, and link it into a folder on your PATH:
+
+  ```sh
+  mv Weft-*-linux-x86_64.AppImage Weft.AppImage
+  ln -s "$PWD/Weft.AppImage" ~/.local/bin/weft
+  ```
