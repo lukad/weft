@@ -676,6 +676,49 @@ impl Document {
         TimeFormat::new(self.wave.meta.timescale)
     }
 
+    /// For each row, the scopes to show in front of its name when another
+    /// row in the same group, or at the top level, has the same name. Rows
+    /// with an alias keep the name they were given.
+    pub fn name_prefixes(&self) -> Vec<Option<SharedString>> {
+        let mut prefixes = vec![None; self.rows.len()];
+        // The group each depth is in, while walking down the outline.
+        let mut groups: Vec<usize> = Vec::new();
+        // Rows by their group and name, each with its index and its path.
+        type Siblings<'a> = HashMap<(Option<usize>, &'a str), Vec<(usize, String)>>;
+        let mut siblings: Siblings = HashMap::new();
+        for (ix, row) in self.rows.iter().enumerate() {
+            let depth = row.depth as usize;
+            groups.truncate(depth);
+            let parent = depth.checked_sub(1).and_then(|d| groups.get(d).copied());
+            if row.is_group() {
+                groups.push(ix);
+                continue;
+            }
+            let Some(s) = row.as_signal().filter(|_| row.alias.is_none()) else {
+                continue;
+            };
+            // A bit row is named after its vector, in the vector's scope.
+            let (path, name) = match weft_core::bit::split_path(&s.path) {
+                Some((_, vector)) => (vector, vector.rsplit('.').next().unwrap_or(vector)),
+                None => (s.path.as_str(), row.name.as_ref()),
+            };
+            let Some(scope) = path.strip_suffix(name).and_then(|p| p.strip_suffix('.')) else {
+                continue;
+            };
+            siblings
+                .entry((parent, row.name.as_ref()))
+                .or_default()
+                .push((ix, format!("{scope}.{}", row.name)));
+        }
+        for rows in siblings.values().filter(|rows| rows.len() > 1) {
+            let paths: Vec<&str> = rows.iter().map(|(_, p)| p.as_str()).collect();
+            for ((ix, _), prefix) in rows.iter().zip(weft_core::model::distinct_prefixes(&paths)) {
+                prefixes[*ix] = prefix.map(SharedString::from);
+            }
+        }
+        prefixes
+    }
+
     /// What formatting a row's values needs besides the value.
     pub fn format_context<'a>(&self, row: &'a SignalRow) -> FormatContext<'a> {
         FormatContext {
@@ -4823,6 +4866,34 @@ top.bus[1]
         for &ix in &rows[1..] {
             d.select_row(ix, SelectMode::Toggle);
         }
+    }
+
+    #[gpui_kit::test]
+    fn same_named_rows_show_their_scopes(cx: &mut TestAppContext) {
+        let (doc, _) = open(cx);
+        doc.update(cx, |d, cx| {
+            let h = &d.wave.hierarchy;
+            let vars = ["top.clk", "top.cpu.clk", "top.count[7:0]"].map(|p| h.resolve_path(p).unwrap());
+            d.add_vars(&vars, None, cx);
+            let shown = |d: &Document| -> Vec<Option<String>> {
+                d.name_prefixes()
+                    .into_iter()
+                    .map(|p| p.map(|p| p.to_string()))
+                    .collect()
+            };
+            assert_eq!(shown(d), [Some("top.".into()), Some("cpu.".into()), None]);
+
+            // In a group of its own, the cpu clock has no twin beside it.
+            select(d, &[1]);
+            d.group_selected();
+            assert_eq!(outline(d), ["clk", "[Group 1]", "  clk", "count[7:0]"]);
+            assert_eq!(shown(d), vec![None; 4]);
+            assert!(d.undo(cx));
+
+            // A row the user named keeps that name, and its twin needs no scope.
+            d.rows[0].alias = Some("sys clock".into());
+            assert_eq!(shown(d), [None, None, None]);
+        });
     }
 
     #[gpui_kit::test]

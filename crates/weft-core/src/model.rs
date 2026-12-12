@@ -479,9 +479,57 @@ impl Hierarchy {
     }
 }
 
+/// For dotted paths that end in the same name, the scopes in front of that
+/// name that tell each one apart: the fewest trailing scopes no other path
+/// ends with, like `cpu.` for `top.cpu.state` beside `top.uart0.state`.
+/// `None` for a path with no scope, one that the others match in full, or
+/// one whose only twins are copies of the same path.
+pub fn distinct_prefixes(paths: &[&str]) -> Vec<Option<String>> {
+    let parts: Vec<Vec<&str>> = paths.iter().map(|p| p.split('.').collect()).collect();
+    parts
+        .iter()
+        .map(|p| {
+            let others: Vec<&Vec<&str>> = parts.iter().filter(|q| *q != p).collect();
+            if others.is_empty() {
+                return None;
+            }
+            (2..=p.len()).find_map(|k| {
+                let tail = &p[p.len() - k..];
+                others
+                    .iter()
+                    .all(|q| !q.ends_with(tail))
+                    .then(|| format!("{}.", tail[..k - 1].join(".")))
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefixes_tell_same_named_paths_apart() {
+        let p = |paths: &[&str]| distinct_prefixes(paths);
+        assert_eq!(
+            p(&["top.cpu.state", "top.uart0.state"]),
+            [Some("cpu.".into()), Some("uart0.".into())]
+        );
+        // Only as many scopes as it takes, for each path on its own.
+        assert_eq!(
+            p(&["a.x.s", "b.x.s", "c.y.s"]),
+            [Some("a.x.".into()), Some("b.x.".into()), Some("y.".into())]
+        );
+        // A path that is the tail of another needs every scope it has.
+        assert_eq!(p(&["x.s", "a.x.s"]), [None, Some("a.x.".into())]);
+        assert_eq!(p(&["s", "a.s"]), [None, Some("a.".into())]);
+        // The same signal twice says nothing new.
+        assert_eq!(p(&["a.s", "a.s"]), [None, None]);
+        assert_eq!(
+            p(&["a.s", "a.s", "b.s"]),
+            [Some("a.".into()), Some("a.".into()), Some("b.".into())]
+        );
+    }
 
     fn var(name: &str, signal: u32, width: u32, range: Option<(i64, i64)>) -> Var {
         Var {

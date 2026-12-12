@@ -815,6 +815,7 @@ impl WaveView {
         } else {
             "signals"
         };
+        let prefixes = doc.name_prefixes();
         let mut rows: Vec<AnyElement> = self
             .shown_lines(cx)
             .into_iter()
@@ -949,7 +950,7 @@ impl WaveView {
                                 .truncate()
                                 .when(missing, |d| d.text_color(theme.muted_foreground).italic())
                                 .when(row.alias.is_some(), |d| d.font_semibold())
-                                .child(label),
+                                .child(with_prefix(prefixes[ix].as_ref(), label, theme.muted_foreground)),
                         )
                         .when(missing, |r| {
                             r.child(div().flex_none().text_xs().text_color(colors.x).child("missing"))
@@ -1856,6 +1857,21 @@ pub(crate) fn focus_field(input: &Entity<InputState>, window: &mut Window, cx: &
         i.focus(window, cx);
         i.select_all(window, cx);
     });
+}
+
+/// A row's name, after the scopes that tell it from a twin in a muted color.
+/// One run of text, so a narrow column still truncates it at the end.
+fn with_prefix(prefix: Option<&SharedString>, name: SharedString, muted: Hsla) -> AnyElement {
+    let Some(prefix) = prefix else {
+        return name.into_any_element();
+    };
+    let style = HighlightStyle {
+        color: Some(muted),
+        ..Default::default()
+    };
+    StyledText::new(SharedString::from(format!("{prefix}{name}")))
+        .with_highlights([(0..prefix.len(), style)])
+        .into_any_element()
 }
 
 fn header_cell(theme: &gpui_kit::component::Theme, text: String) -> impl IntoElement {
