@@ -264,6 +264,17 @@ fn run(args: Args) -> Result<Plan, String> {
         }
         return run_verb(verb, selector.as_ref());
     }
+    if let Some(name) = args
+        .file
+        .as_deref()
+        .filter(|f| args.view.is_none() && looks_like_a_command(f))
+    {
+        return Err(format!(
+            "{} is neither a command nor a file. The commands are {}.",
+            name.display(),
+            command_names().join(", ")
+        ));
+    }
     let commands = launch_commands(&args)?;
     let focus = !args.no_focus;
     let (file, view) = waveform_and_view(args.file, args.view)?;
@@ -315,6 +326,27 @@ fn mismatch(instance: &Instance) -> String {
             env!("CARGO_PKG_VERSION")
         )
     }
+}
+
+/// Whether FILE is more likely a mistyped command than a file: a bare name,
+/// with no folder and no extension, that names nothing here.
+fn looks_like_a_command(file: &Path) -> bool {
+    let mut parts = file.components();
+    let bare = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    bare && file.extension().is_none() && !file.exists()
+}
+
+/// The subcommands, as `weft --help` lists them.
+fn command_names() -> Vec<String> {
+    use clap::CommandFactory as _;
+    Args::command()
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set())
+        .map(|c| c.get_name().to_string())
+        .collect()
 }
 
 /// FILE and VIEW, in either order, as the waveform and the view to show it
@@ -952,6 +984,17 @@ mod tests {
         let args = parse(&["./add"]);
         assert_eq!(args.file.as_deref(), Some(Path::new("./add")));
         assert!(matches!(plan(parse(&["sim.fst", "reload"])), Plan::Exit(2)));
+    }
+
+    #[test]
+    fn a_mistyped_command_is_not_opened_as_a_file() {
+        assert!(looks_like_a_command(Path::new("frobnicate")));
+        assert!(matches!(plan(parse(&["frobnicate"])), Plan::Exit(2)));
+        for file in ["sim.fst", "./frobnicate", "out/frobnicate", "Cargo.toml", "src"] {
+            assert!(!looks_like_a_command(Path::new(file)), "{file}");
+        }
+        assert!(command_names().iter().any(|c| c == "add"));
+        assert!(!command_names().iter().any(|c| c == "help"));
     }
 
     #[test]
