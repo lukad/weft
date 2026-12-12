@@ -6,11 +6,32 @@ use crate::model::{Time, TimeUnit, Timescale};
 #[derive(Clone, Copy, Debug)]
 pub struct TimeFormat {
     ts: Option<Timescale>,
+    /// The unit every time is written in, or `None` to pick one per time.
+    unit: Option<TimeUnit>,
 }
+
+/// The least room between two labelled ruler ticks, in pixels.
+const RULER_TICK_PX: f64 = 96.0;
+
+/// The most decimals a time is written with. A ruler unit that would need
+/// more gives way to the time's own unit, which needs fewer.
+const MAX_DECIMALS: i32 = 9;
 
 impl TimeFormat {
     pub fn new(ts: Option<Timescale>) -> Self {
-        Self { ts }
+        Self { ts, unit: None }
+    }
+
+    /// This format with every time in the unit of the ruler at `ticks_per_px`,
+    /// so the cursor, markers and deltas read like the ruler above them.
+    pub fn at_zoom(self, ticks_per_px: f64) -> Self {
+        let unit = self.ts.map(|ts| Self::unit_for(ts, self.ruler_step(ticks_per_px)));
+        Self { unit, ..self }
+    }
+
+    /// The step between labelled ruler ticks at `ticks_per_px`.
+    pub fn ruler_step(&self, ticks_per_px: f64) -> f64 {
+        self.tick_step(ticks_per_px, RULER_TICK_PX)
     }
 
     /// Power of ten of one tick in seconds, including the factor.
@@ -45,8 +66,12 @@ impl TimeFormat {
         let Some(ts) = self.ts else {
             return trim(format!("{t:.3}"));
         };
-        let unit = Self::unit_for(ts, t);
-        let decimals = (unit.exponent() - Self::tick_exponent(ts)).clamp(0, 9) as usize;
+        let decimals_in = |unit: TimeUnit| unit.exponent() - Self::tick_exponent(ts);
+        let unit = match self.unit {
+            Some(unit) if decimals_in(unit) <= MAX_DECIMALS => unit,
+            _ => Self::unit_for(ts, t),
+        };
+        let decimals = decimals_in(unit).clamp(0, MAX_DECIMALS) as usize;
         let v = Self::in_unit(ts, t, unit);
         format!("{} {}", trim(format!("{v:.decimals$}")), unit.label())
     }
@@ -166,6 +191,27 @@ mod tests {
         let f = ps();
         assert_eq!(f.format_tick(1500.0, 500.0), "1500 ps");
         assert_eq!(f.format_tick(15000.0, 5000.0), "15 ns");
+    }
+
+    #[test]
+    fn times_at_a_zoom_take_the_ruler_unit() {
+        let ns = TimeFormat::new(Some(Timescale {
+            factor: 1,
+            unit: TimeUnit::Ns,
+        }));
+        // The review's case: a ruler in ns, a cursor that read 2.571 us.
+        let zoomed = ns.at_zoom(5.0);
+        assert_eq!(zoomed.format_tick(2500.0, zoomed.ruler_step(5.0)), "2500 ns");
+        assert_eq!(zoomed.format(2571), "2571 ns");
+        assert_eq!(zoomed.format_delta(-1500), "-1500 ns");
+        // Zoomed out to a ruler in us, short times stay exact.
+        let wide = ns.at_zoom(50.0);
+        assert_eq!(wide.format_tick(5000.0, wide.ruler_step(50.0)), "5 us");
+        assert_eq!(wide.format(3), "0.003 us");
+        assert_eq!(wide.format(0), "0 us");
+        // A unit that would need more than nine decimals is not used.
+        assert_eq!(ps().at_zoom(1e10).format(1_500), "1.5 ns");
+        assert_eq!(TimeFormat::new(None).at_zoom(5.0).format(7), "7");
     }
 
     #[test]

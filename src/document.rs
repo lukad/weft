@@ -676,6 +676,11 @@ impl Document {
         TimeFormat::new(self.wave.meta.timescale)
     }
 
+    /// [`Self::time_format`] in the unit of the ruler as the view is zoomed.
+    pub fn view_time_format(&self) -> TimeFormat {
+        self.time_format().at_zoom(self.viewport.ticks_per_px)
+    }
+
     /// For each row, the scopes to show in front of its name when another
     /// row in the same group, or at the top level, has the same name. Rows
     /// with an alias keep the name they were given.

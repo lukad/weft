@@ -1207,7 +1207,7 @@ impl Workspace {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
             );
             let doc = doc.read(cx);
-            let tf = doc.time_format();
+            let tf = doc.view_time_format();
             let label = |name: &'static str, value: String| {
                 h_flex()
                     .gap_1()

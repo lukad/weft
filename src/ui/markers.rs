@@ -47,7 +47,7 @@ fn markers_list(doc: &Entity<Document>, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let colors = WaveColors::new(cx);
     let d = doc.read(cx);
-    let tf = d.time_format();
+    let tf = d.view_time_format();
     let cursor = d.cursor;
     let markers = d.markers.clone();
     let mut list = v_flex().w(px(320.)).gap_0p5();

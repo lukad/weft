@@ -296,7 +296,12 @@ fn visible_times(c: &Ctx) -> (Time, Time) {
 // Ruler and grid --------------------------------------------------------------
 
 fn ruler_step(c: &Ctx) -> f64 {
-    c.f.time_format.tick_step(c.f.viewport.ticks_per_px, 96.0)
+    c.f.time_format.ruler_step(c.f.viewport.ticks_per_px)
+}
+
+/// Times on the canvas, in the unit of the ruler.
+fn view_time(c: &Ctx) -> TimeFormat {
+    c.f.time_format.at_zoom(c.f.viewport.ticks_per_px)
 }
 
 fn paint_ruler(c: &Ctx, chips: &RulerChips, window: &mut Window, cx: &mut App) {
@@ -1460,7 +1465,7 @@ fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window
 fn paint_zoom_label(c: &Ctx, a: f32, b: f32, window: &mut Window, cx: &mut App) {
     let (a, b) = (a.min(b), a.max(b));
     let dt = (b - a) as f64 * c.f.viewport.ticks_per_px;
-    let text = c.f.time_format.format_delta(dt.round() as i128);
+    let text = view_time(c).format_delta(dt.round() as i128);
     let w = c.chip_width(&text);
     if w + 4.0 < b - a {
         let chip = Chip {
@@ -1553,7 +1558,7 @@ fn ruler_chips(c: &Ctx) -> RulerChips {
             .map(|t| (t, c.x(t as f64)))
             .filter(|(_, x)| in_view(*x))
             .map(|(t, x)| {
-                let text = c.f.time_format.format(t);
+                let text = view_time(c).format(t);
                 let w = c.chip_width(&text);
                 let chip = Chip {
                     x: (x - w / 2.0).clamp(lane.0, (lane.1 - w).max(lane.0)),
@@ -1595,7 +1600,7 @@ fn ruler_chips(c: &Ctx) -> RulerChips {
                     a = a.max(p.right());
                 }
             }
-            let text = c.f.time_format.format_delta(cur as i128 - base as i128);
+            let text = view_time(c).format_delta(cur as i128 - base as i128);
             let w = c.chip_width(&text);
             let chip = Chip {
                 x: (a + b - w) / 2.0,
