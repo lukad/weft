@@ -113,6 +113,7 @@ fn markers_list(doc: &Entity<Document>, cx: &App) -> impl IntoElement {
                         .ghost()
                         .xsmall()
                         .icon(Icon::Pencil)
+                        .accessibility_label(format!("Rename marker {}", m.name))
                         .tooltip("Rename")
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
@@ -124,6 +125,7 @@ fn markers_list(doc: &Entity<Document>, cx: &App) -> impl IntoElement {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Close)
+                        .accessibility_label(format!("Remove marker {}", m.name))
                         .tooltip("Remove")
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
