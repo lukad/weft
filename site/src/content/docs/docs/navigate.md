@@ -61,6 +61,13 @@ count, the same as [`weft goto`](/docs/command-line/#time-and-markers). You can 
 The shift appears next to the row's name. The edge keys, Find Value, the values at the cursor and
 `weft get` all use the shifted times, and `.weft` views save the shift.
 
+## Bits and slices
+
+:menu[Signal > Expand Bits], also in a bus's menu, shows each bit of the bus in a row of its own, and
+:ui[Collapse Bits] takes them away again. :menu[Signal > Slice Bus...] shows part of a bus in a row of
+its own. Give the bits by the bus's own numbering, like `7:4`, or one bit like `5`. `.weft` views save
+both.
+
 ## Groups
 
 In the waveform area, :kbd[G] groups the selected rows (:menu[Signal > Group Selected Rows]) and
