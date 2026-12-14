@@ -53,6 +53,7 @@ time finer than the timescale goes to the nearest tick.
 | `reload` | |
 | `view` | `path` |
 | `save` | `path` |
+| `export` | `path`, ending in `.png` or `.svg` |
 | `close` | |
 | `quit` | |
 | `map` | `path`, `rows` |

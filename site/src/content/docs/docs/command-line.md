@@ -18,6 +18,7 @@ weft view layout.weft            # applies a saved view to the open file
 weft view old.gtkw               # or a GTKWave save file
 weft save                        # saves the view to its .weft file
 weft save layout.weft            # or to another file, which becomes the view's file
+weft export fail.png             # a picture of every row in the time range on screen, or .svg
 weft reload
 weft sim.fst --no-focus          # opens or reloads behind the window you're working in
 weft                             # opens an empty window
