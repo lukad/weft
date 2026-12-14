@@ -6,6 +6,37 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.5.0](https://github.com/lukad/weft/compare/v0.4.1...v0.5.0) (2026-12-14)
+
+### Breaking Changes
+
+* give the launch flags the command names and no window its own exit code
+* open many windows in one weft
+
+### Features
+
+* add hide, minimize, zoom and documentation menu items
+* install the weft command from the app menu on macOS
+* add the weft command to PATH in the windows installer
+* show every key and mouse control in a help window
+* forget remembered views of waveforms that are gone
+* slice a bus into a row of its own
+* save, close and quit from the command line
+* export the view as an svg or png image
+* open gzipped vcd and ghw files
+
+### Bug Fixes
+
+* name the toolbar buttons for screen readers
+* cli: report a mistyped command instead of opening it as a file
+* tell same-named rows apart by their scopes
+* name the marker list's rename and remove buttons
+
+### Improvements
+
+* go back to match system with the appearance button
+* write view times in the unit of the ruler
+
 ## [v0.4.1](https://github.com/lukad/weft/compare/v0.4.0...v0.4.1) (2026-12-10)
 
 ### Bug Fixes
