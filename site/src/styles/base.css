@@ -229,6 +229,7 @@ main > :is(.hero, .section--hero) {
 }
 @media (min-width: 1024px) and (max-width: 1279px) {
   .nav__bar { gap: var(--s-6); }
+  .nav__actions { gap: var(--s-2); }
   .nav__link { padding: 0 var(--s-2); }
   .nav__link::before { left: var(--s-2); right: var(--s-2); }
   .nav__links { gap: 0; }
@@ -249,7 +250,7 @@ main > :is(.hero, .section--hero) {
   }
   .nav.is-open .nav__links {
     display: flex; flex-direction: column; position: fixed; top: var(--nav); left: 0; right: 0; bottom: 0;
-    padding: var(--s-4) var(--gut) calc(var(--btn-h) * 2 + 56px); background: var(--bg); overflow-y: auto; gap: 0;
+    padding: var(--s-4) var(--gut) calc(48px + var(--btn-h) * 3 + var(--s-2) * 3 + var(--s-4) * 3 + env(safe-area-inset-bottom)); background: var(--bg); overflow-y: auto; gap: 0;
   }
   .nav.is-open .nav__item { display: grid; grid-template-columns: 1fr auto; height: auto; border-bottom: 1px solid var(--line); }
   .nav.is-open .nav__link { height: 56px; padding: 0; font-size: 20px; background: none; }
@@ -279,7 +280,9 @@ main > :is(.hero, .section--hero) {
 }
 @media (scripting: none) and (max-width: 639px) { .nav__links { display: none; } }
 @media (min-width: 1024px) {
-  .nav--centre .nav__bar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
+  /* the links sit in the middle of the bar while both sides have room, and move over rather than run
+     under the actions when they do not */
+  .nav--centre .nav__bar { display: grid; grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr); }
   .nav--centre .nav__actions { grid-column: 3; grid-row: 1; justify-self: end; }
   .nav--centre .nav__logo { grid-column: 1; grid-row: 1; justify-self: start; }
   .nav--centre .nav__links { grid-column: 2; grid-row: 1; justify-content: center; flex: none; }
