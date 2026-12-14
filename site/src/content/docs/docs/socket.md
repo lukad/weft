@@ -48,12 +48,20 @@ time finer than the timescale goes to the nearest tick.
 | `zoom` | `start`, `end` |
 | `zoom_fit` | |
 | `marker` | `time`, `name` |
+| `remove_markers` | `names`, `all` |
+| `baseline` | `time`, left out to clear it |
 | `reload` | |
 | `view` | `path` |
+| `save` | `path` |
+| `close` | |
+| `quit` | |
 | `map` | `path`, `rows` |
 | `filter` | `filter`, `rows` |
 | `decode` | `decoder` |
 | `hello` | describes the window |
+
+A `remove` path ending in `/` removes a group and its rows, like `cpu/` or `core/cpu/`. `close` and
+`quit` reply, then close the connection.
 
 `open` with `new_window` opens the file in a new window of the same Weft, and answers once the file
 is open there. The `new_window` command opens an empty window and answers with it in `instance`.

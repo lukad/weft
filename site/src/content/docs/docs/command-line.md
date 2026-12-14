@@ -16,10 +16,14 @@ weft sim.fst --add top.cpu --recursive  # adds the scope with its nested scopes
 weft sim.fst old.gtkw            # opens it with a saved view, .weft or .gtkw
 weft view layout.weft            # applies a saved view to the open file
 weft view old.gtkw               # or a GTKWave save file
+weft save                        # saves the view to its .weft file
+weft save layout.weft            # or to another file, which becomes the view's file
 weft reload
 weft sim.fst --no-focus          # opens or reloads behind the window you're working in
 weft                             # opens an empty window
 weft list                        # lists the open windows
+weft close                       # closes the window
+weft quit                        # quits Weft
 ```
 
 ## Rows
@@ -30,6 +34,7 @@ weft add 'top.**.valid'          # ** crosses scopes
 weft add top.cpu --recursive     # a scope as a group, with its nested scopes
 weft add '(0)top.cpu.irq[7:0]'   # one bit, counted from the left, so irq[7]
 weft remove 'top.alu.*'
+weft remove core/cpu/            # a group and its rows, named the way weft rows prints it
 ```
 
 ## Time and markers
@@ -38,6 +43,8 @@ weft remove 'top.alu.*'
 weft goto 1.2us                  # a time with a unit, or a number of ticks
 weft zoom 1us 2us                # or: weft zoom fit
 weft marker 3.4us fail
+weft marker --remove fail        # or: weft marker --clear
+weft baseline 1us                # or: weft baseline --clear
 ```
 
 A time finer than the file's timescale goes to the nearest tick, so `1.2345ns` in a 1 ns file is
