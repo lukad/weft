@@ -55,7 +55,7 @@ export default defineConfig({
           items: ['docs/value-maps', 'docs/value-filters', 'docs/project-file', 'docs/folder-trust'],
         },
         { label: 'Decoders', items: ['docs/decoders', 'docs/decoder-programs'] },
-        { label: 'Scripting', items: ['docs/command-line', 'docs/socket'] },
+        { label: 'Scripting', items: ['docs/command-line', 'docs/socket', 'docs/view-files'] },
         { label: 'Development', items: ['docs/building'] },
       ],
     }),

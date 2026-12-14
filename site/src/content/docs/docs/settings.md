@@ -58,7 +58,7 @@ that's unplugged for a while. You can also clear the folder whenever you like.
 default. The file is TOML. It names the signals by their full paths, so it keeps working after the simulation runs
 again. A waveform in the same folder as the view, or below it, is named by a relative path, so you can
 move or share the folder that holds both. Open it like a waveform, pass it to `weft` [on the command line](/docs/command-line/), or check it
-into the repository next to your testbench.
+into the repository next to your testbench. [View files](/docs/view-files/) lists every field.
 
 A view file can name programs, for [value filters](/docs/value-filters/) and
 [decoders](/docs/decoder-programs/). Weft only runs them from folders you trust.
