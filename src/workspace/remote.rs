@@ -53,6 +53,11 @@ impl Workspace {
                 let (path, background) = (path.clone(), *background);
                 self.control_open(path, background, request, window, cx);
             }
+            Command::Close => {
+                request.answer(Reply::ok());
+                window.remove_window();
+            }
+            Command::Quit => crate::windows::quit_for_request(request, cx),
             _ if self.loading.is_some() => self.queued.push(request),
             _ => self.control_file(request, window, cx),
         }
@@ -145,6 +150,20 @@ impl Workspace {
             Command::Get { paths, time, radix } => {
                 let (paths, time, radix) = (paths.clone(), time.clone(), *radix);
                 get(doc, paths, time, radix, request, cx);
+            }
+            Command::Save { path } => {
+                let Some(path) = path.clone().or_else(|| doc.read(cx).view_path.clone()) else {
+                    request.answer(Reply::error("the view has no file yet, give a path to save it to"));
+                    return;
+                };
+                let save = super::save_view_file(&doc, path, cx);
+                cx.spawn(async move |_, _| {
+                    request.answer(match save.await {
+                        Ok(()) => Reply::ok(),
+                        Err(e) => Reply::error(format!("{e:#}")),
+                    });
+                })
+                .detach();
             }
             command => {
                 let reply = doc.update(cx, |d, cx| {
@@ -242,6 +261,14 @@ fn apply(d: &mut Document, command: &Command) -> Result<Reply, String> {
             d.place_marker(t, name.clone().map(Into::into));
         }
         Command::Remove { paths } => return Ok(remove(d, paths)),
+        Command::RemoveMarkers { names, all } => remove_markers(d, names, *all, &mut warnings)?,
+        Command::Baseline { time } => {
+            let t = match time {
+                Some(time) => Some(clamp(d, time.resolve(&d.time_format())?, &mut warnings)),
+                None => None,
+            };
+            d.set_baseline(t);
+        }
         Command::Cursor => {
             let t = d.cursor.ok_or("the cursor is not placed, place it with goto")?;
             return Ok(Reply {
@@ -265,6 +292,9 @@ fn apply(d: &mut Document, command: &Command) -> Result<Reply, String> {
         | Command::View { .. }
         | Command::Signals { .. }
         | Command::Get { .. }
+        | Command::Save { .. }
+        | Command::Close
+        | Command::Quit
         | Command::Reload => {
             return Err("this command is handled elsewhere".into());
         }
@@ -286,17 +316,31 @@ fn clamp(d: &Document, t: Time, warnings: &mut Vec<String>) -> Time {
 fn remove(d: &mut Document, paths: &[String]) -> Reply {
     let mut used = vec![false; paths.len()];
     let mut ids = HashSet::new();
+    // The names of the groups the row is in, outermost first.
+    let mut groups: Vec<&str> = Vec::new();
     for row in &d.rows {
-        let Some(signal) = row.as_signal() else {
-            continue;
-        };
-        for (i, pattern) in paths.iter().enumerate() {
-            if control::path_matches(pattern, &signal.path) {
-                used[i] = true;
-                ids.insert(row.id);
+        groups.truncate(row.depth.into());
+        match row.as_signal() {
+            Some(signal) => {
+                for (i, pattern) in paths.iter().enumerate() {
+                    if control::path_matches(pattern, &signal.path) {
+                        used[i] = true;
+                        ids.insert(row.id);
+                    }
+                }
+            }
+            None => {
+                groups.push(row.alias.as_ref().unwrap_or(&row.name));
+                for (i, pattern) in paths.iter().enumerate() {
+                    if names_group(pattern, &groups) {
+                        used[i] = true;
+                        ids.insert(row.id);
+                    }
+                }
             }
         }
     }
+    let before = d.rows.len();
     let warnings: Vec<String> = paths
         .iter()
         .zip(&used)
@@ -311,10 +355,39 @@ fn remove(d: &mut Document, paths: &[String]) -> Reply {
     }
     d.remove_rows(&ids);
     Reply {
-        count: Some(ids.len()),
+        count: Some(before - d.rows.len()),
         warnings,
         ..Reply::ok()
     }
+}
+
+/// Whether a pattern like `cpu/` or `core/cpu/` names the last group in
+/// `groups`. Its names have to match the end of `groups`.
+fn names_group(pattern: &str, groups: &[&str]) -> bool {
+    let Some(names) = pattern.trim().strip_suffix('/') else {
+        return false;
+    };
+    let names: Vec<&str> = names.split('/').collect();
+    names.len() <= groups.len() && groups[groups.len() - names.len()..] == names[..]
+}
+
+fn remove_markers(d: &mut Document, names: &[String], all: bool, warnings: &mut Vec<String>) -> Result<(), String> {
+    if all {
+        d.clear_markers();
+        return Ok(());
+    }
+    let mut ids = Vec::new();
+    for name in names {
+        match d.markers.iter().find(|m| m.name.as_ref() == name.as_str()) {
+            Some(m) => ids.push(m.id),
+            None => warnings.push(format!("no marker is named \"{name}\"")),
+        }
+    }
+    if ids.is_empty() {
+        return Err("no marker to remove".into());
+    }
+    d.remove_markers(&ids);
+    Ok(())
 }
 
 fn row_info(d: &Document, row: &Row) -> RowInfo {
@@ -1231,5 +1304,92 @@ mod read_tests {
         assert_eq!(rows[1].path.as_deref(), Some("top.cpu.pc[31:0]"));
         assert_eq!((rows[1].depth, rows[1].format.as_deref()), (1, Some("hex")));
         assert_eq!(rows[2].format, None);
+    }
+
+    #[gpui_kit::test]
+    fn remove_takes_groups_by_name(cx: &mut TestAppContext) {
+        let doc = open(cx);
+        doc.update(cx, |d, cx| {
+            let h = &d.wave.hierarchy;
+            let var = |p: &str| OutlineItem::Var(h.resolve_path(p).unwrap());
+            let items = vec![
+                (0, OutlineItem::Group("core".into())),
+                (1, OutlineItem::Group("cpu".into())),
+                (2, var("top.cpu.pc")),
+                (1, var("top.clk")),
+                (0, OutlineItem::Group("cpu".into())),
+                (1, var("top.count")),
+                (0, var("top.bus")),
+            ];
+            d.add_outline(&items, None, cx);
+        });
+        let remove = |paths: &[&str]| Command::Remove {
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        };
+        let names = |cx: &mut TestAppContext| {
+            doc.read_with(cx, |d, _| d.rows.iter().map(|r| r.name.to_string()).collect::<Vec<_>>())
+        };
+
+        let reply = ask(cx, &doc, remove(&["core/cpu/", "nope/"]));
+        assert_eq!(reply.count, Some(2), "the group and its row");
+        assert_eq!(reply.warnings, ["no row matches \"nope/\""]);
+        assert_eq!(names(cx), ["core", "clk", "cpu", "count[7:0]", "bus[3:0]"]);
+        // A group's name alone finds it at any depth.
+        let reply = ask(cx, &doc, remove(&["cpu/", "top.bus"]));
+        assert_eq!(reply.count, Some(3));
+        assert_eq!(names(cx), ["core", "clk"]);
+        assert!(!ask(cx, &doc, remove(&["clk/"])).ok, "a signal is no group");
+    }
+
+    #[gpui_kit::test]
+    fn markers_and_the_baseline_come_and_go(cx: &mut TestAppContext) {
+        let doc = open(cx);
+        let marker = |time: &str, name: &str| Command::Marker {
+            time: time.into(),
+            name: Some(name.into()),
+        };
+        for (time, name) in [("2ns", "a"), ("4ns", "b"), ("6ns", "c")] {
+            assert!(ask(cx, &doc, marker(time, name)).ok);
+        }
+        let markers = |cx: &mut TestAppContext| {
+            doc.read_with(cx, |d, _| {
+                d.markers.iter().map(|m| m.name.to_string()).collect::<Vec<_>>()
+            })
+        };
+        let reply = ask(
+            cx,
+            &doc,
+            Command::RemoveMarkers {
+                names: vec!["a".into(), "c".into(), "z".into()],
+                all: false,
+            },
+        );
+        assert!(reply.ok);
+        assert_eq!(reply.warnings, ["no marker is named \"z\""]);
+        assert_eq!(markers(cx), ["b"]);
+        doc.update(cx, |d, cx| assert!(d.undo(cx)));
+        assert_eq!(markers(cx), ["a", "b", "c"], "one undo brings both back");
+        let none = Command::RemoveMarkers {
+            names: vec!["z".into()],
+            all: false,
+        };
+        assert_eq!(ask(cx, &doc, none).error.as_deref(), Some("no marker to remove"));
+        let all = Command::RemoveMarkers {
+            names: vec![],
+            all: true,
+        };
+        assert!(ask(cx, &doc, all).ok);
+        assert!(markers(cx).is_empty());
+
+        let at = |time: &str| Command::Baseline {
+            time: Some(time.into()),
+        };
+        assert!(ask(cx, &doc, at("5ns")).ok);
+        assert_eq!(doc.read_with(cx, |d, _| d.baseline), Some(5));
+        let past = ask(cx, &doc, at("99ns"));
+        assert_eq!((past.ok, past.warnings.len()), (true, 1), "kept in the file");
+        assert_eq!(doc.read_with(cx, |d, _| d.baseline), Some(20));
+        assert!(ask(cx, &doc, Command::Baseline { time: None }).ok);
+        assert_eq!(doc.read_with(cx, |d, _| d.baseline), None);
     }
 }

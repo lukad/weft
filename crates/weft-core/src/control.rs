@@ -87,6 +87,8 @@ pub enum Command {
         filter: Option<FilterSpec>,
     },
     /// Removes the signal rows whose path matches, see [`path_matches`].
+    /// A pattern ending in `/` removes a group and its rows. `cpu/` matches
+    /// every group named `cpu`, and `core/cpu/` only those inside `core`.
     Remove {
         paths: Vec<String>,
     },
@@ -106,7 +108,30 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// Removes the markers with these names, or all of them with `all`.
+    RemoveMarkers {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        names: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        all: bool,
+    },
+    /// Sets the baseline to `time`, or clears it when `time` is left out.
+    Baseline {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<TimeArg>,
+    },
     Reload,
+    /// Saves the view as a `.weft` file. Without `path` it goes to the
+    /// view's own file, the one it was opened from or last saved to. A
+    /// `path` becomes the view's file, as with Save View As.
+    Save {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
+    },
+    /// Closes the window. Weft replies, then closes the connection.
+    Close,
+    /// Quits Weft. Weft replies, then closes the connection.
+    Quit,
     /// Applies a saved `.weft` view or a GTKWave `.gtkw` save file to the open waveform.
     View {
         path: PathBuf,
@@ -782,6 +807,40 @@ mod tests {
         assert_eq!(decoder.inputs["line"], "top.tx");
         assert_eq!(decoder.params["baud"], crate::derive::ParamValue::Int(9600));
         assert_eq!(decode::<Request>(&encode(&decode_uart)).unwrap(), decode_uart);
+    }
+
+    #[test]
+    fn view_and_window_commands_round_trip() {
+        let all: Request = decode(r#"{"cmd":"remove_markers","all":true}"#).unwrap();
+        assert_eq!(
+            all.command,
+            Command::RemoveMarkers {
+                names: vec![],
+                all: true
+            }
+        );
+        let named = Request::new(Command::RemoveMarkers {
+            names: vec!["start".into()],
+            all: false,
+        });
+        assert_eq!(encode(&named), "{\"cmd\":\"remove_markers\",\"names\":[\"start\"]}\n");
+        let clear: Request = decode(r#"{"cmd":"baseline"}"#).unwrap();
+        assert_eq!(clear.command, Command::Baseline { time: None });
+        let at: Request = decode(r#"{"cmd":"baseline","time":"1us"}"#).unwrap();
+        assert_eq!(
+            at.command,
+            Command::Baseline {
+                time: Some(TimeArg::Text("1us".into()))
+            }
+        );
+        let save: Request = decode(r#"{"cmd":"save"}"#).unwrap();
+        assert_eq!(save.command, Command::Save { path: None });
+        let save_to = Request::new(Command::Save {
+            path: Some("/w/v.weft".into()),
+        });
+        assert_eq!(encode(&save_to), "{\"cmd\":\"save\",\"path\":\"/w/v.weft\"}\n");
+        assert_eq!(decode::<Request>(r#"{"cmd":"close"}"#).unwrap().command, Command::Close);
+        assert_eq!(decode::<Request>(r#"{"cmd":"quit"}"#).unwrap().command, Command::Quit);
     }
 
     #[test]

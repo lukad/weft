@@ -2329,7 +2329,12 @@ impl Document {
     }
 
     pub fn remove_marker(&mut self, id: u32) {
-        self.undoable(|d| d.markers.retain(|m| m.id != id));
+        self.remove_markers(&[id]);
+    }
+
+    /// Removes the markers in one step, so one undo brings them back.
+    pub fn remove_markers(&mut self, ids: &[u32]) {
+        self.undoable(|d| d.markers.retain(|m| !ids.contains(&m.id)));
     }
 
     pub fn clear_markers(&mut self) {

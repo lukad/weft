@@ -144,9 +144,9 @@ pub enum Verb {
         #[arg(long)]
         json: bool,
     },
-    /// Remove signal rows by path or glob.
+    /// Remove signal rows by path or glob, or groups as NAME/, the way rows prints them.
     Remove {
-        /// A signal path or a glob.
+        /// A signal path, a glob, or a group like cpu/ or core/cpu/.
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<String>,
     },
@@ -161,15 +161,40 @@ pub enum Verb {
         #[arg(required = true, num_args = 1..=2, value_name = "RANGE")]
         range: Vec<String>,
     },
-    /// Add a marker at a time.
+    /// Add a marker at a time, or remove markers with --remove or --clear.
     Marker {
         /// A time with a unit (1.5us), or a tick count.
-        time: String,
+        #[arg(required_unless_present_any = ["remove", "clear"])]
+        time: Option<String>,
         /// The marker's name. A marker of that name moves to TIME instead.
         name: Option<String>,
+        /// Remove the markers with these names.
+        #[arg(long, value_name = "NAME", num_args = 1.., conflicts_with_all = ["time", "clear"])]
+        remove: Vec<String>,
+        /// Remove every marker.
+        #[arg(long, conflicts_with = "time")]
+        clear: bool,
+    },
+    /// Set the baseline, or clear it with --clear.
+    Baseline {
+        /// A time with a unit (1.5us), or a tick count.
+        #[arg(required_unless_present = "clear")]
+        time: Option<String>,
+        /// Clear the baseline.
+        #[arg(long, conflicts_with = "time")]
+        clear: bool,
     },
     /// Read the file again, keeping the view.
     Reload,
+    /// Save the view as a .weft file, by default the one it was opened from or last saved to.
+    Save {
+        /// The file to save to. It becomes the view's file, as with Save View As.
+        file: Option<PathBuf>,
+    },
+    /// Close the window.
+    Close,
+    /// Quit Weft.
+    Quit,
     /// Apply a saved .weft view or a GTKWave .gtkw save file to the open file.
     View {
         /// The .weft or .gtkw file to apply.
@@ -656,11 +681,25 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, Failure> {
         Verb::Remove { paths } => Command::Remove { paths },
         Verb::Goto { time } => Command::Goto { time: time.into() },
         Verb::Zoom { range } => zoom(&range)?,
-        Verb::Marker { time, name } => Command::Marker {
+        Verb::Marker {
+            time: Some(time), name, ..
+        } => Command::Marker {
             time: time.into(),
             name,
         },
+        Verb::Marker { remove, clear, .. } => Command::RemoveMarkers {
+            names: remove,
+            all: clear,
+        },
+        Verb::Baseline { time, .. } => Command::Baseline {
+            time: time.map(Into::into),
+        },
         Verb::Reload => Command::Reload,
+        Verb::Save { file } => Command::Save {
+            path: file.map(absolute),
+        },
+        Verb::Close => Command::Close,
+        Verb::Quit => Command::Quit,
         Verb::View { file } => Command::View { path: absolute(file) },
         Verb::Map { file, rows } => Command::Map {
             path: absolute(file),
@@ -698,8 +737,12 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, Failure> {
             ..
         } => decode_command(kind, name, inputs, params, run, args)?,
     };
-    // A Weft with no window can open one, and nothing else.
-    let mut found: Vec<Found> = running().into_iter().filter(|f| !f.instance.is_windowless()).collect();
+    // A Weft with no window can open one or quit, and nothing else.
+    let quit = command == Command::Quit;
+    let mut found: Vec<Found> = running()
+        .into_iter()
+        .filter(|f| quit || !f.instance.is_windowless())
+        .collect();
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
     let i = pick(&instances, selector, None)?;
     let instance = &instances[i];
@@ -709,6 +752,17 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, Failure> {
             described(instance),
             mismatch(instance)
         )));
+    }
+    // Weft may close the connection before the reply arrives.
+    if matches!(command, Command::Close | Command::Quit) {
+        return Ok(Plan::Exit(match found[i].connection.send(command) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+            Err(e) => {
+                eprintln!("weft: {e}");
+                1
+            }
+            Ok(reply) => i32::from(!report(&reply)),
+        }));
     }
     Ok(Plan::Exit(send_one(&mut found[i].connection, command, show)))
 }
@@ -1414,6 +1468,44 @@ mod tests {
             parse(&["add", "top.a", "-q"]).command,
             Some(Verb::Add { quiet: true, .. })
         ));
+        let Some(Verb::Marker { remove, clear, .. }) = parse(&["marker", "--remove", "a", "b"]).command else {
+            panic!()
+        };
+        assert_eq!((remove, clear), (vec!["a".to_string(), "b".to_string()], false));
+        assert!(matches!(
+            parse(&["marker", "--clear"]).command,
+            Some(Verb::Marker {
+                time: None,
+                clear: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["marker", "1us", "start"]).command,
+            Some(Verb::Marker {
+                time: Some(_),
+                name: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["baseline", "--clear"]).command,
+            Some(Verb::Baseline {
+                time: None,
+                clear: true
+            })
+        ));
+        assert!(matches!(parse(&["save"]).command, Some(Verb::Save { file: None })));
+        assert!(matches!(parse(&["quit"]).command, Some(Verb::Quit)));
+        for wrong in [
+            &["marker"][..],
+            &["marker", "1us", "--clear"],
+            &["marker", "1us", "--remove", "a"],
+            &["baseline"],
+        ] {
+            let args = std::iter::once("weft").chain(wrong.iter().copied());
+            assert!(Args::try_parse_from(args).is_err(), "{wrong:?}");
+        }
         assert!(parse(&["sim.fst", "--no-focus", "--goto", "1us"]).no_focus);
         assert!(parse(&["--foreground", "--no-focus"]).no_focus);
     }

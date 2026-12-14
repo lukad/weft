@@ -935,23 +935,11 @@ impl Workspace {
     }
 
     fn write_view(&mut self, doc: &Entity<Document>, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let mut view = doc.read(cx).to_view_file();
-        view.set_waveform(&doc.read(cx).path, &path);
-        // Off the UI thread: keeping a program by its name looks it up on
-        // the PATH.
-        let save = {
-            let path = path.clone();
-            cx.background_spawn(async move {
-                view.relative_files(&path);
-                view.save(&path)
-            })
-        };
-        let doc = doc.downgrade();
+        let save = save_view_file(doc, path.clone(), cx);
         cx.spawn_in(window, async move |this, cx| {
             let saved = save.await;
             this.update_in(cx, |this, window, cx| match saved {
                 Ok(()) => {
-                    doc.update(cx, |d, _| d.view_path = Some(path.clone())).ok();
                     window.push_notification(
                         Notification::success(format!("Saved view {}", file_name(&path))).autohide(true),
                         cx,
@@ -1590,6 +1578,27 @@ pub(crate) fn import_warnings(imported: Option<(&Path, &[String])>, window: &mut
         message.push_str(w);
     }
     window.push_notification(Notification::warning(message).id::<ImportToast>().autohide(false), cx);
+}
+
+/// Writes the view to a `.weft` file and makes that the view's file.
+fn save_view_file(doc: &Entity<Document>, path: PathBuf, cx: &mut App) -> Task<anyhow::Result<()>> {
+    let mut view = doc.read(cx).to_view_file();
+    view.set_waveform(&doc.read(cx).path, &path);
+    // Off the UI thread: keeping a program by its name looks it up on
+    // the PATH.
+    let save = {
+        let path = path.clone();
+        cx.background_spawn(async move {
+            view.relative_files(&path);
+            view.save(&path)
+        })
+    };
+    let doc = doc.downgrade();
+    cx.spawn(async move |cx| {
+        save.await?;
+        doc.update(cx, |d, _| d.view_path = Some(path)).ok();
+        Ok(())
+    })
 }
 
 #[cfg(test)]

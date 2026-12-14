@@ -219,11 +219,20 @@ fn register_windowless(cx: &mut App) {
                     let background = *background;
                     new_window_for_request(background, request, cx);
                 }
+                Command::Quit => quit_for_request(request, cx),
                 _ => request.answer(Reply::error("Weft has no window open")),
             });
         }
     })
     .detach();
+}
+
+/// Quits Weft for a control client. The reply goes out first, since the
+/// connection closes with Weft.
+pub fn quit_for_request(request: ControlRequest, cx: &mut App) {
+    request.answer(Reply::ok());
+    // Deferred, since quitting reads every window and one may be mid-update.
+    cx.defer(|cx| cx.quit());
 }
 
 /// Where a new window goes: a step down and right of the window in use,
