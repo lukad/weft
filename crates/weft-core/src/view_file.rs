@@ -415,10 +415,81 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// How long a view Weft remembers for a waveform that is gone stays. A
+/// simulation may remove its waveform before writing it again, and a drive
+/// may be away for a while, so only views left unused this long go.
+pub const FORGET_AFTER: std::time::Duration = std::time::Duration::from_secs(90 * 24 * 60 * 60);
+
+/// Removes the views in `dir`, where Weft remembers one per waveform, whose
+/// waveform no longer exists and that were last written `FORGET_AFTER`
+/// before `now`. Views it cannot read stay. Returns how many went.
+pub fn forget_views_of_missing_files(dir: &Path, now: std::time::SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "weft") {
+            continue;
+        }
+        let unused = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|written| now.duration_since(written).is_ok_and(|age| age >= FORGET_AFTER));
+        if !unused {
+            continue;
+        }
+        let gone = ViewFile::read(&path)
+            .ok()
+            .and_then(|view| view.waveform_path(&path))
+            .is_some_and(|waveform| !waveform.exists());
+        if gone && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::analog::{Interpolation, Scale};
+
+    #[test]
+    fn views_of_waveforms_gone_for_long_are_forgotten() {
+        let dir = std::env::temp_dir().join(format!("weft-view-{}-forget", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let here = dir.join("here.vcd");
+        std::fs::write(&here, "").unwrap();
+        let remember = |name: &str, waveform: Option<&Path>| {
+            let mut view = ViewFile::new();
+            view.waveform = waveform.map(Path::to_path_buf);
+            let path = dir.join(name);
+            view.save(&path).unwrap();
+            path
+        };
+        let kept = remember("here.weft", Some(&here));
+        let gone = remember("gone.weft", Some(&dir.join("gone.vcd")));
+        let unnamed = remember("unnamed.weft", None);
+        let broken = dir.join("broken.weft");
+        std::fs::write(&broken, "not a view").unwrap();
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, "").unwrap();
+
+        // Written just now, everything stays, even the view of a missing file.
+        let now = std::time::SystemTime::now();
+        assert_eq!(forget_views_of_missing_files(&dir, now), 0);
+        assert!(gone.exists());
+        // Unused for long, only the view of the missing file goes.
+        assert_eq!(forget_views_of_missing_files(&dir, now + FORGET_AFTER), 1);
+        assert!(!gone.exists());
+        for path in [&kept, &unnamed, &broken, &other] {
+            assert!(path.exists(), "{}", path.display());
+        }
+        assert_eq!(forget_views_of_missing_files(&dir.join("none"), now), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn round_trip() {

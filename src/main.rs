@@ -60,6 +60,14 @@ fn main() {
     // Only a Weft that was killed during a load leaves anything here.
     if let Some(paths) = &store.paths {
         weft_core::source::remove_stale_snapshots(&paths.snapshots);
+        // Off the main thread, as it reads every remembered view.
+        let views = paths.views.clone();
+        std::thread::spawn(move || {
+            let removed = weft_core::view_file::forget_views_of_missing_files(&views, std::time::SystemTime::now());
+            if removed > 0 {
+                log::info!("forgot {removed} remembered views of waveforms that are gone");
+            }
+        });
     }
 
     // Finder hands files over before the app context exists, so they travel
