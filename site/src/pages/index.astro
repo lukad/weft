@@ -172,6 +172,7 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
     </nav>
     <div class="nav__actions">
       <a class="nav__link" href="/docs/">Docs</a>
+      <a class="nav__link" href={`${REPO}/blob/main/CHANGELOG.md`}>Changelog</a>
       <a class="nav__link" href={REPO}>GitHub</a>
       <a class="btn btn--primary" href="#download">Download Weft</a>
     </div>
@@ -218,8 +219,8 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
         </div>
         <div class="grid bento" style={picH(crop(RADIX), win(POLL, false))}>
           <article class="card card--row card--open span-6">
-            <h3>11 value formats for buses</h3>
-            <p>Hex, binary, octal, signed or unsigned decimal, ASCII, fixed or floating point, simulation time or a count of set bits. Enums from FST and GHW files appear by name. Invert, reverse or Gray-decode the bits first.</p>
+            <h3>Hex, signed, fixed point, ASCII and enums</h3>
+            <p>Also binary, octal, unsigned decimal, floating point, simulation time and a count of set bits. Enum names come from FST and GHW files. Invert, reverse or Gray-decode the bits first.</p>
             <div class="panel" style="--p-h-sm: 264px" role="img" aria-label="The UART's shift register as hex, binary and ASCII, its state as enum names, the ADC as an analog trace, and Weft's Format menu with ASCII checked">
               <div class="stage">
                 <div class="pane p-radix p-desk"><WaveCrop rows={RADIX} t0={420} t1={2400} width={900} rowH={28} /></div>
@@ -470,8 +471,8 @@ const arrow = '<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path
   <div class="wrap">
     <div class="closing__cta close--word">
       <div class="section-head--split">
-        <div><h2 id="close-h">Build Weft from source</h2><p class="t-lead">Weft is written in Rust and builds with Cargo on all three platforms.</p></div>
-        <a class="btn btn--secondary" href="/docs/building/">Read the build steps</a>
+        <div><h2 id="close-h">Free for macOS, Windows and Linux</h2><p class="t-lead">Weft is open source and written in Rust. You can also <a href="/docs/building/">build it from source</a> with Cargo.</p></div>
+        <a class="btn btn--primary" href="#download">Download Weft<Fragment set:html={arrow} /></a>
       </div>
       <p class="close__word" aria-hidden="true">Weft</p>
     </div>
