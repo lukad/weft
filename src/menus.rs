@@ -164,7 +164,7 @@ fn menus(cx: &App) -> Vec<Menu> {
     ]);
     if IN_WINDOW {
         menus.push(Menu::new("Help").items([
-            MenuItem::action("Weft Documentation", OpenDocs),
+            MenuItem::action("Controls", ShowControls),
             MenuItem::separator(),
             MenuItem::action("Check for Updates...", CheckForUpdates),
             MenuItem::separator(),
@@ -173,7 +173,7 @@ fn menus(cx: &App) -> Vec<Menu> {
     } else {
         // macOS lists the open windows under these.
         menus.push(Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]));
-        menus.push(Menu::new("Help").items([MenuItem::action("Weft Documentation", OpenDocs)]));
+        menus.push(Menu::new("Help").items([MenuItem::action("Controls", ShowControls)]));
     }
     menus
 }
