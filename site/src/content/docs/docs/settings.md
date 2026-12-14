@@ -48,8 +48,9 @@ their formats, groups, markers, the cursor, the baseline and the zoom. A view is
 and a hash of its full path, like `cpu_tb-57fd68879b0298a6.weft`, so two `dump.vcd` files in different
 folders each get their own. A file that moves to another folder starts with an empty view.
 
-These are ordinary `.weft` files. Weft doesn't delete the views of files that are gone, so you can
-clear the folder whenever you like.
+These are ordinary `.weft` files. When Weft starts, it deletes the views of files that are gone and
+that it hasn't used for 90 days. The wait covers a simulation that rewrites its file and a drive
+that's unplugged for a while. You can also clear the folder whenever you like.
 
 ### Saved views
 
