@@ -1667,12 +1667,14 @@ mod tests {
 
     #[test]
     fn a_window_busy_with_another_file_keeps_it() {
+        // Windows report their files normalized. On Windows that puts the
+        // current drive in front of /w.
         let window = |file: Option<&str>, loading| Instance {
             pid: 1,
             window: 1,
             version: "0.1.0".into(),
             protocol: PROTOCOL,
-            file: file.map(PathBuf::from),
+            file: file.map(|f| normalize(Path::new(f))),
             loading,
             last_active: 0,
         };
