@@ -85,7 +85,8 @@ A fast, friendly waveform viewer (a GTKWave alternative) in Rust on gpui-kit. Re
 ## GPUI notes
 
 - Import GPUI through `gpui_kit::*` and components through `gpui_kit::component`. Never depend on `gpui` directly.
-- `gpui-kit` is pinned to `=0.13.0` (it pins `gpui-pre =0.3.16`). Bump deliberately.
+- `gpui-kit` is pinned to `=1.0.0` (it pins the official `gpui =0.3.0`). Bump deliberately: GPUI upgrades, which
+  can change the GPUI API it re-exports, come in its minor releases and are listed in their release notes.
 - Icons need `.with_assets(..)` on the application. Extra Lucide icons are embedded with `icon_assets!`.
 - In custom painting: quads before paths before text, snap x to device pixels, keep quads at least
   `1 / scale_factor` wide, and shape text only when it fits.
