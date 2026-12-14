@@ -31,7 +31,7 @@ use crate::viewport::Span;
 
 /// Bumped on every change a client or server of the previous version would
 /// misread.
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -52,13 +52,23 @@ impl Request {
 pub enum Command {
     /// Who is there. Answered right away, even while the window is busy.
     Hello,
+    /// Opens an empty window in the same Weft, in front unless `background`
+    /// is set. The reply names the new window in `instance`.
+    NewWindow {
+        #[serde(default, skip_serializing_if = "is_false")]
+        background: bool,
+    },
     /// Opens a waveform, a `.weft` view or a GTKWave `.gtkw` save file. A
     /// file that is already open is reloaded if it changed, keeping the
     /// view. The window comes to the front unless `background` is set.
+    /// With `new_window` the file opens in a new window of the same Weft,
+    /// which answers once the file is open.
     Open {
         path: PathBuf,
         #[serde(default, skip_serializing_if = "is_false")]
         background: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        new_window: bool,
     },
     /// Adds signals by exact path, scope path or glob, see [`match_paths`].
     /// Scopes come in as groups, with their submodules when `recursive`.
@@ -334,6 +344,11 @@ impl Reply {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Instance {
     pub pid: u32,
+    /// The window's number in its process, from 1. A process has many
+    /// windows, each registered on its own as `PID-N`. 0 is Weft itself
+    /// while it has no window, see [`Instance::is_windowless`].
+    #[serde(default)]
+    pub window: u32,
     pub version: String,
     pub protocol: u32,
     /// The open waveform, if any.
@@ -345,6 +360,25 @@ pub struct Instance {
     /// When the window was last active, in milliseconds since the Unix epoch.
     #[serde(default)]
     pub last_active: u64,
+}
+
+impl Instance {
+    /// How `-w` and `weft list` name the window: `PID-N`, or the process id
+    /// alone for a Weft of one window per process.
+    pub fn name(&self) -> String {
+        match self.window {
+            0 => self.pid.to_string(),
+            n => format!("{}-{n}", self.pid),
+        }
+    }
+
+    /// Whether this is a Weft with no window open rather than a window. On
+    /// macOS Weft keeps running after its last window closes, and registers
+    /// as `PID-0` so that opening a file there needs no second Weft. It takes
+    /// `open` and `new_window` only.
+    pub fn is_windowless(&self) -> bool {
+        self.window == 0 && self.protocol == PROTOCOL
+    }
 }
 
 /// One message as a line of JSON, newline included.
@@ -757,7 +791,8 @@ mod tests {
             open.command,
             Command::Open {
                 path: "/w/sim.fst".into(),
-                background: false
+                background: false,
+                new_window: false
             }
         );
         // An open that takes the focus reads as it did before.
@@ -765,11 +800,16 @@ mod tests {
         let quiet = Request::new(Command::Open {
             path: "/w/sim.fst".into(),
             background: true,
+            new_window: false,
         });
         assert_eq!(
             encode(&quiet),
             "{\"cmd\":\"open\",\"path\":\"/w/sim.fst\",\"background\":true}\n"
         );
+        let new: Request = decode(r#"{"cmd":"open","path":"/w/sim.fst","new_window":true}"#).unwrap();
+        assert!(matches!(new.command, Command::Open { new_window: true, .. }));
+        let empty = Request::new(Command::NewWindow { background: false });
+        assert_eq!(encode(&empty), "{\"cmd\":\"new_window\"}\n");
 
         let signals: Request = decode(r#"{"cmd":"signals"}"#).unwrap();
         assert_eq!(

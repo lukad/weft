@@ -154,6 +154,7 @@ pub(crate) mod tests {
     pub fn instance(pid: u32) -> SharedInstance {
         Arc::new(Mutex::new(Instance {
             pid,
+            window: 0,
             version: "test".into(),
             protocol: PROTOCOL,
             file: None,

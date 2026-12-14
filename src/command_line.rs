@@ -7,15 +7,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _};
+use gpui_kit::{App, AppContext as _};
 
 use crate::actions::InstallCommandLineTool;
 
-/// Handles "Install Command Line Tool..." and shows how it went in
-/// `window`. An app action, so the menu item works whatever has the focus.
-pub fn init(window: AnyWindowHandle, cx: &mut App) {
+/// Handles "Install Command Line Tool..." and shows how it went in the main
+/// window used last. An app action, so the menu item works whatever has the
+/// focus.
+pub fn init(cx: &mut App) {
     cx.on_action(move |_: &InstallCommandLineTool, cx| {
         let Some(exe) = binary() else { return };
         let done = cx.background_spawn(async move { install(&exe) });
@@ -25,8 +25,7 @@ pub fn init(window: AnyWindowHandle, cx: &mut App) {
                 Ok(None) => return,
                 Err(message) => Notification::error(message).autohide(false),
             };
-            cx.update(|cx| window.update(cx, |_, window, cx| window.push_notification(note, cx)))
-                .ok();
+            cx.update(|cx| crate::windows::notify(note, cx));
         })
         .detach();
     });

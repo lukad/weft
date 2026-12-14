@@ -17,6 +17,7 @@ actions!(
         InstallCommandLineTool,
         About,
         CheckForUpdates,
+        NewWindow,
         Open,
         Reload,
         SaveView,
@@ -115,15 +116,14 @@ pub fn bind_keys(cx: &mut App) {
     let workspace = Some(WORKSPACE_CONTEXT);
     cx.bind_keys([
         KeyBinding::new(primary!("q"), Quit, None),
+        KeyBinding::new(primary!("n"), NewWindow, None),
         KeyBinding::new(primary!("o"), Open, None),
         KeyBinding::new(primary!("r"), Reload, None),
         KeyBinding::new(primary!("s"), SaveView, None),
         KeyBinding::new(primary!("shift-s"), SaveViewAs, None),
-        KeyBinding::new(primary!("w"), CloseFile, None),
-        KeyBinding::new(primary!("w"), CloseWindow, Some(PREFERENCES_CONTEXT)),
-        KeyBinding::new(primary!("w"), CloseWindow, Some(ABOUT_CONTEXT)),
+        // Every window closes with it: the main windows, Settings, About and Controls.
+        KeyBinding::new(primary!("w"), CloseWindow, None),
         KeyBinding::new("escape", CloseWindow, Some(ABOUT_CONTEXT)),
-        KeyBinding::new(primary!("w"), CloseWindow, Some(CONTROLS_CONTEXT)),
         KeyBinding::new("escape", CloseWindow, Some(CONTROLS_CONTEXT)),
         KeyBinding::new(primary!(","), OpenPreferences, None),
         // Bound in the main window's context, not globally: a binding with

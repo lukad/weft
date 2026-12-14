@@ -111,19 +111,24 @@ pub fn discover(dir: &Path) -> Vec<Found> {
 /// How `-w` names a window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Selector {
+    /// The window used last in a process.
     Pid(u32),
+    /// One window of a process, as `weft list` names it: `PID-N`.
+    Window { pid: u32, number: u32 },
     /// A file a window shows: matched by full path, or by file name alone
     /// when that is all that was given.
-    File {
-        path: PathBuf,
-        name_only: bool,
-    },
+    File { path: PathBuf, name_only: bool },
 }
 
 impl Selector {
     pub fn parse(s: &str) -> Self {
         if let Ok(pid) = s.parse() {
             return Selector::Pid(pid);
+        }
+        if let Some((pid, number)) = s.split_once('-')
+            && let (Ok(pid), Ok(number)) = (pid.parse(), number.parse())
+        {
+            return Selector::Window { pid, number };
         }
         let given = Path::new(s);
         let name_only = given.components().count() == 1;
@@ -137,6 +142,7 @@ impl Selector {
     fn no_match(&self) -> String {
         match self {
             Selector::Pid(pid) => format!("no Weft window has process id {pid}"),
+            Selector::Window { pid, number } => format!("no Weft window is {pid}-{number}"),
             Selector::File { .. } => format!("no Weft window shows {}", self.describe()),
         }
     }
@@ -144,6 +150,7 @@ impl Selector {
     fn describe(&self) -> String {
         match self {
             Selector::Pid(pid) => format!("process {pid}"),
+            Selector::Window { pid, number } => format!("window {pid}-{number}"),
             Selector::File { path, name_only: true } => file_name(path),
             Selector::File { path, .. } => path.display().to_string(),
         }
@@ -154,7 +161,8 @@ impl Selector {
 pub enum PickError {
     NoneRunning,
     NoMatch(String),
-    Ambiguous(String, Vec<(u32, Option<PathBuf>)>),
+    /// What was asked for, and the windows that fit, by name and file.
+    Ambiguous(String, Vec<(String, Option<PathBuf>)>),
 }
 
 impl std::fmt::Display for PickError {
@@ -163,10 +171,10 @@ impl std::fmt::Display for PickError {
             PickError::NoneRunning => write!(f, "no Weft window is running"),
             PickError::NoMatch(message) => write!(f, "{message}"),
             PickError::Ambiguous(what, candidates) => {
-                write!(f, "{what} is open in several windows, choose one with -w PID:")?;
-                for (pid, file) in candidates {
+                write!(f, "{what} is open in several windows, choose one with -w:")?;
+                for (name, file) in candidates {
                     let file = file.as_ref().map_or("(no file)".into(), |p| p.display().to_string());
-                    write!(f, "\n  {pid:<8} {file}")?;
+                    write!(f, "\n  {name:<10} {file}")?;
                 }
                 Ok(())
             }
@@ -182,7 +190,13 @@ pub fn pick(instances: &[Instance], selector: Option<&Selector>, opening: Option
     }
     if let Some(selector) = selector {
         let matches: Vec<usize> = match selector {
-            Selector::Pid(pid) => (0..instances.len()).filter(|&i| instances[i].pid == *pid).collect(),
+            // A process's windows are one choice: the one used last.
+            Selector::Pid(pid) => last_used(instances, (0..instances.len()).filter(|&i| instances[i].pid == *pid))
+                .into_iter()
+                .collect(),
+            Selector::Window { pid, number } => (0..instances.len())
+                .filter(|&i| instances[i].pid == *pid && instances[i].window == *number)
+                .collect(),
             Selector::File { path, name_only } => {
                 let exact = showing(instances, path);
                 if exact.is_empty() && *name_only {
@@ -202,7 +216,7 @@ pub fn pick(instances: &[Instance], selector: Option<&Selector>, opening: Option
                 selector.describe(),
                 matches
                     .iter()
-                    .map(|&i| (instances[i].pid, instances[i].file.clone()))
+                    .map(|&i| (instances[i].name(), instances[i].file.clone()))
                     .collect(),
             )),
         };
@@ -212,8 +226,12 @@ pub fn pick(instances: &[Instance], selector: Option<&Selector>, opening: Option
     {
         return Ok(i);
     }
-    let last = (0..instances.len()).max_by_key(|&i| (instances[i].last_active, instances[i].pid));
-    Ok(last.unwrap_or(0))
+    Ok(last_used(instances, 0..instances.len()).unwrap_or(0))
+}
+
+/// The window among `candidates` that was used last.
+fn last_used(instances: &[Instance], candidates: impl Iterator<Item = usize>) -> Option<usize> {
+    candidates.max_by_key(|&i| (instances[i].last_active, instances[i].pid, instances[i].window))
 }
 
 fn showing(instances: &[Instance], path: &Path) -> Vec<usize> {
@@ -245,6 +263,7 @@ mod tests {
     fn window(pid: u32, file: Option<&str>, last_active: u64) -> Instance {
         Instance {
             pid,
+            window: 0,
             version: "test".into(),
             protocol: PROTOCOL,
             file: file.map(PathBuf::from),
@@ -299,7 +318,10 @@ mod tests {
         let Err(PickError::Ambiguous(_, candidates)) = pick(&w, Some(&file("/here/bus.fst", true)), None) else {
             panic!("bus.fst is in two windows");
         };
-        assert_eq!(candidates.iter().map(|c| c.0).collect::<Vec<_>>(), [10, 11]);
+        assert_eq!(
+            candidates.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            ["10", "11"]
+        );
         // The selector wins over the file being opened.
         assert_eq!(pick(&w, Some(&Selector::Pid(11)), Some(Path::new("/a/cpu.vcd"))), Ok(1));
     }
@@ -315,6 +337,31 @@ mod tests {
             Selector::parse("x/bus.fst"),
             Selector::File { name_only: false, .. }
         ));
+        assert_eq!(Selector::parse("4211-2"), Selector::Window { pid: 4211, number: 2 });
+        // Not a window name, so a file.
+        assert!(matches!(Selector::parse("4211-x"), Selector::File { .. }));
+    }
+
+    #[test]
+    fn windows_of_one_process_are_told_apart() {
+        let numbered = |number, file, last_active| Instance {
+            window: number,
+            ..window(20, file, last_active)
+        };
+        let w = vec![
+            numbered(1, Some("/a/bus.fst"), 100),
+            numbered(2, Some("/a/cpu.vcd"), 300),
+            numbered(3, None, 200),
+        ];
+        assert_eq!(w[1].name(), "20-2");
+        assert_eq!(window(20, None, 0).name(), "20");
+        assert_eq!(pick(&w, Some(&Selector::Window { pid: 20, number: 3 }), None), Ok(2));
+        assert!(matches!(
+            pick(&w, Some(&Selector::Window { pid: 20, number: 4 }), None),
+            Err(PickError::NoMatch(_))
+        ));
+        // The process id alone is its window used last.
+        assert_eq!(pick(&w, Some(&Selector::Pid(20)), None), Ok(1));
     }
 
     #[test]

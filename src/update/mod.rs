@@ -16,7 +16,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::link::Link;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress as ProgressBar;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
 use gpui_kit::*;
 
 pub use channel::Channel;
@@ -41,8 +41,6 @@ struct UpdateToast;
 
 pub struct Updater {
     channel: Channel,
-    /// The main window, which shows the toasts.
-    window: AnyWindowHandle,
     phase: Phase,
 }
 
@@ -66,13 +64,12 @@ struct UpdaterHandle(Entity<Updater>);
 
 impl Global for UpdaterHandle {}
 
-/// Starts the updater once the main window is open.
-pub fn init(window: AnyWindowHandle, cx: &mut App) {
+/// Starts the updater. Its toasts go to the main window used last.
+pub fn init(cx: &mut App) {
     let channel = Channel::current().clone();
     let checks = channel.checks();
     let updater = cx.new(|_| Updater {
         channel,
-        window,
         phase: Phase::Idle,
     });
     cx.set_global(UpdaterHandle(updater.clone()));
@@ -340,17 +337,10 @@ impl Updater {
         self.toast(note, cx);
     }
 
-    /// Shows `note` in the main window, in place of the last update toast.
+    /// Shows `note` in the main window used last, in place of the last
+    /// update toast.
     fn toast(&self, note: Notification, cx: &mut App) {
-        let note = note.id::<UpdateToast>();
-        let window = self.window;
-        // Deferred: a button in a toast or a menu item calls in here while
-        // the window is busy dispatching it, and updating it now would fail.
-        cx.defer(move |cx| {
-            if let Err(e) = window.update(cx, |_, window, cx| window.push_notification(note, cx)) {
-                log::warn!("could not show an update toast: {e:#}");
-            }
-        });
+        crate::windows::notify(note.id::<UpdateToast>(), cx);
     }
 }
 

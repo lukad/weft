@@ -217,6 +217,7 @@ impl Workspace {
             reload_pending: false,
             instance: Arc::new(Mutex::new(Instance {
                 pid: std::process::id(),
+                window: 0,
                 version: env!("CARGO_PKG_VERSION").into(),
                 protocol: PROTOCOL,
                 file: None,
@@ -267,6 +268,21 @@ impl Workspace {
 
     pub fn instance(&self) -> SharedInstance {
         self.instance.clone()
+    }
+
+    /// Whether the window shows no file and loads none.
+    pub fn is_empty(&self) -> bool {
+        self.doc.is_none() && self.loading.is_none()
+    }
+
+    /// Whether the window shows the waveform at `path`, or is loading it.
+    pub fn shows(&self, path: &Path, cx: &App) -> bool {
+        let loading = self.loading.as_ref().is_some_and(|l| remote::same_file(&l.path, path));
+        loading
+            || self
+                .doc
+                .as_ref()
+                .is_some_and(|d| remote::same_file(&d.read(cx).path, path))
     }
 
     /// Applies `f` to the open document, if any, and repaints.
@@ -428,21 +444,21 @@ impl Workspace {
     }
 
     fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some("Open".into()),
         });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |_, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
             };
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            this.update_in(cx, |this, window, cx| this.open_path(path, window, cx))
-                .ok();
+            cx.update(|cx| crate::windows::open_paths(vec![path], Some(handle), cx));
         })
         .detach();
     }
@@ -1346,7 +1362,10 @@ impl Render for Workspace {
             .key_context(WORKSPACE_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Open, window, cx| this.prompt_open(window, cx)))
-            .on_action(cx.listener(|this, a: &OpenPath, window, cx| this.open_path(a.path.clone(), window, cx)))
+            .on_action(|a: &OpenPath, window, cx| {
+                crate::windows::open_paths(vec![a.path.clone()], Some(window.window_handle()), cx)
+            })
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {

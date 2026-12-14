@@ -37,7 +37,19 @@ impl Workspace {
                 reply.instance = Some(lock(&self.instance).clone());
                 request.answer(reply);
             }
-            Command::Open { path, background } => {
+            Command::NewWindow { background } => {
+                let background = *background;
+                crate::windows::new_window_for_request(background, request, cx);
+            }
+            Command::Open {
+                path,
+                background,
+                new_window: true,
+            } => {
+                let (path, background) = (path.clone(), *background);
+                crate::windows::open_for_request(&path, background, request, cx);
+            }
+            Command::Open { path, background, .. } => {
                 let (path, background) = (path.clone(), *background);
                 self.control_open(path, background, request, window, cx);
             }
@@ -191,7 +203,7 @@ impl Workspace {
     }
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
 }
 
@@ -244,6 +256,7 @@ fn apply(d: &mut Document, command: &Command) -> Result<Reply, String> {
             });
         }
         Command::Hello
+        | Command::NewWindow { .. }
         | Command::Open { .. }
         | Command::Add { .. }
         | Command::Map { .. }

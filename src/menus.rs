@@ -54,6 +54,7 @@ fn menus(cx: &App) -> Vec<Menu> {
     recent_items.push(MenuItem::action("Clear Menu", ClearRecent));
 
     let mut file = vec![
+        MenuItem::action("New Window", NewWindow),
         MenuItem::action("Open...", Open),
         MenuItem::submenu(Menu::new("Open Recent").items(recent_items)),
         MenuItem::separator(),
@@ -66,6 +67,7 @@ fn menus(cx: &App) -> Vec<Menu> {
         MenuItem::action("Load Value Filter...", LoadValueFilter),
         MenuItem::action("Folder Trust...", FolderTrust),
         MenuItem::separator(),
+        MenuItem::action("Close Window", CloseWindow),
         MenuItem::action("Close File", CloseFile),
     ];
     let mut menus = Vec::new();

@@ -28,10 +28,11 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
     about = "A fast, friendly waveform viewer",
     // So `weft -w 12 goto 1us` reads goto as the command, not as FILE.
     subcommand_precedence_over_arg = true,
-    after_help = "When Weft is already running, FILE opens in its window. Otherwise Weft starts in the \
+    after_help = "When Weft is already running, FILE opens in a new window of it. A window that shows FILE \
+                  already shows it again, and an empty window used last takes it. Otherwise Weft starts in the \
                   background, or in this terminal with --foreground. With flags after FILE, the command returns \
-                  once they apply. Without -w, \
-                  commands go to the window that shows FILE, or else to the window used last."
+                  once they apply. Without -w, commands go to the window that shows FILE, or else to the window \
+                  used last."
 )]
 pub struct Args {
     /// A waveform (.vcd, .fst, .ghw) or a saved view (.weft, or GTKWave's .gtkw) to open.
@@ -40,7 +41,7 @@ pub struct Args {
     /// waveform the view names. FILE and VIEW may come in either order.
     #[arg(value_name = "VIEW", requires = "file")]
     pub view: Option<PathBuf>,
-    /// Start a new window even when Weft is already running.
+    /// Open FILE in a new window, also when a window shows it already.
     #[arg(long, requires = "file")]
     pub new: bool,
     /// Load a value map file once FILE is open. Rows use it as its '# signals:' lines say,
@@ -63,16 +64,17 @@ pub struct Args {
     /// Add a marker at TIME, named when given as TIME:NAME. Repeat it for more.
     #[arg(long, value_name = "TIME[:NAME]", requires = "file")]
     pub marker: Vec<String>,
-    /// Run Weft in this terminal and return once its window closes. From a terminal Weft
-    /// otherwise starts in the background and the command returns right away.
+    /// Run Weft in this terminal, apart from any Weft already running, and return once it quits.
+    /// From a terminal Weft otherwise starts in the background and the command returns right away.
     #[arg(long, conflicts_with_all = ["map", "add", "goto", "zoom", "marker"])]
     pub foreground: bool,
     /// Leave the focus where it is, so a build that opens or reloads FILE does not pull you out
     /// of your editor.
     #[arg(long)]
     pub no_focus: bool,
-    /// The window to control: its process id, or a file it shows.
-    #[arg(short, long, global = true, env = "WEFT_WINDOW", value_name = "PID|FILE")]
+    /// The window to control: PID-N as `weft list` names it, a process id for the window of that
+    /// process used last, or a file it shows.
+    #[arg(short, long, global = true, env = "WEFT_WINDOW", value_name = "PID-N|PID|FILE")]
     pub window: Option<String>,
     #[command(subcommand)]
     pub command: Option<Verb>,
@@ -328,11 +330,10 @@ fn run(args: Args) -> Result<Plan, Failure> {
     let commands = launch_commands(&args)?;
     let focus = !args.no_focus;
     let (file, view) = waveform_and_view(args.file, args.view)?;
-    let Some(file) = file else {
-        return start(None, None, commands, args.foreground, focus).map_err(Failure::no_window);
-    };
-    if args.new {
-        return start(Some(file), view, commands, args.foreground, focus).map_err(Failure::no_window);
+    // Weft in this terminal, as the Weft this command starts runs, is a Weft
+    // of its own and looks for no other.
+    if args.foreground {
+        return start(file, view, commands, args.foreground, focus).map_err(Failure::no_window);
     }
     let mut found = running();
     // An older or newer Weft would misread the commands.
@@ -348,18 +349,45 @@ fn run(args: Args) -> Result<Plan, Failure> {
         ok
     });
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
+    let Some(file) = file else {
+        // Another window of the Weft that runs.
+        return match pick(&instances, selector.as_ref(), None) {
+            Err(PickError::NoneRunning) if selector.is_none() => {
+                start(None, None, commands, args.foreground, focus).map_err(Failure::no_window)
+            }
+            Err(e) => Err(e.into()),
+            Ok(i) => Ok(Plan::Exit(new_window(&mut found[i].connection, focus))),
+        };
+    };
     match pick(&instances, selector.as_ref(), Some(&normalize(&file))) {
         Err(PickError::NoneRunning) if selector.is_none() => {
             start(Some(file), view, commands, args.foreground, focus).map_err(Failure::no_window)
         }
         Err(e) => Err(e.into()),
-        Ok(i) => Ok(Plan::Exit(open(
-            &mut found[i].connection,
-            file,
-            with_view(view, commands),
-            focus,
-        ))),
+        Ok(i) => {
+            let new_window = args.new || (selector.is_none() && takes_a_new_window(&instances[i], &file));
+            let commands = with_view(view, commands);
+            Ok(Plan::Exit(open(
+                &mut found[i].connection,
+                file,
+                commands,
+                focus,
+                new_window,
+            )))
+        }
     }
+}
+
+/// Whether `file` opens in a new window rather than in `target`, the window
+/// picked for it. A window busy with another file keeps that file.
+fn takes_a_new_window(target: &Instance, file: &Path) -> bool {
+    let shows = target.file.as_deref() == Some(normalize(file).as_path());
+    (target.file.is_some() || target.loading) && !shows
+}
+
+/// Asks a running Weft for an empty window.
+fn new_window(connection: &mut Connection, focus: bool) -> i32 {
+    send_all(connection, vec![Command::NewWindow { background: !focus }])
 }
 
 /// A window as messages name it.
@@ -457,7 +485,9 @@ fn start(
     // after this one finds the new window instead of starting another.
     let mut connection = wait_until_ready(&dir, &mut child)?;
     match file {
-        Some(file) if views || !commands.is_empty() => Ok(Plan::Exit(open(&mut connection, file, commands, focus))),
+        Some(file) if views || !commands.is_empty() => {
+            Ok(Plan::Exit(open(&mut connection, file, commands, focus, false)))
+        }
         _ => Ok(Plan::Exit(0)),
     }
 }
@@ -470,12 +500,38 @@ fn from_terminal() -> bool {
     cfg!(unix) && (std::io::stdin().is_terminal() || std::io::stdout().is_terminal() || std::io::stderr().is_terminal())
 }
 
-fn open(connection: &mut Connection, file: PathBuf, commands: Vec<Command>, focus: bool) -> i32 {
+fn open(connection: &mut Connection, file: PathBuf, commands: Vec<Command>, focus: bool, new_window: bool) -> i32 {
     let open = Command::Open {
         path: file,
         background: !focus,
+        new_window,
     };
-    send_all(connection, std::iter::once(open).chain(commands).collect())
+    let reply = match connection.send(open) {
+        Ok(reply) => reply,
+        Err(e) => {
+            eprintln!("weft: {e}");
+            return 1;
+        }
+    };
+    if !report(&reply) {
+        return 1;
+    }
+    let code = i32::from(!reply.warnings.is_empty());
+    // A file that opened in a new window names it, and the rest goes there.
+    let mut moved;
+    let connection = match reply.instance.filter(|_| !commands.is_empty()) {
+        Some(window) => {
+            let reached = instance_dir().map(|dir| Connection::open(&entry_path(&dir, &window.name())));
+            let Some(Ok(reached)) = reached else {
+                eprintln!("weft: could not reach the new window {}", window.name());
+                return NO_WINDOW;
+            };
+            moved = reached;
+            &mut moved
+        }
+        None => connection,
+    };
+    code.max(send_all(connection, commands))
 }
 
 /// Weft in a process of its own: nothing to write to, and out of the
@@ -486,9 +542,8 @@ fn background(exe: &Path, file: Option<&Path>, focus: bool) -> std::process::Com
     if !focus {
         command.arg("--no-focus");
     }
-    // With `--new` it opens the file itself and looks for no other window.
     if let Some(file) = file {
-        command.arg("--new").arg(file);
+        command.arg(file);
     }
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
@@ -523,7 +578,8 @@ fn keep_std_handles() {
 
 /// Waits until the new Weft listens, then connects to it.
 fn wait_until_ready(dir: &Path, child: &mut Child) -> Result<Connection, String> {
-    let entry = entry_path(dir, &child.id().to_string());
+    // Its first window registers as PID-1.
+    let entry = entry_path(dir, &format!("{}-1", child.id()));
     let started = Instant::now();
     loop {
         if let Ok(mut connection) = Connection::open(&entry)
@@ -642,7 +698,8 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, Failure> {
             ..
         } => decode_command(kind, name, inputs, params, run, args)?,
     };
-    let mut found = running();
+    // A Weft with no window can open one, and nothing else.
+    let mut found: Vec<Found> = running().into_iter().filter(|f| !f.instance.is_windowless()).collect();
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
     let i = pick(&instances, selector, None)?;
     let instance = &instances[i];
@@ -971,7 +1028,11 @@ fn parse_value_radix(s: &str) -> Result<Radix, String> {
 }
 
 fn list(json: bool) -> Result<(), String> {
-    let mut instances: Vec<Instance> = running().into_iter().map(|f| f.instance).collect();
+    let mut instances: Vec<Instance> = running()
+        .into_iter()
+        .map(|f| f.instance)
+        .filter(|i| !i.is_windowless())
+        .collect();
     instances.sort_by_key(|i| Reverse(i.last_active));
     if json {
         let text = serde_json::to_string_pretty(&instances).map_err(|e| e.to_string())?;
@@ -983,7 +1044,7 @@ fn list(json: bool) -> Result<(), String> {
         return Ok(());
     }
     let now = now_ms();
-    println!("{:<8} {:<12} FILE", "PID", "ACTIVE");
+    println!("{:<10} {:<12} FILE", "WINDOW", "ACTIVE");
     for i in &instances {
         let mut file = i
             .file
@@ -995,7 +1056,7 @@ fn list(json: bool) -> Result<(), String> {
         if i.protocol != PROTOCOL {
             file.push_str(&format!(" (Weft {}, needs a restart)", i.version));
         }
-        println!("{:<8} {:<12} {file}", i.pid, ago(now.saturating_sub(i.last_active)));
+        println!("{:<10} {:<12} {file}", i.name(), ago(now.saturating_sub(i.last_active)));
     }
     Ok(())
 }
@@ -1506,9 +1567,29 @@ mod tests {
     }
 
     #[test]
+    fn a_window_busy_with_another_file_keeps_it() {
+        let window = |file: Option<&str>, loading| Instance {
+            pid: 1,
+            window: 1,
+            version: "0.1.0".into(),
+            protocol: PROTOCOL,
+            file: file.map(PathBuf::from),
+            loading,
+            last_active: 0,
+        };
+        let file = Path::new("/w/sim.fst");
+        assert!(!takes_a_new_window(&window(None, false), file));
+        assert!(!takes_a_new_window(&window(Some("/w/sim.fst"), false), file));
+        assert!(takes_a_new_window(&window(Some("/w/other.fst"), false), file));
+        // Loading a file it does not report yet.
+        assert!(takes_a_new_window(&window(None, true), file));
+    }
+
+    #[test]
     fn protocol_mismatches_say_which_side_to_update() {
         let window = |protocol| Instance {
             pid: 1,
+            window: 1,
             version: "0.1.0".into(),
             protocol,
             file: None,

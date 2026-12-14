@@ -267,11 +267,12 @@ fn sections() -> Vec<Section> {
             intro: None,
             scopes: &[Scope::Everywhere],
             rows: vec![
+                keys(&[&NewWindow], "Open a new window"),
                 keys(&[&Open], "Open a file. Dropping one on the window opens it too"),
                 keys(&[&Reload], "Reload the file"),
                 keys(&[&SaveView], "Save the view as a .weft file"),
                 keys(&[&SaveViewAs], "Save the view under a new name"),
-                keys(&[&CloseFile], "Close the file"),
+                keys(&[&CloseWindow], "Close the window"),
                 keys(&[&Undo], "Undo a change to the view"),
                 keys(&[&Redo], "Redo it"),
                 keys(&[&FocusSearch], "Jump to the signal search"),
