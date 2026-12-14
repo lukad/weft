@@ -18,8 +18,8 @@ const escape = (s: string) =>
 const label = (s: string) => escape(s.trim().replace(/\.\.\.$/, '…'));
 
 function keys(text: string): string {
-  // "+" joins keys, so a lone "+" key would need its own syntax. Weft's docs never name it.
-  const caps = text.split('+').map((k) => `<kbd>${escape(k.trim())}</kbd>`);
+  // "+" joins keys when another key follows it, so :kbd[+] and :kbd[Cmd++] name the plus key.
+  const caps = text.split(/\+(?=.)/).map((k) => `<kbd>${escape(k.trim())}</kbd>`);
   return `<kbd class="keys">${caps.join('<span class="keys__plus">+</span>')}</kbd>`;
 }
 

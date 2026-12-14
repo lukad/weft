@@ -49,7 +49,7 @@ export default defineConfig({
             'docs/gtkwave',
           ],
         },
-        { label: 'Reading waveforms', items: ['docs/navigate'] },
+        { label: 'Reading waveforms', items: ['docs/navigate', 'docs/controls', 'docs/settings'] },
         {
           label: 'Value names',
           items: ['docs/value-maps', 'docs/value-filters', 'docs/project-file', 'docs/folder-trust'],
