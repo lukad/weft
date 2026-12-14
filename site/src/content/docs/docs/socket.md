@@ -29,7 +29,8 @@ Each request and each reply is a single line of JSON:
 {"id":1,"ok":true,"count":1}
 ```
 
-Times are tick counts or strings like `"1.5us"`.
+Times are tick counts or strings like `"1.5us"`. A string without a unit is a whole tick count, and a
+time finer than the timescale goes to the nearest tick.
 
 ## Commands
 

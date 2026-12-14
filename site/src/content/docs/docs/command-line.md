@@ -11,7 +11,8 @@ command goes to the open window, and `weft FILE` starts Weft if no window is run
 
 ```sh
 weft sim.fst                     # opens in the running window, or starts Weft
-weft sim.fst --add top.cpu.pc --range 1us..2us --goto 1.5us --marker 1.2us:fail
+weft sim.fst --add top.cpu.pc --zoom 1us..2us --goto 1.5us --marker 1.2us:fail
+weft sim.fst --add top.cpu --recursive  # adds the scope with its nested scopes
 weft sim.fst old.gtkw            # opens it with a saved view, .weft or .gtkw
 weft view layout.weft            # applies a saved view to the open file
 weft view old.gtkw               # or a GTKWave save file
@@ -33,10 +34,13 @@ weft remove 'top.alu.*'
 ## Time and markers
 
 ```sh
-weft goto 1.2us                  # times take a unit, or are raw ticks
+weft goto 1.2us                  # a time with a unit, or a number of ticks
 weft zoom 1us 2us                # or: weft zoom fit
 weft marker 3.4us fail
 ```
+
+A time finer than the file's timescale goes to the nearest tick, so `1.2345ns` in a 1 ns file is
+`1ns`. A time without a unit counts ticks, so it has to be a whole number: `1.5` is an error.
 
 ## Value names
 
@@ -129,7 +133,8 @@ start another one with `--new`.
 | --- | --- |
 | `0` | the command did what it said |
 | `1` | the command failed, or something didn't match |
-| `2` | the arguments were wrong, or no Weft window could take the command |
+| `2` | the arguments were wrong |
+| `3` | no Weft window could take the command: none is running, `-w` names none, the window is of another version, or a new one didn't start |
 
 A time outside the file counts as a mismatch. `goto` and `marker` go to the nearest end of the file,
 `zoom` shows the part of the range that's in the file, and the command prints a warning and exits
