@@ -45,6 +45,41 @@ pub fn name(var: &Var, i: u32) -> String {
     format!("{}[{index}]", var.name)
 }
 
+/// A slice as people write it: `7:4`, `[7:4]`, or `5` for one bit. The
+/// indexes are the vector's own, in the order given.
+pub fn parse_slice(text: &str) -> Option<(i64, i64)> {
+    let text = text.trim();
+    let text = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')).unwrap_or(text);
+    let index = |s: &str| s.trim().parse::<i64>().ok();
+    match text.split_once(':') {
+        Some((from, to)) => Some((index(from)?, index(to)?)),
+        None => index(text).map(|i| (i, i)),
+    }
+}
+
+/// The bits, counted from the left, of the slice `[from:to]` of `var`, in
+/// the order it names them, so `[0:3]` of `bus[3:0]` has them reversed.
+/// `None` when an index is outside the vector.
+pub fn slice(var: &Var, from: i64, to: i64) -> Option<Vec<u32>> {
+    let (a, b) = (left_index(var, from)?, left_index(var, to)?);
+    Some(if a <= b {
+        (a..=b).collect()
+    } else {
+        (b..=a).rev().collect()
+    })
+}
+
+/// The bit, counted from the left, that has the index `index` in `var`.
+fn left_index(var: &Var, index: i64) -> Option<u32> {
+    let width = i64::from(var.width()?);
+    let i = match var.range {
+        Some((left, right)) if right > left => index - left,
+        Some((left, _)) => left - index,
+        None => width - 1 - index,
+    };
+    u32::try_from(i).ok().filter(|&i| i64::from(i) < width)
+}
+
 /// The bit, counted from the left, that `path` names in `var` when it names
 /// one bit, like `top.n[0]` of `top.n[3:0]`. A dump that declares the bits
 /// of a bus one by one, as gate level simulations write them, may come in
@@ -257,6 +292,33 @@ mod tests {
             signal: SignalId(0),
             enum_map: None,
         }
+    }
+
+    #[test]
+    fn slices_take_bits_by_the_vectors_own_indexes() {
+        assert_eq!(parse_slice("7:4"), Some((7, 4)));
+        assert_eq!(parse_slice(" [ 0 : 3 ] "), Some((0, 3)));
+        assert_eq!(parse_slice("5"), Some((5, 5)));
+        assert_eq!(parse_slice("7:"), None);
+        assert_eq!(parse_slice("a:b"), None);
+
+        let down = var(Some((3, 0)));
+        assert_eq!(slice(&down, 3, 2), Some(vec![0, 1]));
+        assert_eq!(slice(&down, 1, 0), Some(vec![2, 3]));
+        assert_eq!(slice(&down, 0, 1), Some(vec![3, 2]), "the order given");
+        assert_eq!(slice(&down, 2, 2), Some(vec![1]));
+        assert_eq!(slice(&down, 4, 0), None);
+        assert_eq!(slice(&down, 0, -1), None);
+        let up = var(Some((0, 3)));
+        assert_eq!(slice(&up, 0, 1), Some(vec![0, 1]));
+        let offset = var(Some((7, 4)));
+        assert_eq!(slice(&offset, 5, 4), Some(vec![2, 3]));
+        assert_eq!(slice(&offset, 3, 0), None);
+        assert_eq!(
+            slice(&var(None), 3, 3),
+            Some(vec![0]),
+            "no range counts down from width - 1"
+        );
     }
 
     #[test]

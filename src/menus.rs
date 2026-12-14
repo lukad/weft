@@ -157,6 +157,7 @@ fn menus(cx: &App) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Expand Bits", ExpandBits),
             MenuItem::action("Collapse Bits", CollapseBits),
+            MenuItem::action("Slice Bus...", SliceBus),
             MenuItem::action("Time Shift...", TimeShift),
             MenuItem::separator(),
             MenuItem::action("Add Decoder...", AddDecoder),

@@ -681,6 +681,25 @@ impl Document {
         self.time_format().at_zoom(self.viewport.ticks_per_px)
     }
 
+    /// The signal's name with all of its scopes, as a tooltip shows it:
+    /// `top.cpu.pc[31:0]`, `top.count[5]` for a bit and `top.count[7:4]` for
+    /// a slice. `None` for a group.
+    pub fn full_name(&self, row: &Row) -> Option<SharedString> {
+        let s = row.as_signal()?;
+        if let Some((name, _)) = weft_core::bit::split_combined(&s.path) {
+            return Some(name.to_string().into());
+        }
+        if let (Some(_), Some(var)) = (weft_core::bit::split_path(&s.path), s.var) {
+            // The vector's scopes, then the bit's own name.
+            let h = &self.wave.hierarchy;
+            return Some(match h.var(var).scope {
+                Some(scope) => format!("{}.{}", h.scope_path(scope), row.name).into(),
+                None => row.name.clone(),
+            });
+        }
+        Some(s.path.clone().into())
+    }
+
     /// For each row, the scopes to show in front of its name when another
     /// row in the same group, or at the top level, has the same name. Rows
     /// with an alias keep the name they were given.
@@ -1618,6 +1637,62 @@ impl Document {
             let hit = d.targets(row, false);
             d.expand_where(&hit);
         });
+    }
+
+    /// Adds a row for the bits `text` names of the bus in row `row`, like
+    /// `7:4` or `5`, by the bus's own indexes, right after the bus. It is a
+    /// vector combined from those bits, as GTKWave's are, so saved views
+    /// keep it. Returns the new row, or why there is none.
+    pub fn add_slice(&mut self, row: RowId, text: &str, cx: &mut Context<Self>) -> Result<RowId, String> {
+        let ix = self.index_of(row).ok_or("the row is gone")?;
+        let bus = &self.rows[ix];
+        let (Some(s), true) = (bus.as_signal(), self.can_expand(ix)) else {
+            return Err(format!("{} is no bus of the file", bus.label()));
+        };
+        let var_id = s.var.ok_or("the bus is not in the file")?;
+        let var = self.wave.hierarchy.var(var_id);
+        let (from, to) = weft_core::bit::parse_slice(text).ok_or("give bits like 7:4, or one bit like 5")?;
+        let bits = weft_core::bit::slice(var, from, to).ok_or_else(|| {
+            let outside = if weft_core::bit::slice(var, from, from).is_none() {
+                from
+            } else {
+                to
+            };
+            format!("{} has no bit {outside}", var.display_name())
+        })?;
+        let path = match bits[..] {
+            [bit] => weft_core::bit::path(&s.path, bit),
+            _ => {
+                let scope = s.path.strip_suffix(&var.display_name()).unwrap_or("");
+                let name = format!("{scope}{}[{from}:{to}]", var.name);
+                let paths: Vec<String> = bits.iter().map(|&b| weft_core::bit::path(&s.path, b)).collect();
+                let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                weft_core::bit::combined_path(&name, &paths)
+            }
+        };
+        let format = Format::new(s.format.radix);
+        let (color, depth, shift) = (bus.color, bus.depth, s.shift);
+        let id = self.undoable(|d| {
+            let mut slice = d.row_for_path(&path, format, color, None, None);
+            slice.depth = depth;
+            if let Some(s) = slice.as_signal_mut() {
+                s.shift = shift;
+            }
+            // After the bus and the bit rows that follow it.
+            let at = ix + 1 + d.bit_rows_after(ix);
+            let id = slice.id;
+            for r in d.rows.iter_mut() {
+                r.selected = false;
+            }
+            slice.selected = true;
+            d.rows.insert(at, slice);
+            d.anchor = Some(id);
+            d.lead = None;
+            id
+        });
+        self.load_signals(cx);
+        cx.notify();
+        Ok(id)
     }
 
     pub fn expand_selected_bits(&mut self) {
@@ -4513,6 +4588,80 @@ mod tests {
         let vars = wave.hierarchy.var_ids().collect();
         let doc = cx.new(|cx| Document::new("basic.vcd".into(), wave, Radix::Hex, cx));
         (doc, vars)
+    }
+
+    #[gpui_kit::test]
+    fn a_bus_slices_into_a_row_of_its_bits(cx: &mut TestAppContext) {
+        let (doc, _) = open(cx);
+        doc.update(cx, |d, cx| {
+            let h = &d.wave.hierarchy;
+            let (count, clk) = (
+                h.resolve_path("top.count[7:0]").unwrap(),
+                h.resolve_path("top.clk").unwrap(),
+            );
+            d.add_vars(&[count, clk], None, cx);
+            let (bus, one) = (d.rows[0].id, d.rows[1].id);
+
+            assert_eq!(d.add_slice(bus, "9:4", cx), Err("count[7:0] has no bit 9".into()));
+            assert_eq!(d.add_slice(bus, "4:-1", cx), Err("count[7:0] has no bit -1".into()));
+            assert!(d.add_slice(bus, "7-4", cx).is_err());
+            assert!(d.add_slice(one, "0", cx).is_err(), "a single bit is no bus");
+            assert_eq!(d.rows.len(), 2);
+
+            let slice = d.add_slice(bus, "7:4", cx).unwrap();
+            assert_eq!(d.rows[1].id, slice);
+            assert_eq!(d.rows[1].name.as_ref(), "count[7:4]");
+            assert!(d.rows[1].selected && !d.rows[0].selected);
+            let path = &d.rows[1].as_signal().unwrap().path;
+            assert_eq!(
+                path,
+                "#{top.count[7:4]} (0)top.count[7:0] (1)top.count[7:0] (2)top.count[7:0] (3)top.count[7:0]"
+            );
+            // One bit is a bit row, after the slice, which follows the bus.
+            d.add_slice(bus, "[5]", cx).unwrap();
+            assert_eq!(d.rows[1].as_signal().unwrap().path, "(2)top.count[7:0]");
+            assert_eq!(d.rows[2].id, slice);
+            // The tooltip names each with its scopes.
+            let full: Vec<Option<gpui_kit::SharedString>> = d.rows.iter().map(|r| d.full_name(r)).collect();
+            let full: Vec<Option<&str>> = full.iter().map(|n| n.as_deref()).collect();
+            assert_eq!(
+                full,
+                [
+                    Some("top.count[7:0]"),
+                    Some("top.count[5]"),
+                    Some("top.count[7:4]"),
+                    Some("top.clk")
+                ]
+            );
+            assert!(d.undo(cx));
+            assert_eq!(d.rows.len(), 3);
+
+            // A saved view keeps the slice.
+            let view = d.to_view_file();
+            d.apply_view(&view, cx);
+            assert_eq!(d.rows[1].name.as_ref(), "count[7:4]");
+            assert!(matches!(
+                d.rows[1].as_signal().unwrap().source,
+                Some(Source::Combined(_))
+            ));
+            d.build_envelopes(cx);
+        });
+        for _ in 0..2 {
+            cx.run_until_parked();
+            doc.update(cx, |d, cx| d.build_envelopes(cx));
+        }
+        cx.run_until_parked();
+        doc.update(cx, |d, _| {
+            let s = d.signal(&d.rows[1]).expect("built");
+            let text = |k: usize| match s.value(k) {
+                weft_core::Value::Bits(b) => (0..b.width()).rev().map(|i| b.bit(i).to_char()).collect::<String>(),
+                _ => unreachable!(),
+            };
+            // The upper half of 00, a5 and ff.
+            let changes: Vec<(u64, String)> = (0..s.change_count()).map(|k| (s.time_at(k), text(k))).collect();
+            let expect = [(0, "0000"), (10, "1010"), (20, "1111")];
+            assert_eq!(changes, expect.map(|(t, v)| (t, v.to_string())));
+        });
     }
 
     #[gpui_kit::test]

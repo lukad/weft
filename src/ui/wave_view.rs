@@ -945,9 +945,13 @@ impl WaveView {
                         )
                         .child(
                             div()
+                                .id(("name", id.0))
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
+                                .when_some(doc.full_name(row), |d, name| {
+                                    d.tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                                })
                                 .when(missing, |d| d.text_color(theme.muted_foreground).italic())
                                 .when(row.alias.is_some(), |d| d.font_semibold())
                                 .child(with_prefix(prefixes[ix].as_ref(), label, theme.muted_foreground)),
@@ -1584,6 +1588,12 @@ fn row_menu(
                 d.expand_bits(id);
                 cx.notify();
             });
+        }));
+    }
+    if collapses_bits || expands_bits {
+        let doc = doc_entity.clone();
+        menu = menu.item(PopupMenuItem::new("Slice Bus...").on_click(move |_, window, cx| {
+            jump_dialog::slice_bus(doc.clone(), Some(id), window, cx);
         }));
     }
     if row.as_signal().is_some() {

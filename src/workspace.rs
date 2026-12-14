@@ -1457,6 +1457,11 @@ impl Render for Workspace {
                     jump_dialog::go_to_time(doc, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &SliceBus, window, cx| {
+                if let Some(doc) = this.doc.clone() {
+                    jump_dialog::slice_bus(doc, None, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &TimeShift, window, cx| {
                 if let Some(doc) = this.doc.clone() {
                     jump_dialog::time_shift(doc, None, window, cx);

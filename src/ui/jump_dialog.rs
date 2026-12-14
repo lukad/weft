@@ -160,6 +160,64 @@ fn shift(doc: &Entity<Document>, field: &Entity<Field>, ids: &[RowId], cx: &mut 
     }
 }
 
+/// Asks which bits of a bus to show in a row of their own, for the bus in
+/// row `row` or else the selected one.
+pub fn slice_bus(doc: Entity<Document>, row: Option<RowId>, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| show_slice_bus(doc, row, window, cx));
+}
+
+fn show_slice_bus(doc: Entity<Document>, row: Option<RowId>, window: &mut Window, cx: &mut App) {
+    let d = doc.read(cx);
+    let bus = match row {
+        Some(id) => d.index_of(id).map(|ix| &d.rows[ix]),
+        None => d.value_search_row(),
+    };
+    let bus = bus.filter(|r| d.index_of(r.id).is_some_and(|ix| d.can_expand(ix)));
+    let Some((bus, var)) = bus.and_then(|r| Some((r, r.as_signal()?.var?))) else {
+        let toast = Notification::info("Select a bus to slice first.")
+            .id::<SeekToast>()
+            .autohide(true);
+        window.push_notification(toast, cx);
+        return;
+    };
+    let (id, title) = (bus.id, SharedString::from(format!("Slice of {}", bus.label())));
+    let v = d.wave.hierarchy.var(var);
+    // The left half of the bus, 7:4 of [7:0] or 0:3 of [0:7].
+    let example = match v.range {
+        Some((left, right)) if left > right => format!("{left}:{}", (left + right + 1).div_euclid(2)),
+        Some((left, right)) => format!("{left}:{}", (left + right).div_euclid(2)),
+        None => "7:4".into(),
+    };
+    let hint = format!("The bits to show in a row of their own, like {example}, or one bit.");
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder(example));
+    let field = cx.new(|cx| Field::new(input.clone(), hint, cx));
+    window.open_dialog(cx, move |dialog, _, _| {
+        let (doc, field) = (doc.clone(), field.clone());
+        dialog
+            .title(title.clone())
+            .width(px(400.))
+            .child(field.clone())
+            .on_ok(move |_, _, cx| slice(&doc, &field, id, cx))
+    });
+    focus_field(&input, window, cx);
+}
+
+/// Adds the typed slice. False, with the field saying why, when it names
+/// no bits of the bus.
+fn slice(doc: &Entity<Document>, field: &Entity<Field>, id: RowId, cx: &mut App) -> bool {
+    let text = field.read(cx).input.read(cx).value().to_string();
+    match doc.update(cx, |d, cx| d.add_slice(id, &text, cx)) {
+        Ok(_) => true,
+        Err(e) => {
+            field.update(cx, |f, cx| {
+                f.error = Some(e.into());
+                cx.notify();
+            });
+            false
+        }
+    }
+}
+
 /// Asks for a value of the selected row and moves the cursor to the next
 /// or previous time the row takes it.
 pub fn find_value(doc: Entity<Document>, window: &mut Window, cx: &mut App) {

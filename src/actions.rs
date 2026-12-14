@@ -74,6 +74,7 @@ actions!(
         ExpandAllGroups,
         ExpandBits,
         CollapseBits,
+        SliceBus,
         TimeShift,
         ShowMarkers,
         ToggleSidebar,
