@@ -128,6 +128,11 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<PathBuf>,
     },
+    /// Saves a picture of the view at `path`, an SVG or a PNG by its
+    /// extension: every row, and the time range on screen.
+    Export {
+        path: PathBuf,
+    },
     /// Closes the window. Weft replies, then closes the connection.
     Close,
     /// Quits Weft. Weft replies, then closes the connection.
@@ -839,6 +844,13 @@ mod tests {
             path: Some("/w/v.weft".into()),
         });
         assert_eq!(encode(&save_to), "{\"cmd\":\"save\",\"path\":\"/w/v.weft\"}\n");
+        let export: Request = decode(r#"{"cmd":"export","path":"/w/fail.png"}"#).unwrap();
+        assert_eq!(
+            export.command,
+            Command::Export {
+                path: "/w/fail.png".into()
+            }
+        );
         assert_eq!(decode::<Request>(r#"{"cmd":"close"}"#).unwrap().command, Command::Close);
         assert_eq!(decode::<Request>(r#"{"cmd":"quit"}"#).unwrap().command, Command::Quit);
     }

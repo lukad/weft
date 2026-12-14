@@ -22,6 +22,7 @@ actions!(
         Reload,
         SaveView,
         SaveViewAs,
+        ExportImage,
         LoadValueMap,
         LoadValueFilter,
         AddDecoder,

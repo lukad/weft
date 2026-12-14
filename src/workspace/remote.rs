@@ -151,6 +151,20 @@ impl Workspace {
                 let (paths, time, radix) = (paths.clone(), time.clone(), *radix);
                 get(doc, paths, time, radix, request, cx);
             }
+            Command::Export { path } => {
+                let Some(waves) = self.waves.clone() else {
+                    request.answer(Reply::error("no file is open"));
+                    return;
+                };
+                let export = waves.update(cx, |w, cx| w.export(path.clone(), window, cx));
+                cx.spawn(async move |_, _| {
+                    request.answer(match export.await {
+                        Ok(()) => Reply::ok(),
+                        Err(e) => Reply::error(format!("{e:#}")),
+                    });
+                })
+                .detach();
+            }
             Command::Save { path } => {
                 let Some(path) = path.clone().or_else(|| doc.read(cx).view_path.clone()) else {
                     request.answer(Reply::error("the view has no file yet, give a path to save it to"));
@@ -293,6 +307,7 @@ fn apply(d: &mut Document, command: &Command) -> Result<Reply, String> {
         | Command::Signals { .. }
         | Command::Get { .. }
         | Command::Save { .. }
+        | Command::Export { .. }
         | Command::Close
         | Command::Quit
         | Command::Reload => {

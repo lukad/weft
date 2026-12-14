@@ -191,6 +191,11 @@ pub enum Verb {
         /// The file to save to. It becomes the view's file, as with Save View As.
         file: Option<PathBuf>,
     },
+    /// Save a picture of the view, every row and the time range on screen.
+    Export {
+        /// A .png or .svg file.
+        file: PathBuf,
+    },
     /// Close the window.
     Close,
     /// Quit Weft.
@@ -698,6 +703,7 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, Failure> {
         Verb::Save { file } => Command::Save {
             path: file.map(absolute),
         },
+        Verb::Export { file } => Command::Export { path: absolute(file) },
         Verb::Close => Command::Close,
         Verb::Quit => Command::Quit,
         Verb::View { file } => Command::View { path: absolute(file) },
@@ -1497,6 +1503,7 @@ mod tests {
         ));
         assert!(matches!(parse(&["save"]).command, Some(Verb::Save { file: None })));
         assert!(matches!(parse(&["quit"]).command, Some(Verb::Quit)));
+        assert!(matches!(parse(&["export", "a.png"]).command, Some(Verb::Export { .. })));
         for wrong in [
             &["marker"][..],
             &["marker", "1us", "--clear"],

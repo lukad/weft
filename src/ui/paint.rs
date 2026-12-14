@@ -18,6 +18,7 @@ use weft_core::{Format, FormatContext, SignalData, Span, ValueNames, Viewport};
 use crate::document::Marker;
 use crate::theme::WaveColors;
 use crate::ui::scrollbar::{BAR_SIZE, Bar, ScrollAxis, Scrollbars};
+use crate::ui::surface::{DrawSurface, Shape};
 
 pub const RULER_HEIGHT: f32 = 28.0;
 /// Most ruler ticks drawn in one frame, a guard against bad zoom states.
@@ -127,26 +128,26 @@ impl Ctx<'_> {
         self.left as f64 + self.f.viewport.x_of(t as f64)
     }
 
-    fn quad(&self, window: &mut Window, x: f32, y: f32, w: f32, h: f32, color: Hsla) {
+    fn quad(&self, s: &mut dyn DrawSurface, x: f32, y: f32, w: f32, h: f32, color: Hsla) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        window.paint_quad(fill(rect(x, y, w, h), color));
+        s.quad(rect(x, y, w, h), color, Corners::default());
     }
 
     /// A vertical line, snapped, at least one device pixel wide.
-    fn vline(&self, window: &mut Window, x: f32, y0: f32, y1: f32, w: f32, color: Hsla) {
+    fn vline(&self, s: &mut dyn DrawSurface, x: f32, y0: f32, y1: f32, w: f32, color: Hsla) {
         let w = self.px.line(w);
         let x = self.px.snap(x - w / 2.0);
-        self.quad(window, x, y0.min(y1), w, (y1 - y0).abs().max(w), color);
+        self.quad(s, x, y0.min(y1), w, (y1 - y0).abs().max(w), color);
     }
 
-    fn hline(&self, window: &mut Window, x0: f32, x1: f32, y: f32, w: f32, color: Hsla) {
+    fn hline(&self, s: &mut dyn DrawSurface, x0: f32, x1: f32, y: f32, w: f32, color: Hsla) {
         let w = self.px.line(w);
         let x0 = self.px.snap(x0);
         let x1 = self.px.snap(x1);
         self.quad(
-            window,
+            s,
             x0,
             self.px.snap(y - w / 2.0),
             (x1 - x0).max(self.px.line(1.0)),
@@ -157,31 +158,19 @@ impl Ctx<'_> {
 
     /// A run of changes too close to draw one by one: a light band between
     /// both levels, edged at top and bottom.
-    fn dense(&self, window: &mut Window, x0: f32, x1: f32, top: f32, bottom: f32, color: Hsla) {
+    fn dense(&self, s: &mut dyn DrawSurface, x0: f32, x1: f32, top: f32, bottom: f32, color: Hsla) {
         let x0 = self.px.snap(x0.max(self.left));
         let x1 = x1.min(self.right).max(x0 + self.px.line(1.0));
-        self.quad(window, x0, top, x1 - x0, bottom - top, color.opacity(0.22));
-        self.hline(window, x0, x1, top, 1.0, color.opacity(0.85));
-        self.hline(window, x0, x1, bottom, 1.0, color.opacity(0.85));
+        self.quad(s, x0, top, x1 - x0, bottom - top, color.opacity(0.22));
+        self.hline(s, x0, x1, top, 1.0, color.opacity(0.85));
+        self.hline(s, x0, x1, bottom, 1.0, color.opacity(0.85));
     }
 
-    fn text(&self, window: &mut Window, cx: &mut App, text: String, (x, y): (f32, f32), color: Hsla, size: Pixels) {
+    fn text(&self, s: &mut dyn DrawSurface, text: String, (x, y): (f32, f32), color: Hsla, size: Pixels) {
         if text.is_empty() {
             return;
         }
-        let text: SharedString = text.into();
-        let run = TextRun {
-            len: text.len(),
-            font: self.f.mono.clone(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let line = window.text_system().shape_line(text, size, &[run], None);
-        let line_height = size * 1.25;
-        line.paint(point(px(x), px(y)), line_height, TextAlign::Left, None, window, cx)
-            .ok();
+        s.text(&text, point(px(x), px(y)), &self.f.mono, size, color);
     }
 
     /// A small label in the ruler on a rounded backing, so the tick labels
@@ -192,7 +181,7 @@ impl Ctx<'_> {
     }
 
     /// A chip in the ruler lane: its fills painted in order, then its text.
-    fn chip(&self, window: &mut Window, cx: &mut App, chip: Chip, text: String, fills: &[Hsla], color: Hsla) {
+    fn chip(&self, s: &mut dyn DrawSurface, chip: Chip, text: String, fills: &[Hsla], color: Hsla) {
         let top = self.bounds.top().as_f32() + LANE_TOP;
         let (round, square) = (px(3.), px(0.));
         let corners = match chip.hang {
@@ -212,17 +201,10 @@ impl Ctx<'_> {
         };
         let x = self.px.snap(chip.x);
         for &f in fills {
-            window.paint_quad(fill(rect(x, top, chip.w, LANE_HEIGHT), f).corner_radii(corners));
+            s.quad(rect(x, top, chip.w, LANE_HEIGHT), f, corners);
         }
         let size = self.f.font_size * 0.9;
-        self.text(
-            window,
-            cx,
-            text,
-            (self.px.snap(chip.x + CHIP_PAD), top + 0.5),
-            color,
-            size,
-        );
+        self.text(s, text, (self.px.snap(chip.x + CHIP_PAD), top + 0.5), color, size);
     }
 
     /// Width of `n` monospace chars at the frame font size.
@@ -231,7 +213,7 @@ impl Ctx<'_> {
     }
 }
 
-pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, s: &mut dyn DrawSurface) {
     let left = bounds.left().as_f32();
     let width = bounds.size.width.as_f32();
     let c = Ctx {
@@ -241,7 +223,7 @@ pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
         right: left + width,
         width,
         px: Px {
-            scale: window.scale_factor(),
+            scale: s.scale_factor(),
         },
     };
     let rows_top = bounds.top().as_f32() + RULER_HEIGHT;
@@ -251,38 +233,38 @@ pub fn paint(frame: &Frame, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
     );
 
     let chips = ruler_chips(&c);
-    window.paint_layer(|window| {
+    s.layer(&mut |s| {
         let colors = &frame.colors;
         c.quad(
-            window,
+            s,
             left,
             bounds.top().as_f32(),
             width,
             bounds.size.height.as_f32(),
             colors.bg,
         );
-        paint_ruler(&c, &chips, window, cx);
-        window.with_content_mask(Some(ContentMask { bounds: rows_bounds }), |window| {
-            paint_grid(&c, rows_top, window);
+        paint_ruler(&c, &chips, s);
+        s.clip(rows_bounds, &mut |s| {
+            paint_grid(&c, rows_top, s);
             for row in &frame.rows {
                 let y = rows_top + row.top;
                 if row.selected {
-                    c.quad(window, left, y, width, row.height, colors.row_selected.opacity(0.45));
+                    c.quad(s, left, y, width, row.height, colors.row_selected.opacity(0.45));
                 }
                 // Row separator, very faint.
-                c.hline(window, left, c.right, y + row.height, 1.0, colors.grid.opacity(0.35));
-                paint_row(&c, row, y, window, cx);
+                c.hline(s, left, c.right, y + row.height, 1.0, colors.grid.opacity(0.35));
+                paint_row(&c, row, y, s);
             }
         });
     });
 
-    window.paint_layer(|window| {
-        paint_overlay(&c, &chips, rows_top, window, cx);
+    s.layer(&mut |s| {
+        paint_overlay(&c, &chips, rows_top, s);
     });
     // The zoom drag label gets a layer of its own, so its backing covers
     // the text of everything under it.
     if let Some((a, b)) = frame.zoom_drag {
-        window.paint_layer(|window| paint_zoom_label(&c, a + left, b + left, window, cx));
+        s.layer(&mut |s| paint_zoom_label(&c, a + left, b + left, s));
     }
 }
 
@@ -304,12 +286,12 @@ fn view_time(c: &Ctx) -> TimeFormat {
     c.f.time_format.at_zoom(c.f.viewport.ticks_per_px)
 }
 
-fn paint_ruler(c: &Ctx, chips: &RulerChips, window: &mut Window, cx: &mut App) {
+fn paint_ruler(c: &Ctx, chips: &RulerChips, s: &mut dyn DrawSurface) {
     let colors = &c.f.colors;
     let top = c.bounds.top().as_f32();
     let bottom = top + RULER_HEIGHT;
-    c.quad(window, c.left, top, c.width, RULER_HEIGHT, colors.ruler_bg);
-    c.hline(window, c.left, c.right, bottom - 0.5, 1.0, colors.border);
+    c.quad(s, c.left, top, c.width, RULER_HEIGHT, colors.ruler_bg);
+    c.hline(s, c.left, c.right, bottom - 0.5, 1.0, colors.border);
 
     let step = ruler_step(c);
     let vp = &c.f.viewport;
@@ -322,7 +304,7 @@ fn paint_ruler(c: &Ctx, chips: &RulerChips, window: &mut Window, cx: &mut App) {
         let mut n = 0;
         while t <= t_end && n < MAX_TICKS * 5 {
             let x = c.x(t);
-            c.vline(window, x, bottom - 4.0, bottom, 1.0, colors.muted.opacity(0.45));
+            c.vline(s, x, bottom - 4.0, bottom, 1.0, colors.muted.opacity(0.45));
             t += minor;
             n += 1;
         }
@@ -332,7 +314,7 @@ fn paint_ruler(c: &Ctx, chips: &RulerChips, window: &mut Window, cx: &mut App) {
     let mut n = 0;
     while t <= t_end && n < MAX_TICKS {
         let x = c.x(t);
-        c.vline(window, x, bottom - 9.0, bottom, 1.0, colors.muted.opacity(0.8));
+        c.vline(s, x, bottom - 9.0, bottom, 1.0, colors.muted.opacity(0.8));
         let label = c.f.time_format.format_tick(t, step);
         let extent = Chip {
             x: x + 4.0,
@@ -341,14 +323,14 @@ fn paint_ruler(c: &Ctx, chips: &RulerChips, window: &mut Window, cx: &mut App) {
         };
         // A label half under the cursor pill or a flag reads as noise.
         if !chips.covers(extent) {
-            c.text(window, cx, label, (c.px.snap(x + 4.0), top + 4.0), colors.muted, size);
+            c.text(s, label, (c.px.snap(x + 4.0), top + 4.0), colors.muted, size);
         }
         t += step;
         n += 1;
     }
 }
 
-fn paint_grid(c: &Ctx, rows_top: f32, window: &mut Window) {
+fn paint_grid(c: &Ctx, rows_top: f32, s: &mut dyn DrawSurface) {
     let step = ruler_step(c);
     let vp = &c.f.viewport;
     let mut t = (vp.start / step).ceil() * step;
@@ -356,7 +338,7 @@ fn paint_grid(c: &Ctx, rows_top: f32, window: &mut Window) {
     let bottom = c.bounds.bottom().as_f32();
     let mut n = 0;
     while t <= t_end && n < MAX_TICKS {
-        c.vline(window, c.x(t), rows_top, bottom, 1.0, c.f.colors.grid.opacity(0.6));
+        c.vline(s, c.x(t), rows_top, bottom, 1.0, c.f.colors.grid.opacity(0.6));
         t += step;
         n += 1;
     }
@@ -371,9 +353,9 @@ fn padded(c: &Ctx, y: f32, height: f32) -> (f32, f32) {
     (y + pad, y + height - pad)
 }
 
-fn paint_row(c: &Ctx, row: &RowPaint, y: f32, window: &mut Window, cx: &mut App) {
+fn paint_row(c: &Ctx, row: &RowPaint, y: f32, s: &mut dyn DrawSurface) {
     if let Some(group) = &row.group {
-        paint_group(c, row, group, y, window);
+        paint_group(c, row, group, y, s);
         return;
     }
     let Some(signal) = &row.signal else {
@@ -383,7 +365,7 @@ fn paint_row(c: &Ctx, row: &RowPaint, y: f32, window: &mut Window, cx: &mut App)
         return;
     }
     if let Some(lane) = &row.analog {
-        paint_analog(c, row, lane, signal.as_ref(), y, window, cx);
+        paint_analog(c, row, lane, signal.as_ref(), y, s);
         return;
     }
     let (top, bottom) = padded(c, y, row.height);
@@ -398,17 +380,17 @@ fn paint_row(c: &Ctx, row: &RowPaint, y: f32, window: &mut Window, cx: &mut App)
     let min_dt = c.f.viewport.ticks_per_px * min_px;
     let segs = segments(signal.as_ref(), t0, t1, c.f.span.end, min_dt);
     match row.encoding {
-        Encoding::Event => paint_events(c, row, signal.as_ref(), segs, top, bottom, window),
-        e if e.is_single_bit() => paint_bit(c, row, signal.as_ref(), segs, top, bottom, window),
-        _ => paint_bus(c, row, signal.as_ref(), segs, top, bottom, window, cx),
+        Encoding::Event => paint_events(c, row, signal.as_ref(), segs, top, bottom, s),
+        e if e.is_single_bit() => paint_bit(c, row, signal.as_ref(), segs, top, bottom, s),
+        _ => paint_bus(c, row, signal.as_ref(), segs, top, bottom, s),
     }
 }
 
 /// A group header lane: a faint band in the group color, and for a folded
 /// group a tick wherever one of its signals changes, or a dense band where
 /// changes crowd together.
-fn paint_group(c: &Ctx, row: &RowPaint, group: &GroupLane, y: f32, window: &mut Window) {
-    c.quad(window, c.left, y, c.width, row.height, row.color.opacity(0.06));
+fn paint_group(c: &Ctx, row: &RowPaint, group: &GroupLane, y: f32, s: &mut dyn DrawSurface) {
+    c.quad(s, c.left, y, c.width, row.height, row.color.opacity(0.06));
     if !group.collapsed || group.members.is_empty() {
         return;
     }
@@ -428,10 +410,10 @@ fn paint_group(c: &Ctx, row: &RowPaint, group: &GroupLane, y: f32, window: &mut 
         }
         let dense = i - start >= 3 || marks[start..i].contains(&2);
         if dense {
-            c.dense(window, c.left + start as f32, c.left + i as f32, top, bottom, row.color);
+            c.dense(s, c.left + start as f32, c.left + i as f32, top, bottom, row.color);
         } else {
             for col in start..i {
-                c.vline(window, c.left + col as f32 + 0.5, top, bottom, 1.5, row.color);
+                c.vline(s, c.left + col as f32 + 0.5, top, bottom, 1.5, row.color);
             }
         }
     }
@@ -574,7 +556,7 @@ fn paint_bit<'a>(
     segs: impl Iterator<Item = Segment> + 'a,
     top: f32,
     bottom: f32,
-    window: &mut Window,
+    s: &mut dyn DrawSurface,
 ) {
     let colors = &c.f.colors;
     let lw = 1.5;
@@ -591,7 +573,7 @@ fn paint_bit<'a>(
         let x1c = x1.min(c.right);
         match seg {
             Segment::Dense { .. } => {
-                c.dense(window, x0c, x1c, top, bottom, row.color);
+                c.dense(s, x0c, x1c, top, bottom, row.color);
                 prev = None;
             }
             Segment::Stable { change, .. } => {
@@ -619,15 +601,15 @@ fn paint_bit<'a>(
                 };
                 match level {
                     Level::High => {
-                        c.quad(window, x0c, top, x1c - x0c, bottom - top, row.color.opacity(fill_alpha));
-                        c.hline(window, x0c, x1c, top, lw, color);
+                        c.quad(s, x0c, top, x1c - x0c, bottom - top, row.color.opacity(fill_alpha));
+                        c.hline(s, x0c, x1c, top, lw, color);
                     }
-                    Level::Low => c.hline(window, x0c, x1c, bottom, lw, color),
-                    Level::Z => c.hline(window, x0c, x1c, mid, lw, colors.z),
+                    Level::Low => c.hline(s, x0c, x1c, bottom, lw, color),
+                    Level::Z => c.hline(s, x0c, x1c, mid, lw, colors.z),
                     Level::X => {
-                        c.quad(window, x0c, top, x1c - x0c, bottom - top, colors.x.opacity(0.22));
-                        c.hline(window, x0c, x1c, top, 1.0, colors.x);
-                        c.hline(window, x0c, x1c, bottom, 1.0, colors.x);
+                        c.quad(s, x0c, top, x1c - x0c, bottom - top, colors.x.opacity(0.22));
+                        c.hline(s, x0c, x1c, top, 1.0, colors.x);
+                        c.hline(s, x0c, x1c, bottom, 1.0, colors.x);
                     }
                 }
                 // The edge into this value, when the change is on screen.
@@ -647,7 +629,7 @@ fn paint_bit<'a>(
                     } else {
                         (py, ly)
                     };
-                    c.vline(window, x0, a, b, lw, edge_color);
+                    c.vline(s, x0, a, b, lw, edge_color);
                 }
                 prev = Some((level, ly));
             }
@@ -662,37 +644,37 @@ fn paint_events<'a>(
     segs: impl Iterator<Item = Segment> + 'a,
     top: f32,
     bottom: f32,
-    window: &mut Window,
+    s: &mut dyn DrawSurface,
 ) {
     for seg in segs {
         let x = c.x(seg.start() as f64);
         match seg {
             Segment::Dense { .. } => {
-                c.dense(window, x, c.x(seg.end() as f64), top, bottom, row.color);
+                c.dense(s, x, c.x(seg.end() as f64), top, bottom, row.color);
             }
             Segment::Stable { .. } => {
                 if x < c.left || x > c.right {
                     continue;
                 }
-                c.vline(window, x, top, bottom, 1.5, row.color);
+                c.vline(s, x, top, bottom, 1.5, row.color);
                 // A small head so single events read as arrows.
-                c.quad(window, c.px.snap(x - 2.5), top, 5.0, 2.0, row.color);
+                c.quad(s, c.px.snap(x - 2.5), top, 5.0, 2.0, row.color);
             }
         }
     }
 }
 
 struct BusPaths {
-    stroke: PathBuilder,
-    fill: PathBuilder,
+    stroke: Shape,
+    fill: Shape,
     used: bool,
 }
 
 impl BusPaths {
     fn new() -> Self {
         Self {
-            stroke: PathBuilder::stroke(px(1.0)),
-            fill: PathBuilder::fill(),
+            stroke: Shape::stroke(1.0),
+            fill: Shape::fill(),
             used: false,
         }
     }
@@ -703,16 +685,12 @@ impl BusPaths {
         self.used = true;
     }
 
-    fn paint(self, window: &mut Window, color: Hsla, fill_alpha: f32) {
+    fn paint(self, s: &mut dyn DrawSurface, color: Hsla, fill_alpha: f32) {
         if !self.used {
             return;
         }
-        if let Ok(p) = self.fill.build() {
-            window.paint_path(p, color.opacity(fill_alpha));
-        }
-        if let Ok(p) = self.stroke.build() {
-            window.paint_path(p, color);
-        }
+        s.path(&self.fill, color.opacity(fill_alpha));
+        s.path(&self.stroke, color);
     }
 }
 
@@ -724,8 +702,7 @@ fn paint_bus<'a>(
     segs: impl Iterator<Item = Segment> + 'a,
     top: f32,
     bottom: f32,
-    window: &mut Window,
-    cx: &mut App,
+    s: &mut dyn DrawSurface,
 ) {
     let colors = c.f.colors;
     let mid = (top + bottom) / 2.0;
@@ -749,7 +726,7 @@ fn paint_bus<'a>(
             continue;
         }
         match seg {
-            Segment::Dense { .. } => c.dense(window, x0, x1, top, bottom, row.color),
+            Segment::Dense { .. } => c.dense(s, x0, x1, top, bottom, row.color),
             Segment::Stable { change, .. } => {
                 let value = signal.value(change);
                 // Between transactions there is nothing to draw.
@@ -806,15 +783,15 @@ fn paint_bus<'a>(
         }
     }
     let alpha = if colors.dark { 0.14 } else { 0.10 };
-    normal.paint(window, row.color, alpha);
+    normal.paint(s, row.color, alpha);
     for (tint, paths) in tinted {
-        paths.paint(window, tint, alpha);
+        paths.paint(s, tint, alpha);
     }
-    unknown_x.paint(window, colors.x, 0.22);
-    unknown_z.paint(window, colors.z, 0.12);
+    unknown_x.paint(s, colors.x, 0.22);
+    unknown_z.paint(s, colors.z, 0.12);
     let ty = mid - text_h / 2.0;
     for (text, x, color) in labels {
-        c.text(window, cx, text, (c.px.snap(x), ty), color, text_size);
+        c.text(s, text, (c.px.snap(x), ty), color, text_size);
     }
 }
 
@@ -904,26 +881,18 @@ fn analog_plot(
 /// column spans the smallest to the largest value under it, read from the
 /// envelope. Columns are logical pixels: device pixel columns cost twice the
 /// quads on a Retina screen for little to see.
-fn paint_analog(
-    c: &Ctx,
-    row: &RowPaint,
-    lane: &AnalogLane,
-    signal: &dyn SignalData,
-    y: f32,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn paint_analog(c: &Ctx, row: &RowPaint, lane: &AnalogLane, signal: &dyn SignalData, y: f32, s: &mut dyn DrawSurface) {
     let (top, bottom) = padded(c, y, row.height);
     let (Some(envelope), Some(plot)) = (&lane.envelope, analog_plot(c, row, lane, signal, top, bottom)) else {
         // Still building: show where the signal has values, as a dense run.
-        c.dense(window, c.x(signal.time_at(0) as f64), c.right, top, bottom, row.color);
+        c.dense(s, c.x(signal.time_at(0) as f64), c.right, top, bottom, row.color);
         return;
     };
     let colors = c.f.colors;
     let has_zero = plot.lo < 0.0 && plot.hi > 0.0;
     let base = if has_zero { plot.y(0.0) } else { bottom };
     if has_zero {
-        c.hline(window, c.left, c.right, base, 1.0, colors.grid);
+        c.hline(s, c.left, c.right, base, 1.0, colors.grid);
     }
     let mut trace = Trace {
         c,
@@ -933,12 +902,8 @@ fn paint_analog(
         fill: row.color.opacity(if colors.dark { 0.12 } else { 0.09 }),
         last: None,
         run: None,
-        line: PathBuilder::stroke(px(TRACE_WIDTH)).with_style(PathStyle::Stroke(StrokeOptions {
-            line_width: TRACE_WIDTH,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        })),
-        area: PathBuilder::fill(),
+        line: Shape::stroke(TRACE_WIDTH).round(),
+        area: Shape::fill(),
         pen: None,
         used: false,
         next_column: 0,
@@ -972,15 +937,15 @@ fn paint_analog(
             c.f.span.end.max(start)
         };
         if k + 1 < n && ((end - start) as f64) < column_dt {
-            k = trace.dense(window, signal, envelope, &row.format, k);
+            k = trace.dense(s, signal, envelope, &row.format, k);
             continue;
         }
         let value = signal.value(k);
         match to_f64(&value, &row.format) {
-            None if value.is_gap() => trace.gap(window),
+            None if value.is_gap() => trace.gap(s),
             None => {
                 let kind = value.unknown();
-                if let Some((a, b)) = trace.unknown(window, c.x(start as f64), c.x(end as f64), kind) {
+                if let Some((a, b)) = trace.unknown(s, c.x(start as f64), c.x(end as f64), kind) {
                     // Named like the bus rows name it, so it reads as a value
                     // and not as a smudge. Just the letter when that is too long.
                     let (letter, color, y) = match kind {
@@ -1004,21 +969,21 @@ fn paint_analog(
                     .then(|| to_f64(&signal.value(k + 1), &row.format))
                     .flatten()
                     .unwrap_or(v);
-                trace.slope(window, c.raw_x(start), v, c.raw_x(end), next);
+                trace.slope(s, c.raw_x(start), v, c.raw_x(end), next);
             }
-            Some(v) => trace.step(window, c.x(start as f64), c.x(end as f64), v),
+            Some(v) => trace.step(s, c.x(start as f64), c.x(end as f64), v),
         }
         k += 1;
     }
-    trace.finish(window);
+    trace.finish(s);
     for (text, at, color) in labels {
-        c.text(window, cx, text, at, color, size);
+        c.text(s, text, at, color, size);
     }
 }
 
 /// The top and bottom of the scale of each analog row tall enough to spare
 /// the room. They go in the overlay, so the traces never cross them.
-fn paint_analog_scales(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App) {
+fn paint_analog_scales(c: &Ctx, rows_top: f32, s: &mut dyn DrawSurface) {
     let size = c.f.font_size * 0.85;
     let text_h = size.as_f32() * 1.25;
     for row in &c.f.rows {
@@ -1037,8 +1002,8 @@ fn paint_analog_scales(c: &Ctx, rows_top: f32, window: &mut Window, cx: &mut App
             let text = format_real(v);
             let x = c.px.snap(c.left + 2.0);
             let w = c.text_width(text.chars().count()) * 0.85 + 6.0;
-            window.paint_quad(fill(rect(x, ty, w, text_h), c.f.colors.bg.opacity(0.8)).corner_radii(px(3.)));
-            c.text(window, cx, text, (x + 3.0, ty), c.f.colors.muted, size);
+            s.quad(rect(x, ty, w, text_h), c.f.colors.bg.opacity(0.8), Corners::all(px(3.)));
+            c.text(s, text, (x + 3.0, ty), c.f.colors.muted, size);
         }
     }
 }
@@ -1057,8 +1022,8 @@ struct Trace<'a> {
     last: Option<(f32, f32)>,
     /// Dense columns waiting to be drawn, merged while they match.
     run: Option<Column>,
-    line: PathBuilder,
-    area: PathBuilder,
+    line: Shape,
+    area: Shape,
     /// The end of the line so far.
     pen: Option<Point<Pixels>>,
     used: bool,
@@ -1088,7 +1053,7 @@ impl Trace<'_> {
 
     /// A vertical stroke at `x` from the last piece to `y`, so the trace has
     /// no gaps.
-    fn join(&self, window: &mut Window, x: f32, y: f32) {
+    fn join(&self, s: &mut dyn DrawSurface, x: f32, y: f32) {
         let Some((a, b)) = self.last else {
             return;
         };
@@ -1098,25 +1063,25 @@ impl Trace<'_> {
         let from = y.clamp(a, b);
         let w = TRACE_WIDTH / 2.0;
         self.c
-            .vline(window, x, from.min(y) - w, from.max(y) + w, TRACE_WIDTH, self.color);
+            .vline(s, x, from.min(y) - w, from.max(y) + w, TRACE_WIDTH, self.color);
     }
 
     /// A value held from `x0` to `x1`.
-    fn step(&mut self, window: &mut Window, x0: f32, x1: f32, v: f64) {
-        self.flush(window);
+    fn step(&mut self, s: &mut dyn DrawSurface, x0: f32, x1: f32, v: f64) {
+        self.flush(s);
         let c = self.c;
         let y = self.plot.y(v);
         let (a, b) = (c.px.snap(x0.max(self.drawn_to())), c.px.snap(x1.min(c.right + 2.0)));
         if b > a {
-            c.quad(window, a, y.min(self.base), b - a, (self.base - y).abs(), self.fill);
-            c.hline(window, a, b, y, TRACE_WIDTH, self.color);
-            self.join(window, a, y);
+            c.quad(s, a, y.min(self.base), b - a, (self.base - y).abs(), self.fill);
+            c.hline(s, a, b, y, TRACE_WIDTH, self.color);
+            self.join(s, a, y);
         }
         self.last = Some((y, y));
     }
 
     /// A straight line from `va` at `xa` to `vb` at `xb`.
-    fn slope(&mut self, window: &mut Window, xa: f64, va: f64, xb: f64, vb: f64) {
+    fn slope(&mut self, s: &mut dyn DrawSurface, xa: f64, va: f64, xb: f64, vb: f64) {
         let c = self.c;
         let (ya, yb) = (self.plot.y(va), self.plot.y(vb));
         // Clipped just outside the canvas, so far off points never reach
@@ -1127,17 +1092,17 @@ impl Trace<'_> {
                 xb.min(c.right as f64 + 2.0) as f32,
             );
             if x1 > x0 {
-                self.push_column(window, x0, x1, Some((ya.min(yb), ya.max(yb))), false);
+                self.push_column(s, x0, x1, Some((ya.min(yb), ya.max(yb))), false);
             }
             self.pen = None;
             return;
         }
-        self.flush(window);
+        self.flush(s);
         let Some((xa, ya, xb, yb)) = clip(xa, ya, xb, yb, self.drawn_to() as f64, c.right as f64 + 2.0) else {
             self.last = Some((yb, yb));
             return;
         };
-        self.join(window, xa, ya);
+        self.join(s, xa, ya);
         let (pa, pb) = (point(px(xa), px(ya)), point(px(xb), px(yb)));
         if self.pen != Some(pa) {
             self.line.move_to(pa);
@@ -1151,16 +1116,16 @@ impl Trace<'_> {
     }
 
     /// Lifts the pen over a gap between transactions, which draws nothing.
-    fn gap(&mut self, window: &mut Window) {
-        self.flush(window);
+    fn gap(&mut self, s: &mut dyn DrawSurface) {
+        self.flush(s);
         self.last = None;
         self.pen = None;
     }
 
     /// An x or z value from `x0` to `x1`. The trace breaks there. Returns
     /// the part that is drawn, if any.
-    fn unknown(&mut self, window: &mut Window, x0: f32, x1: f32, kind: Option<Unknown>) -> Option<(f32, f32)> {
-        self.flush(window);
+    fn unknown(&mut self, s: &mut dyn DrawSurface, x0: f32, x1: f32, kind: Option<Unknown>) -> Option<(f32, f32)> {
+        self.flush(s);
         self.last = None;
         self.pen = None;
         let c = self.c;
@@ -1171,11 +1136,11 @@ impl Trace<'_> {
         }
         let (top, bottom) = (self.plot.top, self.plot.bottom);
         if matches!(kind, Some(Unknown::HighZ)) {
-            c.hline(window, a, b, (top + bottom) / 2.0, TRACE_WIDTH, colors.z);
+            c.hline(s, a, b, (top + bottom) / 2.0, TRACE_WIDTH, colors.z);
         } else {
-            c.quad(window, a, top, b - a, bottom - top, colors.x.opacity(0.22));
-            c.hline(window, a, b, top, 1.0, colors.x);
-            c.hline(window, a, b, bottom, 1.0, colors.x);
+            c.quad(s, a, top, b - a, bottom - top, colors.x.opacity(0.22));
+            c.hline(s, a, b, top, 1.0, colors.x);
+            c.hline(s, a, b, bottom, 1.0, colors.x);
         }
         Some((a, b))
     }
@@ -1186,7 +1151,7 @@ impl Trace<'_> {
     /// on from, which never makes the caller draw a column twice.
     fn dense(
         &mut self,
-        window: &mut Window,
+        s: &mut dyn DrawSurface,
         signal: &dyn SignalData,
         envelope: &Envelope,
         format: &Format,
@@ -1208,7 +1173,7 @@ impl Trace<'_> {
             // Columns tend to hold as many changes as the one before.
             let k1 = change_at_near(signal, (right.ceil() as Time).saturating_sub(1), k0, k0 + width);
             let r = envelope.range(signal, format, k0, k1 + 1);
-            self.column(window, column_x(i), column_x(i + 1), r);
+            self.column(s, column_x(i), column_x(i + 1), r);
             i += 1;
             self.next_column = i;
             if k1 == k0 {
@@ -1220,14 +1185,14 @@ impl Trace<'_> {
         signal.change_count()
     }
 
-    fn column(&mut self, window: &mut Window, x0: f32, x1: f32, r: analog::Range) {
+    fn column(&mut self, s: &mut dyn DrawSurface, x0: f32, x1: f32, r: analog::Range) {
         let ys = (!r.is_empty()).then(|| (self.plot.y(r.max), self.plot.y(r.min)));
-        self.push_column(window, x0, x1, ys, r.unknown);
+        self.push_column(s, x0, x1, ys, r.unknown);
     }
 
     /// A column from `x0` to `x1` spanning `ys`, top and bottom, or no known
     /// value. Columns that match the one before merge into one quad.
-    fn push_column(&mut self, window: &mut Window, x0: f32, x1: f32, ys: Option<(f32, f32)>, unknown: bool) {
+    fn push_column(&mut self, s: &mut dyn DrawSurface, x0: f32, x1: f32, ys: Option<(f32, f32)>, unknown: bool) {
         // On device pixels, so neighbouring columns meet without a seam.
         let px = self.c.px;
         let (x0, x1) = (px.snap(x0), px.snap(x1).max(px.snap(x0) + px.line(1.0)));
@@ -1263,13 +1228,13 @@ impl Trace<'_> {
                 run.x1 = x1;
             }
             _ => {
-                self.flush(window);
+                self.flush(s);
                 self.run = Some(col);
             }
         }
     }
 
-    fn flush(&mut self, window: &mut Window) {
+    fn flush(&mut self, s: &mut dyn DrawSurface) {
         let Some(col) = self.run.take() else {
             return;
         };
@@ -1277,26 +1242,22 @@ impl Trace<'_> {
         let w = col.x1 - col.x0;
         let (top, bottom) = (self.plot.top, self.plot.bottom);
         if col.unknown {
-            c.quad(window, col.x0, top, w, bottom - top, c.f.colors.x.opacity(0.22));
+            c.quad(s, col.x0, top, w, bottom - top, c.f.colors.x.opacity(0.22));
         }
         if col.known {
             let (a, b) = (col.top.min(self.base), col.bottom.max(self.base));
-            c.quad(window, col.x0, a, w, b - a, self.fill);
-            c.quad(window, col.x0, col.top, w, col.bottom - col.top, self.color);
+            c.quad(s, col.x0, a, w, b - a, self.fill);
+            c.quad(s, col.x0, col.top, w, col.bottom - col.top, self.color);
         }
     }
 
-    fn finish(mut self, window: &mut Window) {
-        self.flush(window);
+    fn finish(mut self, s: &mut dyn DrawSurface) {
+        self.flush(s);
         if !self.used {
             return;
         }
-        if let Ok(p) = self.area.build() {
-            window.paint_path(p, self.fill);
-        }
-        if let Ok(p) = self.line.build() {
-            window.paint_path(p, self.color);
-        }
+        s.path(&self.area, self.fill);
+        s.path(&self.line, self.color);
     }
 }
 
@@ -1318,7 +1279,7 @@ fn clip(xa: f64, ya: f32, xb: f64, yb: f32, lo: f64, hi: f64) -> Option<(f32, f3
 }
 
 /// A dot where the cursor crosses each analog trace.
-fn paint_analog_dots(c: &Ctx, rows_top: f32, cursor: Time, window: &mut Window) {
+fn paint_analog_dots(c: &Ctx, rows_top: f32, cursor: Time, s: &mut dyn DrawSurface) {
     let x = c.x(cursor as f64);
     for row in &c.f.rows {
         let (Some(lane), Some(signal)) = (&row.analog, &row.signal) else {
@@ -1334,8 +1295,12 @@ fn paint_analog_dots(c: &Ctx, rows_top: f32, cursor: Time, window: &mut Window) 
         let y = plot.y(v);
         let r = 3.5;
         let ring = r + 1.5;
-        window.paint_quad(fill(rect(x - ring, y - ring, 2.0 * ring, 2.0 * ring), c.f.colors.bg).corner_radii(px(ring)));
-        window.paint_quad(fill(rect(x - r, y - r, 2.0 * r, 2.0 * r), row.color).corner_radii(px(r)));
+        s.quad(
+            rect(x - ring, y - ring, 2.0 * ring, 2.0 * ring),
+            c.f.colors.bg,
+            Corners::all(px(ring)),
+        );
+        s.quad(rect(x - r, y - r, 2.0 * r, 2.0 * r), row.color, Corners::all(px(r)));
     }
 }
 
@@ -1361,7 +1326,7 @@ fn analog_value_at(signal: &dyn SignalData, format: &Format, settings: Analog, t
 
 // Overlay ----------------------------------------------------------------------
 
-fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window, cx: &mut App) {
+fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, s: &mut dyn DrawSurface) {
     let colors = c.f.colors;
     let top = c.bounds.top().as_f32();
     let bottom = c.bounds.bottom().as_f32();
@@ -1370,16 +1335,16 @@ fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window
         point(c.bounds.left(), px(rows_top)),
         size(px(c.width), px(bottom - rows_top)),
     );
-    window.with_content_mask(Some(ContentMask { bounds: rows }), |window| {
-        paint_analog_scales(c, rows_top, window, cx);
+    s.clip(rows, &mut |s| {
+        paint_analog_scales(c, rows_top, s);
     });
 
     // Ruler drag: the range that will be zoomed to. Its label comes later.
     if let Some((a, b)) = c.f.zoom_drag {
         let (a, b) = (a.min(b) + c.left, a.max(b) + c.left);
-        c.quad(window, a, top, b - a, bottom - top, colors.zoom_region);
-        c.vline(window, a, top, bottom, 1.0, colors.muted);
-        c.vline(window, b, top, bottom, 1.0, colors.muted);
+        c.quad(s, a, top, b - a, bottom - top, colors.zoom_region);
+        c.vline(s, a, top, bottom, 1.0, colors.muted);
+        c.vline(s, b, top, bottom, 1.0, colors.muted);
     }
 
     // Baseline to cursor span in the ruler, with the delta.
@@ -1388,27 +1353,20 @@ fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window
         let xb = c.x(cur as f64);
         let (a, b) = (xa.min(xb).max(c.left), xa.max(xb).min(c.right));
         if b > a {
-            c.quad(window, a, top, b - a, RULER_HEIGHT, colors.baseline.opacity(0.14));
+            c.quad(s, a, top, b - a, RULER_HEIGHT, colors.baseline.opacity(0.14));
         }
     }
     if let Some((chip, text)) = &chips.delta {
         let fills = [colors.ruler_bg, colors.baseline.opacity(0.22)];
-        c.chip(window, cx, *chip, text.clone(), &fills, colors.baseline);
+        c.chip(s, *chip, text.clone(), &fills, colors.baseline);
     }
 
     // Markers, each line with its flag when the lane has room for it.
     for flag in &chips.flags {
-        c.vline(window, flag.line, rows_top, bottom, 1.0, colors.marker.opacity(0.75));
-        c.vline(window, flag.line, top + LANE_TOP, rows_top, 1.0, colors.marker);
+        c.vline(s, flag.line, rows_top, bottom, 1.0, colors.marker.opacity(0.75));
+        c.vline(s, flag.line, top + LANE_TOP, rows_top, 1.0, colors.marker);
         if let Some(chip) = flag.chip {
-            c.chip(
-                window,
-                cx,
-                chip,
-                flag.text.clone(),
-                &[colors.marker],
-                colors.cursor_text,
-            );
+            c.chip(s, chip, flag.text.clone(), &[colors.marker], colors.cursor_text);
         }
     }
 
@@ -1418,24 +1376,24 @@ fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window
         if in_view(x) {
             let mut y = rows_top;
             while y < bottom {
-                c.vline(window, x, y, (y + 4.0).min(bottom), 1.0, colors.baseline);
+                c.vline(s, x, y, (y + 4.0).min(bottom), 1.0, colors.baseline);
                 y += 7.0;
             }
-            c.vline(window, x, top, rows_top, 1.0, colors.baseline);
+            c.vline(s, x, top, rows_top, 1.0, colors.baseline);
         }
     }
 
     // Mouse hover guide.
     if let Some(hx) = c.f.hover_x {
         let x = hx + c.left;
-        c.vline(window, x, rows_top, bottom, 1.0, colors.muted.opacity(0.35));
+        c.vline(s, x, rows_top, bottom, 1.0, colors.muted.opacity(0.35));
     }
 
     // Drop indicator for dragged rows.
     if let Some(dy) = c.f.drop_y {
         let y = rows_top + dy;
         if y >= rows_top - 1.0 && y <= bottom {
-            c.quad(window, c.left, y - 1.0, c.width, 2.0, colors.cursor);
+            c.quad(s, c.left, y - 1.0, c.width, 2.0, colors.cursor);
         }
     }
 
@@ -1443,26 +1401,26 @@ fn paint_overlay(c: &Ctx, chips: &RulerChips, rows_top: f32, window: &mut Window
     if let Some(cur) = c.f.cursor {
         let x = c.x(cur as f64);
         if in_view(x) {
-            c.vline(window, x, top, bottom, 1.0, colors.cursor);
-            window.with_content_mask(Some(ContentMask { bounds: rows }), |window| {
-                paint_analog_dots(c, rows_top, cur, window);
+            c.vline(s, x, top, bottom, 1.0, colors.cursor);
+            s.clip(rows, &mut |s| {
+                paint_analog_dots(c, rows_top, cur, s);
             });
         }
     }
     if let Some((chip, text)) = &chips.pill {
-        c.chip(window, cx, *chip, text.clone(), &[colors.cursor], colors.cursor_text);
+        c.chip(s, *chip, text.clone(), &[colors.cursor], colors.cursor_text);
     }
 
     // Scrollbars last, so nothing covers the thumbs.
     if let Some(bar) = c.f.scrollbars.rows {
-        paint_scrollbar(c, ScrollAxis::Rows, bar, window);
+        paint_scrollbar(c, ScrollAxis::Rows, bar, s);
     }
     if let Some(bar) = c.f.scrollbars.time {
-        paint_scrollbar(c, ScrollAxis::Time, bar, window);
+        paint_scrollbar(c, ScrollAxis::Time, bar, s);
     }
 }
 
-fn paint_zoom_label(c: &Ctx, a: f32, b: f32, window: &mut Window, cx: &mut App) {
+fn paint_zoom_label(c: &Ctx, a: f32, b: f32, s: &mut dyn DrawSurface) {
     let (a, b) = (a.min(b), a.max(b));
     let dt = (b - a) as f64 * c.f.viewport.ticks_per_px;
     let text = view_time(c).format_delta(dt.round() as i128);
@@ -1474,14 +1432,7 @@ fn paint_zoom_label(c: &Ctx, a: f32, b: f32, window: &mut Window, cx: &mut App) 
             hang: Hang::Free,
         };
         let colors = c.f.colors;
-        c.chip(
-            window,
-            cx,
-            chip,
-            text,
-            &[colors.ruler_bg, colors.zoom_region],
-            colors.text,
-        );
+        c.chip(s, chip, text, &[colors.ruler_bg, colors.zoom_region], colors.text);
     }
 }
 
@@ -1669,7 +1620,7 @@ pub fn scrollbar_strips(bars: &Scrollbars, bounds: Bounds<Pixels>) -> Vec<Bounds
 
 /// A thin thumb along the edge, wider over a faint track while hovered or
 /// dragged.
-fn paint_scrollbar(c: &Ctx, axis: ScrollAxis, bar: Bar, window: &mut Window) {
+fn paint_scrollbar(c: &Ctx, axis: ScrollAxis, bar: Bar, s: &mut dyn DrawSurface) {
     let colors = c.f.colors;
     let active = c.f.active_bar == Some(axis);
     let (thickness, inset, alpha) = if active { (8.0, 2.0, 0.65) } else { (4.0, 3.0, 0.4) };
@@ -1688,9 +1639,9 @@ fn paint_scrollbar(c: &Ctx, axis: ScrollAxis, bar: Bar, window: &mut Window) {
         ),
     };
     if active {
-        window.paint_quad(fill(track, colors.muted.opacity(0.1)));
+        s.quad(track, colors.muted.opacity(0.1), Corners::default());
     }
-    window.paint_quad(fill(thumb, colors.muted.opacity(alpha)).corner_radii(px(thickness / 2.0)));
+    s.quad(thumb, colors.muted.opacity(alpha), Corners::all(px(thickness / 2.0)));
 }
 
 #[cfg(test)]

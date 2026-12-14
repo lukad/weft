@@ -8544,6 +8544,7 @@ dependencies = [
  "log",
  "notify",
  "notify-debouncer-full",
+ "resvg",
  "self-replace",
  "self_update",
  "serde",

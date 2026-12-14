@@ -4,8 +4,11 @@
 //! so rows line up without syncing separate scroll containers.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
 
 use gpui_kit::component::input::{Input, InputState, NumberInput};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -25,16 +28,19 @@ use weft_core::{FilterSpec, Format, Radix, VarId};
 
 use crate::actions::*;
 use crate::document::{
-    DecodeState, Document, EditStart, FilterState, NamesChoice, RowId, SelectMode, Source, map_name,
+    DecodeState, Document, EditStart, FilterState, NamesChoice, Row, RowId, SelectMode, SignalRow, Source, map_name,
 };
 use crate::layout::Line;
 use crate::outline::Slot;
 use crate::settings::Store;
 use crate::theme::{SIGNAL_COLOR_NAMES, WaveColors};
+
+use crate::ui::export::{self, ImageFormat, NameRow, Sheet, SheetColors};
 use crate::ui::hierarchy::{DecoderDrag, VarDrag};
 use crate::ui::paint::{self, AnalogLane, Frame, GroupLane, MAX_ACTIVITY, RULER_HEIGHT, RowPaint};
 use crate::ui::scroll_gesture::{ScrollGesture, ScrollMode};
 use crate::ui::scrollbar::{Extent, ScrollAxis, Scrollbars};
+use crate::ui::surface::WindowSurface;
 use crate::ui::{decoder_dialog, filter_dialog, jump_dialog};
 
 const MIN_NAMES: f32 = 90.0;
@@ -44,6 +50,8 @@ const CANVAS_FONT_SIZE: f32 = 12.0;
 const ROW_HEIGHTS: [u8; 6] = [1, 2, 3, 4, 6, 8];
 /// Left padding of a name, and the indent of each group level.
 const NAME_PAD: f32 = 8.0;
+/// Longest a picture waits for rows out of view to load and decode.
+const PICTURE_WAIT: Duration = Duration::from_secs(60);
 const INDENT: f32 = 14.0;
 
 /// Where dragged rows or signals would land.
@@ -646,19 +654,23 @@ impl WaveView {
 
     // Frame -------------------------------------------------------------------------
 
-    fn build_frame(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) -> Frame {
+    /// The frame to paint. For a picture it holds every row, unscrolled,
+    /// and leaves out what only the screen shows: selection, drags and
+    /// scrollbars.
+    fn build_frame(&self, bounds: Bounds<Pixels>, picture: bool, window: &mut Window, cx: &App) -> Frame {
         let doc = self.doc.read(cx);
         let theme = cx.theme();
         let colors = WaveColors::new(cx);
         let row_h = Self::row_height(cx);
         let rows_h = (bounds.size.height.as_f32() - RULER_HEIGHT).max(0.0);
         let layout = doc.layout();
-        let shown = layout.visible(doc.scroll_y / row_h, (doc.scroll_y + rows_h) / row_h);
+        let scroll_y = if picture { 0.0 } else { doc.scroll_y };
+        let shown = layout.visible(scroll_y / row_h, (scroll_y + rows_h) / row_h);
         let rows = layout.lines()[shown]
             .iter()
             .map(|line| (line, &doc.rows[line.row]))
             .map(|(line, r)| RowPaint {
-                top: line.top as f32 * row_h - doc.scroll_y,
+                top: line.top as f32 * row_h - scroll_y,
                 height: line.units as f32 * row_h,
                 signal: doc.signal(r),
                 encoding: r.as_signal().map_or(Encoding::Bits(1), |s| s.encoding),
@@ -666,7 +678,7 @@ impl WaveView {
                 enum_map: r.as_signal().and_then(|s| s.enum_map.clone()),
                 names: r.as_signal().and_then(|s| s.names.0.clone()),
                 color: colors.signal(r.color),
-                selected: r.selected,
+                selected: r.selected && !picture,
                 group: r.is_group().then(|| GroupLane {
                     collapsed: doc.is_collapsed(r.id),
                     members: if doc.is_collapsed(r.id) {
@@ -708,19 +720,133 @@ impl WaveView {
             font_size,
             char_width,
             zoom_drag: match self.drag {
-                Some(CanvasDrag::Zoom { start_x, x }) => Some((start_x, x)),
+                Some(CanvasDrag::Zoom { start_x, x }) if !picture => Some((start_x, x)),
                 _ => None,
             },
             drop_y: self
                 .drop
+                .filter(|_| !picture)
                 .map(|d| layout.boundary_top(d.boundary) as f32 * row_h - doc.scroll_y),
-            scrollbars: self.scrollbars(bounds.size, cx),
+            scrollbars: if picture {
+                Scrollbars { rows: None, time: None }
+            } else {
+                self.scrollbars(bounds.size, cx)
+            },
             active_bar: match self.drag {
+                _ if picture => None,
                 Some(CanvasDrag::Scroll { axis, .. }) => Some(axis),
                 Some(_) => None,
                 None => self.hover_bar,
             },
-            hover_x: if self.drag.is_none() { self.hover_x } else { None },
+            hover_x: if self.drag.is_none() && !picture {
+                self.hover_x
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Saves a picture of the view, as SVG or PNG by the file's extension:
+    /// every row, and the time range on screen. Rows out of view build what
+    /// they need first.
+    pub fn export(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Task<anyhow::Result<()>> {
+        let format = ImageFormat::of(&path);
+        let doc = self.doc.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let format = format.map_err(anyhow::Error::msg)?;
+            let deadline = Instant::now() + PICTURE_WAIT;
+            while !doc.update(cx, |d, cx| d.prepare_picture(cx)) {
+                if Instant::now() > deadline {
+                    anyhow::bail!("the rows took too long to load");
+                }
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+            let svg = this.update_in(cx, |this, window, cx| this.picture(window, cx))?;
+            cx.background_spawn(async move {
+                let bytes = match format {
+                    ImageFormat::Svg => svg.into_bytes(),
+                    ImageFormat::Png => export::png(&svg)?,
+                };
+                std::fs::write(&path, bytes).with_context(|| format!("cannot write {}", path.display()))
+            })
+            .await
+        })
+    }
+
+    /// The view as SVG.
+    fn picture(&self, window: &mut Window, cx: &App) -> String {
+        let doc = self.doc.read(cx);
+        let row_h = Self::row_height(cx);
+        let wave_width = if doc.wave_width > 0.0 {
+            doc.wave_width as f32
+        } else {
+            800.0
+        };
+        let rows_height = doc.layout().total() as f32 * row_h;
+        let bounds = Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(wave_width), px(RULER_HEIGHT + rows_height)),
+        );
+        let frame = self.build_frame(bounds, true, window, cx);
+        export::svg(&self.sheet(cx), &frame, wave_width, rows_height, window)
+    }
+
+    /// The names and values columns of every row, for a picture.
+    fn sheet(&self, cx: &App) -> Sheet {
+        let theme = cx.theme();
+        let colors = WaveColors::new(cx);
+        let doc = self.doc.read(cx);
+        let row_h = Self::row_height(cx);
+        let prefixes = doc.name_prefixes();
+        let rows = doc
+            .layout()
+            .lines()
+            .iter()
+            .map(|line| {
+                let ix = line.row;
+                let row = &doc.rows[ix];
+                let sig = row.as_signal();
+                let missing = sig.is_some_and(|s| s.source.is_none());
+                let badge = if row.is_group() {
+                    Some((doc.signal_count(ix).to_string(), theme.muted_foreground))
+                } else if missing {
+                    Some(("missing".to_string(), colors.x))
+                } else {
+                    sig.and_then(|s| {
+                        let shift = (s.shift != 0).then(|| doc.shift_text(s.shift));
+                        let badge = row_badge(s);
+                        let text: Vec<String> = shift.into_iter().chain(badge).collect();
+                        (!text.is_empty()).then(|| (text.join("  "), theme.muted_foreground))
+                    })
+                };
+                NameRow {
+                    top: line.top as f32 * row_h,
+                    depth: row.depth,
+                    prefix: prefixes[ix].as_ref().map(|p| p.to_string()),
+                    label: row.label().to_string(),
+                    color: colors.signal(row.color),
+                    bold: row.is_group() || row.alias.is_some(),
+                    missing,
+                    folded: row.is_group().then(|| doc.is_collapsed(row.id)),
+                    badge,
+                    value: cursor_value(doc, row, &colors, theme.foreground),
+                }
+            })
+            .collect();
+        Sheet {
+            names_width: self.names_width,
+            values_width: self.values_width,
+            row_height: row_h,
+            signal_count: doc.rows.iter().filter(|r| !r.is_group()).count(),
+            rows,
+            colors: SheetColors {
+                background: theme.background,
+                foreground: theme.foreground,
+                muted: theme.muted_foreground,
+                border: theme.border,
+                header: theme.title_bar,
+            },
+            ui_font: theme.font_family.clone(),
         }
     }
 
@@ -749,7 +875,7 @@ impl WaveView {
                 }
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                 let started = Instant::now();
-                let frame = prepaint_view.read(cx).build_frame(bounds, window, cx);
+                let frame = prepaint_view.read(cx).build_frame(bounds, false, window, cx);
                 let bar_hitboxes = paint::scrollbar_strips(&frame.scrollbars, bounds)
                     .into_iter()
                     .map(|strip| window.insert_hitbox(strip, HitboxBehavior::Normal))
@@ -758,7 +884,7 @@ impl WaveView {
             },
             move |bounds, (hitbox, bar_hitboxes, frame, build_time), window, cx| {
                 let started = Instant::now();
-                paint::paint(&frame, bounds, window, cx);
+                paint::paint(&frame, bounds, &mut WindowSurface { window, cx });
                 let paint_time = started.elapsed();
                 // RUST_LOG=weft=debug shows frames slow enough to drop below 120 Hz.
                 if build_time + paint_time > Duration::from_millis(8) {
@@ -837,13 +963,7 @@ impl WaveView {
                 };
                 // A row showing value names is badged with the map's or
                 // filter's name.
-                let badge = row.as_signal().and_then(|s| {
-                    let w = s.width()?;
-                    match &s.names.0 {
-                        Some(n) if s.format.shows_names(w) => Some(n.name().to_string()),
-                        _ => s.format.badge(w),
-                    }
-                });
+                let badge = row.as_signal().and_then(row_badge);
                 let shift = row
                     .as_signal()
                     .filter(|s| s.shift != 0)
@@ -1071,26 +1191,12 @@ impl WaveView {
         let doc = self.doc.read(cx);
         let row_h = Self::row_height(cx);
         let scroll_y = doc.scroll_y;
-        let cursor = doc.cursor;
         let rows: Vec<AnyElement> = self
             .shown_lines(cx)
             .into_iter()
             .map(|line| {
                 let row = &doc.rows[line.row];
-                let value = cursor.and_then(|t| {
-                    let sig = row.as_signal()?;
-                    let signal = doc.signal(row)?;
-                    let v = signal.value_at(t)?;
-                    let ctx = doc.format_context(sig);
-                    let color = match v.unknown() {
-                        Some(Unknown::X) => colors.x,
-                        Some(Unknown::HighZ) => colors.z,
-                        None => value_label(&v, &sig.format, &ctx)
-                            .and_then(|l| l.color)
-                            .map_or(theme.foreground, |c| colors.map_color(c)),
-                    };
-                    Some((format_value(&v, &sig.format, &ctx), color))
-                });
+                let value = cursor_value(doc, row, &colors, theme.foreground);
                 let (text, color) = value.unwrap_or_else(|| (String::new(), theme.muted_foreground));
                 div()
                     .absolute()
@@ -1884,6 +1990,33 @@ fn with_prefix(prefix: Option<&SharedString>, name: SharedString, muted: Hsla) -
         .into_any_element()
 }
 
+/// What a row shows right of its name: the name of the map or filter that
+/// names its values, else its format.
+fn row_badge(s: &SignalRow) -> Option<String> {
+    let w = s.width()?;
+    match &s.names.0 {
+        Some(n) if s.format.shows_names(w) => Some(n.name().to_string()),
+        _ => s.format.badge(w),
+    }
+}
+
+/// A row's value at the cursor, as the values column shows it.
+fn cursor_value(doc: &Document, row: &Row, colors: &WaveColors, plain: Hsla) -> Option<(String, Hsla)> {
+    let t = doc.cursor?;
+    let sig = row.as_signal()?;
+    let signal = doc.signal(row)?;
+    let v = signal.value_at(t)?;
+    let ctx = doc.format_context(sig);
+    let color = match v.unknown() {
+        Some(Unknown::X) => colors.x,
+        Some(Unknown::HighZ) => colors.z,
+        None => value_label(&v, &sig.format, &ctx)
+            .and_then(|l| l.color)
+            .map_or(plain, |c| colors.map_color(c)),
+    };
+    Some((format_value(&v, &sig.format, &ctx), color))
+}
+
 fn header_cell(theme: &gpui_kit::component::Theme, text: String) -> impl IntoElement {
     h_flex()
         .flex_none()
@@ -2002,5 +2135,73 @@ impl Render for WaveView {
                     .child(self.render_canvas(cx))
                     .when(empty, |d| d.child(self.render_empty_hint(cx))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use weft_core::{OpenOptions, Progress, Radix, Waveform};
+
+    use super::WaveView;
+    use crate::document::Document;
+    use crate::settings::{AppState, Settings, Store};
+
+    #[gpui_kit::test]
+    fn a_picture_shows_every_row_with_its_value(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Store {
+                settings: Settings::default(),
+                state: AppState::default(),
+                paths: None,
+                load_error: None,
+            });
+        });
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/weft-core/tests/data/basic.vcd");
+        let wave = Arc::new(Waveform::open(&path, &OpenOptions::default(), &Progress::new()).unwrap());
+        let doc = cx.new(|cx| Document::new("basic.vcd".into(), wave, Radix::Hex, cx));
+        doc.update(cx, |d, cx| {
+            let h = &d.wave.hierarchy;
+            let vars = ["top.clk", "top.count", "top.cpu.pc"].map(|p| h.resolve_path(p).unwrap());
+            d.add_vars(&vars, None, cx);
+            d.cursor = Some(12);
+            d.wave_width = 300.0;
+        });
+        cx.run_until_parked();
+        let window = cx.add_window(|window, cx| WaveView::new(doc.clone(), window, cx));
+        let dir = std::env::temp_dir().join(format!("weft-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tasks = Vec::new();
+        for name in ["v.svg", "v.png", "v.gif"] {
+            let task = window.update(cx, |view, window, cx| view.export(dir.join(name), window, cx));
+            tasks.push(task.unwrap());
+        }
+        for _ in 0..20 {
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        let results: Vec<_> = tasks.into_iter().map(futures::executor::block_on).collect();
+        assert!(results[0].is_ok() && results[1].is_ok(), "{results:?}");
+        assert_eq!(
+            results[2].as_ref().unwrap_err().to_string(),
+            format!("{} is not an .svg or .png file", dir.join("v.gif").display())
+        );
+        let svg = std::fs::read_to_string(dir.join("v.svg")).unwrap();
+        for text in [
+            ">Signals (3)</text>",
+            ">count[7:0]</text>",
+            ">a5</text>",
+            ">pc[31:0]</text>",
+        ] {
+            assert!(svg.contains(text), "no {text} in {svg}");
+        }
+        let png = std::fs::read(dir.join("v.png")).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

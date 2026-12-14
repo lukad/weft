@@ -1089,7 +1089,24 @@ impl Document {
         }
         let y0 = self.scroll_y / self.row_height;
         let y1 = (self.scroll_y + self.view_height) / self.row_height;
-        let wanted: Vec<EnvelopeKey> = self.layout.lines()[self.layout.visible(y0, y1)]
+        self.request_envelopes(self.layout.visible(y0, y1), cx);
+    }
+
+    /// Starts building what every row needs to be drawn, not only the rows
+    /// in view, and says whether all of it is there. A picture of the view
+    /// calls it until it is.
+    pub fn prepare_picture(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.decoders_stale {
+            self.sync_decoders(cx);
+        }
+        self.build_bits(cx);
+        self.request_envelopes(0..self.layout.lines().len(), cx);
+        !self.is_loading_signals() && !self.is_decoding() && self.envelope_tasks.is_empty()
+    }
+
+    /// Builds the envelopes the analog rows of these layout lines lack.
+    fn request_envelopes(&mut self, lines: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let wanted: Vec<EnvelopeKey> = self.layout.lines()[lines]
             .iter()
             .filter_map(|l| self.rows[l.row].as_signal()?.envelope_key())
             .filter(|key| !self.envelopes.contains_key(key) && !self.envelope_tasks.contains_key(key))

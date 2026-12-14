@@ -44,6 +44,8 @@ interprocess = "2"
 # Finds and downloads releases on GitHub. ureq with rustls keeps OpenSSL out of the
 # Linux builds, and native-certs trusts the system store, so a company proxy that
 # inspects TLS works too.
+# Renders exported pictures to PNG. GPUI uses the same resvg, with these features.
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts"] }
 self_update = { version = "1.3", default-features = false, features = [
     "github",
     "ureq",

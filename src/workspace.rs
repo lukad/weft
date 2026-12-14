@@ -952,6 +952,36 @@ impl Workspace {
         .detach();
     }
 
+    /// Asks where to save a picture of the view, a PNG beside the waveform
+    /// unless the name ends in `.svg`.
+    fn export_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(doc), Some(waves)) = (self.doc.clone(), self.waves.clone()) else {
+            return;
+        };
+        let file = doc.read(cx).path.clone();
+        let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+        let name = format!("{}.png", file.file_stem().and_then(|s| s.to_str()).unwrap_or("view"));
+        let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let Ok(export) = waves.update_in(cx, |w, window, cx| w.export(path.clone(), window, cx)) else {
+                return;
+            };
+            let exported = export.await;
+            this.update_in(cx, |this, window, cx| match exported {
+                Ok(()) => window.push_notification(
+                    Notification::success(format!("Saved image {}", file_name(&path))).autohide(true),
+                    cx,
+                ),
+                Err(e) => this.error(format!("{e:#}"), window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn set_sidebar_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open == self.sidebar_open {
             return;
@@ -1363,6 +1393,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Reload, window, cx| this.reload(window, cx)))
             .on_action(cx.listener(|this, _: &SaveView, window, cx| this.save_view(false, window, cx)))
             .on_action(cx.listener(|this, _: &SaveViewAs, window, cx| this.save_view(true, window, cx)))
+            .on_action(cx.listener(|this, _: &ExportImage, window, cx| this.export_image(window, cx)))
             .on_action(cx.listener(|this, _: &CloseFile, window, cx| this.close_file(window, cx)))
             .on_action(cx.listener(|this, _: &LoadValueMap, _, cx| {
                 if let Some(doc) = &this.doc {
