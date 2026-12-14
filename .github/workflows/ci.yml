@@ -63,4 +63,5 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # One profile for both, so build scripts and proc macros build once.
       - run: cargo clippy --workspace --all-targets --locked --profile ci -- -D warnings
-      - run: cargo test --workspace --locked --profile ci
+      # Every test binary runs, so one failure does not hide the others.
+      - run: cargo test --workspace --locked --profile ci --no-fail-fast
