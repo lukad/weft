@@ -8562,6 +8562,7 @@ version = "0.4.1"
 dependencies = [
  "anyhow",
  "dunce",
+ "flate2",
  "libc",
  "log",
  "nucleo-matcher",

@@ -29,6 +29,6 @@ pub use format::{Format, FormatContext, Gray, ValueNames};
 pub use mapping::{Label, MapColor, ValueMap};
 pub use model::{Encoding, Hierarchy, ScopeId, SignalId, Time, Timescale, Var, VarId};
 pub use project::{Project, ProjectMap};
-pub use source::{OpenOptions, Progress, SignalData, Waveform};
+pub use source::{OpenOptions, Progress, SignalData, Waveform, wave_stem};
 pub use value::{Radix, Value};
 pub use viewport::{Span, Viewport};

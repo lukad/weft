@@ -1,8 +1,8 @@
 # Weft
 
-A fast, friendly waveform viewer. Weft opens VCD, FST and GHW files, scrolls through thousands of
-signals smoothly and remembers your view (signals, formats, markers) for every file. A view can also
-be saved as a `.weft` file to keep or share, and GTKWave's `.gtkw` save files open too.
+A fast, friendly waveform viewer. Weft opens VCD (gzipped too), FST and GHW files, scrolls through
+thousands of signals smoothly and remembers your view (signals, formats, markers) for every file. A view
+can also be saved as a `.weft` file to keep or share, and GTKWave's `.gtkw` save files open too.
 
 ![Weft showing an SoC test bench: CPU and AXI buses with register names, a UART and an SPI flash read decoded into bytes, and an ADC drawn as an analog trace](assets/screenshot.png)
 

@@ -10,5 +10,6 @@ pub fn all() -> &'static [&'static dyn WaveFormat] {
     FORMATS
 }
 
-/// File extensions the open dialog and drop target accept.
-pub const EXTENSIONS: &[&str] = &["vcd", "fst", "ghw"];
+/// Extensions of waveform files, to find the one a GTKWave save file was
+/// made from.
+pub const EXTENSIONS: &[&str] = &["vcd", "fst", "ghw", "vcd.gz"];

@@ -182,7 +182,7 @@ impl Paths {
         let canonical = dunce::canonicalize(waveform).unwrap_or_else(|_| waveform.to_path_buf());
         let mut h = std::collections::hash_map::DefaultHasher::new();
         canonical.hash(&mut h);
-        let stem = canonical.file_stem().and_then(|s| s.to_str()).unwrap_or("wave");
+        let stem = weft_core::wave_stem(&canonical);
         self.views.join(format!("{stem}-{:016x}.weft", h.finish()))
     }
 }

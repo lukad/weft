@@ -13,6 +13,8 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 wellen = "0.25.7"
+# Opens gzip-compressed dumps like sim.vcd.gz.
+flate2 = "1"
 nucleo-matcher = "0.3"
 thiserror = "2"
 

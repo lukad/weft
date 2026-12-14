@@ -918,11 +918,7 @@ impl Workspace {
             .clone()
             .unwrap_or_else(|| doc.read(cx).path.clone());
         let dir = beside.parent().map(Path::to_path_buf).unwrap_or_default();
-        let name = format!(
-            "{}.{}",
-            beside.file_stem().and_then(|s| s.to_str()).unwrap_or("view"),
-            view_file::EXTENSION
-        );
+        let name = format!("{}.{}", weft_core::wave_stem(&beside), view_file::EXTENSION);
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else {
@@ -960,7 +956,7 @@ impl Workspace {
         };
         let file = doc.read(cx).path.clone();
         let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
-        let name = format!("{}.png", file.file_stem().and_then(|s| s.to_str()).unwrap_or("view"));
+        let name = format!("{}.png", weft_core::wave_stem(&file));
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else {

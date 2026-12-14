@@ -8,7 +8,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{BufReader, BufWriter, Read, Seek as _, SeekFrom, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -232,21 +232,52 @@ impl Waveform {
         let file_size = std::fs::metadata(path)
             .with_context(|| format!("cannot read {}", path.display()))?
             .len();
+        if is_gzip(path) {
+            return Self::open_gzip(path, file_size, options, progress, started);
+        }
         let Some(format) = formats::all().iter().find(|f| f.detect(path)) else {
             bail!("{} is not a supported waveform file", path.display());
         };
-        Self::load(*format, path, file_size, options, progress, started)
+        Self::load(*format, path, None, file_size, options, progress, started)
     }
 
-    fn load(
-        format: &dyn WaveFormat,
+    /// Unpacks a gzip file, like `sim.vcd.gz`, into a snapshot and loads
+    /// that. The snapshot goes away once it is read, so only formats that
+    /// load into memory can come compressed.
+    fn open_gzip(
         path: &Path,
         file_size: u64,
         options: &OpenOptions,
         progress: &Progress,
         started: Instant,
     ) -> Result<Waveform> {
+        let dir = options.snapshot_dir.clone().unwrap_or_else(std::env::temp_dir);
+        let unpacked = Snapshot::unpack(path, &dir, progress)?;
+        let Some(format) = formats::all().iter().find(|f| f.detect(&unpacked.path)) else {
+            bail!("{} holds no supported waveform file", path.display());
+        };
+        if format.reads_lazily() {
+            bail!(
+                "{} is a compressed {} file, which Weft opens only once it is unpacked",
+                path.display(),
+                format.name()
+            );
+        }
+        Self::load(*format, path, Some(unpacked), file_size, options, progress, started)
+    }
+
+    /// Loads `path`, or `unpacked` in its place when it came compressed.
+    fn load(
+        format: &dyn WaveFormat,
+        path: &Path,
+        unpacked: Option<Snapshot>,
+        file_size: u64,
+        options: &OpenOptions,
+        progress: &Progress,
+        started: Instant,
+    ) -> Result<Waveform> {
         let snapshot = match &options.snapshot_dir {
+            _ if unpacked.is_some() => unpacked,
             Some(dir) if format.maps_file() => match Snapshot::create(path, dir) {
                 Ok(snapshot) => Some(snapshot),
                 // A full disk should not keep the file from opening. Reading
@@ -424,6 +455,37 @@ impl LazySource {
     }
 }
 
+/// A waveform file's name without its extension, and without `.gz` too
+/// when it came compressed: `sim` for `sim.vcd.gz`.
+pub fn wave_stem(path: &Path) -> &str {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("wave");
+    let name = name.strip_suffix(".gz").unwrap_or(name);
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    }
+}
+
+/// Whether a file starts like a gzip file.
+fn is_gzip(path: &Path) -> bool {
+    let mut magic = [0u8; 2];
+    File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == [0x1f, 0x8b]
+}
+
+/// A reader that adds the bytes it reads to a count.
+struct Counted<R> {
+    inner: R,
+    done: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.done.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
 /// Set when the app quits. No snapshot is made from then on.
 static SNAPSHOTS_CLOSED: AtomicBool = AtomicBool::new(false);
 
@@ -434,26 +496,60 @@ struct Snapshot {
 
 impl Snapshot {
     fn create(source: &Path, dir: &Path) -> Result<Snapshot> {
+        let name = source.file_name().and_then(|n| n.to_str()).unwrap_or("wave");
+        let snapshot = Self::new(dir, name)?;
+        std::fs::copy(source, &snapshot.path).with_context(|| format!("cannot snapshot {}", source.display()))?;
+        snapshot.check_open()?;
+        Ok(snapshot)
+    }
+
+    /// Unpacks a gzip file into a snapshot, counting the compressed bytes
+    /// read as progress. A file of several gzip members, as `cat` of two
+    /// `.gz` files makes, unpacks whole.
+    fn unpack(source: &Path, dir: &Path, progress: &Progress) -> Result<Snapshot> {
+        let name = source.file_stem().and_then(|n| n.to_str()).unwrap_or("wave");
+        let snapshot = Self::new(dir, name)?;
+        let file = File::open(source).with_context(|| format!("cannot read {}", source.display()))?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        progress.total.store(len.max(1), Ordering::Relaxed);
+        let counted = Counted {
+            inner: BufReader::new(file),
+            done: progress.done.clone(),
+        };
+        let mut gz = flate2::read::MultiGzDecoder::new(counted);
+        let out = File::create(&snapshot.path).with_context(|| format!("cannot create {}", snapshot.path.display()))?;
+        let mut out = BufWriter::new(out);
+        std::io::copy(&mut gz, &mut out)
+            .and_then(|_| out.flush())
+            .with_context(|| format!("cannot unpack {}", source.display()))?;
+        progress.done.store(0, Ordering::Relaxed);
+        snapshot.check_open()?;
+        Ok(snapshot)
+    }
+
+    /// A snapshot named for this process, so the sweep at startup can tell
+    /// whose it is. From here on the drop removes whatever the copy leaves,
+    /// also the partial file of a copy that ran out of space.
+    fn new(dir: &Path, name: &str) -> Result<Snapshot> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         let name = format!(
-            "{}-{}-{}",
+            "{}-{}-{name}",
             std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed),
-            source.file_name().and_then(|n| n.to_str()).unwrap_or("wave")
+            COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        // From here on the drop removes whatever the copy leaves, also the
-        // partial file of a copy that ran out of space.
         let snapshot = Snapshot { path: dir.join(name) };
-        if SNAPSHOTS_CLOSED.load(Ordering::SeqCst) {
-            bail!("the app is quitting");
-        }
-        std::fs::copy(source, &snapshot.path).with_context(|| format!("cannot snapshot {}", source.display()))?;
-        // The quit sweep may have run while the copy was on its way.
-        if SNAPSHOTS_CLOSED.load(Ordering::SeqCst) {
-            bail!("the app is quitting");
-        }
+        snapshot.check_open()?;
         Ok(snapshot)
+    }
+
+    /// Fails once the app quits. The quit sweep may have run while a copy
+    /// was on its way.
+    fn check_open(&self) -> Result<()> {
+        if SNAPSHOTS_CLOSED.load(Ordering::SeqCst) {
+            bail!("the app is quitting");
+        }
+        Ok(())
     }
 
     /// Removes the name. On Unix a file that is open or mapped keeps its
@@ -694,11 +790,106 @@ mod tests {
         let options = OpenOptions {
             snapshot_dir: Some(snapshots.to_path_buf()),
         };
-        Waveform::load(format, source, 0, &options, &Progress::new(), Instant::now())
+        Waveform::load(format, source, None, 0, &options, &Progress::new(), Instant::now())
     }
 
     fn files(dir: &Path) -> usize {
         std::fs::read_dir(dir).map_or(0, |entries| entries.count())
+    }
+
+    /// Writes `data` gzipped to `path`, in `members` gzip members.
+    fn gzip(path: &Path, data: &[u8], members: usize) {
+        use std::io::Write as _;
+        let mut out = Vec::new();
+        for chunk in data.chunks(data.len().div_ceil(members)) {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(chunk).unwrap();
+            out.extend(gz.finish().unwrap());
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn test_data(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)
+    }
+
+    #[test]
+    fn a_stem_drops_the_extension_and_gz() {
+        for (path, stem) in [
+            ("/w/sim.vcd", "sim"),
+            ("/w/sim.vcd.gz", "sim"),
+            ("/w/run.1.fst", "run.1"),
+            ("/w/.vcd", ".vcd"),
+            ("/w/dump", "dump"),
+        ] {
+            assert_eq!(wave_stem(Path::new(path)), stem, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_gzipped_vcd_opens_like_the_plain_one() {
+        let (dir, _) = scratch("gzip", 0);
+        let snapshots = dir.join("snapshots");
+        let options = OpenOptions {
+            snapshot_dir: Some(snapshots.clone()),
+        };
+        let plain = Waveform::open(&test_data("basic.vcd"), &options, &Progress::new()).unwrap();
+        let vcd = std::fs::read(test_data("basic.vcd")).unwrap();
+        // Two members, as `cat a.gz b.gz` writes, unpack as one file.
+        for members in [1, 2] {
+            let packed = dir.join("basic.vcd.gz");
+            gzip(&packed, &vcd, members);
+            let wave = Waveform::open(&packed, &options, &Progress::new()).unwrap();
+            assert_eq!(wave.meta.format, "VCD");
+            assert_eq!(wave.meta.path, packed);
+            assert_eq!(wave.time_table, plain.time_table);
+            assert_eq!(wave.hierarchy.var_ids().count(), plain.hierarchy.var_ids().count());
+            assert_eq!(files(&snapshots), 0, "the unpacked copy goes after the load");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_gzip_file_must_hold_a_waveform_that_loads_into_memory() {
+        let (dir, _) = scratch("gzip-bad", 0);
+        let snapshots = dir.join("snapshots");
+        let options = OpenOptions {
+            snapshot_dir: Some(snapshots.clone()),
+        };
+        let fst = dir.join("basic.fst.gz");
+        gzip(&fst, &std::fs::read(test_data("basic.fst")).unwrap(), 1);
+        let text = dir.join("notes.txt.gz");
+        gzip(&text, b"no waveform here\n", 1);
+        let cut = dir.join("cut.vcd.gz");
+        let mut packed = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut gz = flate2::write::GzEncoder::new(&mut packed, flate2::Compression::fast());
+            gz.write_all(&std::fs::read(test_data("basic.vcd")).unwrap()).unwrap();
+        }
+        std::fs::write(&cut, &packed[..packed.len() / 2]).unwrap();
+        let error = |path: &Path| match Waveform::open(path, &options, &Progress::new()) {
+            Ok(_) => panic!("{} opened", path.display()),
+            Err(e) => format!("{e:#}"),
+        };
+        assert_eq!(
+            error(&fst),
+            format!(
+                "{} is a compressed FST file, which Weft opens only once it is unpacked",
+                fst.display()
+            )
+        );
+        assert_eq!(
+            error(&text),
+            format!("{} holds no supported waveform file", text.display())
+        );
+        assert!(
+            error(&cut).starts_with(&format!("cannot unpack {}", cut.display())),
+            "{}",
+            error(&cut)
+        );
+        assert_eq!(files(&snapshots), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
