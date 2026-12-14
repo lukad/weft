@@ -172,6 +172,12 @@ impl TimeArg {
     pub fn resolve(&self, tf: &TimeFormat) -> Result<Time, String> {
         match self {
             TimeArg::Ticks(t) => Ok(*t),
+            // Ticks are whole. A time with a unit rounds to the nearest tick
+            // instead, as finer times than the file has are no mistake.
+            TimeArg::Text(s) if s.trim().parse::<f64>().is_ok_and(|n| n.fract() != 0.0) => Err(format!(
+                "\"{s}\" is not a whole number of ticks, give a unit like {}ns",
+                s.trim()
+            )),
             TimeArg::Text(s) => tf
                 .parse(s)
                 .ok_or_else(|| format!("cannot read \"{s}\" as a time, try 1.5us or a tick count")),
@@ -924,6 +930,16 @@ mod tests {
         assert_eq!(TimeArg::from("42").resolve(&tf), Ok(42));
         assert_eq!(TimeArg::Ticks(9).resolve(&tf), Ok(9));
         assert!(TimeArg::from("soon").resolve(&tf).is_err());
+        assert_eq!(TimeArg::from("42.0").resolve(&tf), Ok(42));
+        assert!(
+            TimeArg::from("1.5")
+                .resolve(&tf)
+                .unwrap_err()
+                .contains("whole number of ticks")
+        );
+        // Finer than a tick rounds to the nearest one.
+        assert_eq!(TimeArg::from("1.2346ns").resolve(&tf), Ok(1235));
+        assert_eq!(TimeArg::from("1.2344ns").resolve(&tf), Ok(1234));
     }
 
     #[test]

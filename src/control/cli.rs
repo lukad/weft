@@ -50,18 +50,22 @@ pub struct Args {
     /// Add signals once FILE is open. Repeat it for more.
     #[arg(long, value_name = "PATH", requires = "file")]
     pub add: Vec<String>,
+    /// Add the nested scopes of the scopes --add names as well, as `weft add --recursive` does.
+    #[arg(long, requires = "add")]
+    pub recursive: bool,
     /// Put the cursor at TIME once FILE is open.
     #[arg(long, value_name = "TIME", requires = "file")]
     pub goto: Option<String>,
-    /// Show the time range START..END once FILE is open.
-    #[arg(long, value_name = "START..END", requires = "file")]
-    pub range: Option<String>,
+    /// Show the time range START..END once FILE is open, or the whole file with fit, as `weft zoom`
+    /// does.
+    #[arg(long, alias = "range", value_name = "START..END|fit", requires = "file")]
+    pub zoom: Option<String>,
     /// Add a marker at TIME, named when given as TIME:NAME. Repeat it for more.
     #[arg(long, value_name = "TIME[:NAME]", requires = "file")]
     pub marker: Vec<String>,
     /// Run Weft in this terminal and return once its window closes. From a terminal Weft
     /// otherwise starts in the background and the command returns right away.
-    #[arg(long, conflicts_with_all = ["map", "add", "goto", "range", "marker"])]
+    #[arg(long, conflicts_with_all = ["map", "add", "goto", "zoom", "marker"])]
     pub foreground: bool,
     /// Leave the focus where it is, so a build that opens or reloads FILE does not pull you out
     /// of your editor.
@@ -249,14 +253,59 @@ pub enum Plan {
     Exit(i32),
 }
 
+/// The exit code for wrong arguments, and for anything else that stops a
+/// command before a window gets it.
+const USAGE: i32 = 2;
+/// The exit code when no window can take the command: none runs, -w names
+/// none, the one picked speaks another protocol version, or a new Weft does
+/// not start.
+const NO_WINDOW: i32 = 3;
+
+/// Why a command did not get to a window, with its exit code.
+struct Failure {
+    message: String,
+    code: i32,
+}
+
+impl Failure {
+    fn no_window(message: String) -> Self {
+        Failure {
+            message,
+            code: NO_WINDOW,
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure { message, code: USAGE }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl From<PickError> for Failure {
+    fn from(e: PickError) -> Self {
+        match e {
+            // Choosing between them is up to the arguments.
+            PickError::Ambiguous(..) => e.to_string().into(),
+            PickError::NoneRunning | PickError::NoMatch(_) => Failure::no_window(e.to_string()),
+        }
+    }
+}
+
 pub fn plan(args: Args) -> Plan {
     run(args).unwrap_or_else(|e| {
-        eprintln!("weft: {e}");
-        Plan::Exit(2)
+        eprintln!("weft: {}", e.message);
+        Plan::Exit(e.code)
     })
 }
 
-fn run(args: Args) -> Result<Plan, String> {
+fn run(args: Args) -> Result<Plan, Failure> {
     let selector = args.window.as_deref().map(Selector::parse);
     if let Some(verb) = args.command {
         if args.file.is_some() || args.view.is_some() {
@@ -273,16 +322,17 @@ fn run(args: Args) -> Result<Plan, String> {
             "{} is neither a command nor a file. The commands are {}.",
             name.display(),
             command_names().join(", ")
-        ));
+        )
+        .into());
     }
     let commands = launch_commands(&args)?;
     let focus = !args.no_focus;
     let (file, view) = waveform_and_view(args.file, args.view)?;
     let Some(file) = file else {
-        return start(None, None, commands, args.foreground, focus);
+        return start(None, None, commands, args.foreground, focus).map_err(Failure::no_window);
     };
     if args.new {
-        return start(Some(file), view, commands, args.foreground, focus);
+        return start(Some(file), view, commands, args.foreground, focus).map_err(Failure::no_window);
     }
     let mut found = running();
     // An older or newer Weft would misread the commands.
@@ -299,8 +349,10 @@ fn run(args: Args) -> Result<Plan, String> {
     });
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
     match pick(&instances, selector.as_ref(), Some(&normalize(&file))) {
-        Err(PickError::NoneRunning) if selector.is_none() => start(Some(file), view, commands, args.foreground, focus),
-        Err(e) => Err(e.to_string()),
+        Err(PickError::NoneRunning) if selector.is_none() => {
+            start(Some(file), view, commands, args.foreground, focus).map_err(Failure::no_window)
+        }
+        Err(e) => Err(e.into()),
         Ok(i) => Ok(Plan::Exit(open(
             &mut found[i].connection,
             file,
@@ -494,10 +546,10 @@ fn wait_until_ready(dir: &Path, child: &mut Child) -> Result<Connection, String>
     }
 }
 
-fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
+fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, Failure> {
     let mut show = Show::Nothing;
     let command = match verb {
-        Verb::List { json } => return list(json).map(|()| Plan::Exit(0)),
+        Verb::List { json } => return Ok(list(json).map(|()| Plan::Exit(0))?),
         Verb::Add {
             paths,
             recursive,
@@ -592,14 +644,14 @@ fn run_verb(verb: Verb, selector: Option<&Selector>) -> Result<Plan, String> {
     };
     let mut found = running();
     let instances: Vec<Instance> = found.iter().map(|f| f.instance.clone()).collect();
-    let i = pick(&instances, selector, None).map_err(|e| e.to_string())?;
+    let i = pick(&instances, selector, None)?;
     let instance = &instances[i];
     if instance.protocol != PROTOCOL {
-        return Err(format!(
+        return Err(Failure::no_window(format!(
             "{} takes no commands from here, {}",
             described(instance),
             mismatch(instance)
-        ));
+        )));
     }
     Ok(Plan::Exit(send_one(&mut found[i].connection, command, show)))
 }
@@ -620,18 +672,14 @@ fn launch_commands(args: &Args) -> Result<Vec<Command>, String> {
     if !args.add.is_empty() {
         out.push(Command::Add {
             paths: args.add.clone(),
-            recursive: false,
+            recursive: args.recursive,
             all: false,
             map: None,
             filter: None,
         });
     }
-    if let Some(range) = &args.range {
-        let (start, end) = split_range(range)?;
-        out.push(Command::Zoom {
-            start: start.into(),
-            end: end.into(),
-        });
+    if let Some(range) = &args.zoom {
+        out.push(zoom(std::slice::from_ref(range))?);
     }
     if let Some(time) = &args.goto {
         out.push(Command::Goto {
@@ -987,6 +1035,15 @@ mod tests {
     }
 
     #[test]
+    fn no_window_has_an_exit_code_of_its_own() {
+        let code = |e: PickError| Failure::from(e).code;
+        assert_eq!(code(PickError::NoneRunning), NO_WINDOW);
+        assert_eq!(code(PickError::NoMatch("no window shows x.fst".into())), NO_WINDOW);
+        assert_eq!(code(PickError::Ambiguous("x.fst".into(), vec![])), USAGE);
+        assert_eq!(Failure::from("give either a file or a command").code, USAGE);
+    }
+
+    #[test]
     fn a_mistyped_command_is_not_opened_as_a_file() {
         assert!(looks_like_a_command(Path::new("frobnicate")));
         assert!(matches!(plan(parse(&["frobnicate"])), Plan::Exit(2)));
@@ -1038,7 +1095,7 @@ mod tests {
         assert!(parse(&["--foreground"]).foreground);
         assert!(parse(&["sim.fst", "--new", "--foreground"]).foreground);
         let args = parse(&[
-            "sim.fst", "--add", "a", "--add", "b.*", "--range", "1us..2us", "--marker", "3us:fail", "--map", "fsm.txt",
+            "sim.fst", "--add", "a", "--add", "b.*", "--zoom", "1us..2us", "--marker", "3us:fail", "--map", "fsm.txt",
         ]);
         let commands = launch_commands(&args).unwrap();
         assert_eq!(
@@ -1065,6 +1122,13 @@ mod tests {
                 },
             ]
         );
+        // --range is the old name of --zoom, which also takes fit, as `weft zoom` does.
+        let old = parse(&["sim.fst", "--range", "1us..2us"]);
+        assert_eq!(old.zoom.as_deref(), Some("1us..2us"));
+        let commands = launch_commands(&parse(&["sim.fst", "--zoom", "fit", "--add", "top", "--recursive"])).unwrap();
+        assert!(matches!(commands[0], Command::Add { recursive: true, .. }));
+        assert_eq!(commands[1], Command::ZoomFit);
+        assert!(Args::try_parse_from(["weft", "sim.fst", "--recursive"]).is_err());
     }
 
     #[test]
