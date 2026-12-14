@@ -81,10 +81,11 @@ Adding more than 2,000 signals at once asks first, since each one has to be load
 
 | Keys | Does |
 | --- | --- |
+| :kbd[Cmd+N] | opens a new window |
 | :kbd[Cmd+O] | opens a file. Dropping a file on the window opens it too |
 | :kbd[Cmd+R] | reloads the file |
 | :kbd[Cmd+S], :kbd[Cmd+Shift+S] | saves the view as a `.weft` file, or saves it under a new name |
-| :kbd[Cmd+W] | closes the file |
+| :kbd[Cmd+W] | closes the window |
 | :kbd[Cmd+Z], :kbd[Cmd+Shift+Z] | undoes or redoes a change to the view. :kbd[Ctrl+Y] redoes too on Windows and Linux |
 | :kbd[Cmd+F] | jumps to the signal search |
 | :kbd[Cmd+=], :kbd[Cmd+-], :kbd[Cmd+0] | zooms in, out, or to fit the whole file |

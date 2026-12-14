@@ -8,8 +8,12 @@ Every Weft window listens on a local socket that only your user can open. The
 
 ## Where the sockets are
 
-Each window registers in a folder, with one `.sock` entry per window. On macOS and Linux the entry is
-the socket itself. On Windows it's a file that holds the name of the window's named pipe.
+Each window registers in a folder, with one entry per window, named `PID-N.sock` after the process id
+and the window's number. On macOS and Linux the entry is the socket itself. On Windows it's a file
+that holds the name of the window's named pipe.
+
+On macOS Weft keeps running with no window open, and then registers as `PID-0`, which takes `open`
+and `new_window` only.
 
 | System | Folder |
 | --- | --- |
@@ -36,7 +40,8 @@ time finer than the timescale goes to the nearest tick.
 
 | Command | Fields |
 | --- | --- |
-| `open` | `path`, `background` |
+| `open` | `path`, `background`, `new_window` |
+| `new_window` | `background` |
 | `add` | `paths`, `recursive`, `all`, `map`, `filter` |
 | `remove` | `paths` |
 | `goto` | `time` |
@@ -49,6 +54,9 @@ time finer than the timescale goes to the nearest tick.
 | `filter` | `filter`, `rows` |
 | `decode` | `decoder` |
 | `hello` | describes the window |
+
+`open` with `new_window` opens the file in a new window of the same Weft, and answers once the file
+is open there. The `new_window` command opens an empty window and answers with it in `instance`.
 
 A filter is an object `{program, args, radix, name, signals}`. Only `program` is required, and it has
 to be an absolute path.

@@ -4,13 +4,13 @@ description: Drive a running Weft from scripts, Makefiles, editors, test runners
 ---
 
 The `weft` command lets scripts, Makefiles, editors and test runners control a running Weft. Each
-command goes to the open window, and `weft FILE` starts Weft if no window is running.
+command goes to a Weft window, and `weft FILE` starts Weft if none is running.
 [Install](/docs/install/#the-weft-command) says how to get the command for each kind of install.
 
 ## Opening files
 
 ```sh
-weft sim.fst                     # opens in the running window, or starts Weft
+weft sim.fst                     # opens in a new window, or starts Weft
 weft sim.fst --add top.cpu.pc --zoom 1us..2us --goto 1.5us --marker 1.2us:fail
 weft sim.fst --add top.cpu --recursive  # adds the scope with its nested scopes
 weft sim.fst old.gtkw            # opens it with a saved view, .weft or .gtkw
@@ -18,7 +18,8 @@ weft view layout.weft            # applies a saved view to the open file
 weft view old.gtkw               # or a GTKWave save file
 weft reload
 weft sim.fst --no-focus          # opens or reloads behind the window you're working in
-weft list                        # lists the running windows
+weft                             # opens an empty window
+weft list                        # lists the open windows
 ```
 
 ## Rows
@@ -105,8 +106,9 @@ start Weft first. Your script gets an exit code and carries on while the window 
 window is running, `weft FILE` and plain `weft` start Weft in the background and give you your shell
 prompt back, like other editors do.
 
-- `--foreground` keeps Weft in the terminal instead, with its log output, until the window closes.
-- `--new` always starts another window.
+- `--foreground` keeps Weft in the terminal instead, with its log output, until it quits. That Weft
+  runs on its own, apart from one that's already running.
+- `--new` opens the file in a new window, even if a window shows it already.
 
 ## Rerunning after a simulation
 
@@ -123,9 +125,13 @@ A script can run the same commands after every simulation:
 
 ## Windows
 
-With several windows open, `weft FILE` goes to the window that shows FILE, and other commands go to the
-window you used last. Pick a window with `-w PID` or `-w FILE`, or with the `WEFT_WINDOW` variable, and
-start another one with `--new`.
+One Weft holds all your windows. `weft FILE` opens the file in a new window, unless a window shows it
+already, which then comes to the front, or the window you used last is empty, which then takes it.
+Other commands go to the window you used last.
+
+`weft list` names each window `PID-N`, after the process id and the window's number. Pick a window
+with `-w PID-N` or `-w FILE`, or with the `WEFT_WINDOW` variable. `-w PID` picks the window of that
+process you used last.
 
 ## Exit codes
 
