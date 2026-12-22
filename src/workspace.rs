@@ -803,9 +803,23 @@ impl Workspace {
         window.push_notification(Notification::warning(message).id::<ReloadToast>().autohide(true), cx);
     }
 
+    /// Reloads the open file at `path` whenever it changes on disk, unless
+    /// auto-reload is off.
     fn watch(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.watcher = None;
         if !Store::settings(cx).auto_reload {
+            return;
+        }
+        self.start_watcher(path, window, cx);
+        // A write from before the watcher ran, as during the first load,
+        // sends no event.
+        self.reload_if_changed(window, cx);
+    }
+
+    fn start_watcher(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        // gpui's test scheduler fails a test on activity from the watcher's
+        // thread.
+        if cfg!(test) {
             return;
         }
         let (watcher, mut rx) = match FileWatcher::new(path) {
@@ -1630,7 +1644,82 @@ fn save_view_file(doc: &Entity<Document>, path: PathBuf, cx: &mut App) -> Task<a
 
 #[cfg(test)]
 mod tests {
-    use super::{Unread, read_view};
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::component::Root;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
+
+    use super::{Unread, Workspace, read_view};
+    use crate::settings::Store;
+
+    /// A folder with a waveform that ends at 10, and a window to open it in.
+    fn setup(name: &str, cx: &mut TestAppContext) -> (PathBuf, PathBuf, WindowHandle<Root>, Entity<Workspace>) {
+        let dir = std::env::temp_dir().join(format!("weft-workspace-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sim.vcd");
+        let vcd = "$timescale 1ns $end\n$var wire 1 ! clk $end\n$enddefinitions $end\n#0\n0!\n#10\n1!\n";
+        std::fs::write(&path, vcd).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Store::in_memory());
+        });
+        let mut workspace = None;
+        let window = cx.add_window(|window, cx| {
+            let w = cx.new(|cx| Workspace::new(window, cx));
+            workspace = Some(w.clone());
+            Root::new(w, window, cx)
+        });
+        (dir, path, window, workspace.unwrap())
+    }
+
+    fn append(path: &Path, text: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn end(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> u64 {
+        workspace.read_with(cx, |w, cx| w.doc.as_ref().unwrap().read(cx).wave.end_time())
+    }
+
+    #[gpui_kit::test]
+    fn a_write_during_the_first_load_reloads(cx: &mut TestAppContext) {
+        let (dir, path, window, workspace) = setup("first-load", cx);
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |w, cx| w.open_path(path.clone(), window, cx));
+            })
+            .unwrap();
+        // Until the file is read, but not shown yet.
+        let read = |w: &Workspace| w.loading.as_ref().unwrap().progress.fraction() == Some(1.0);
+        while !workspace.read_with(cx, |w, _| read(w)) {
+            assert!(cx.executor().tick(), "the load never ran");
+        }
+        append(&path, "#20\n0!\n");
+        cx.run_until_parked();
+        assert_eq!(end(&workspace, cx), 20);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn turning_auto_reload_on_catches_up(cx: &mut TestAppContext) {
+        let (dir, path, window, workspace) = setup("auto-reload", cx);
+        cx.update(|cx| Store::update_settings(cx, |s| s.auto_reload = false));
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |w, cx| w.open_path(path.clone(), window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        append(&path, "#20\n0!\n");
+        cx.run_until_parked();
+        assert_eq!(end(&workspace, cx), 10, "auto-reload is off");
+        cx.update(|cx| Store::update_settings(cx, |s| s.auto_reload = true));
+        cx.run_until_parked();
+        assert_eq!(end(&workspace, cx), 20);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_view_opens_with_the_waveform_picked_for_it_while_its_own_is_gone() {
