@@ -6,6 +6,12 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.5.2](https://github.com/lukad/weft/compare/v0.5.1...v0.5.2) (2026-12-30)
+
+### Bug Fixes
+
+* reload a file that changes while it first loads
+
 ## [v0.5.1](https://github.com/lukad/weft/compare/v0.5.0...v0.5.1) (2026-12-14)
 
 No user-facing changes.
